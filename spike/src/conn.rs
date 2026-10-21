@@ -62,6 +62,12 @@ impl IceRunner {
     ) -> io::Result<(Self, Receiver<IceEvent>)> {
         let socket = UdpSocket::bind("0.0.0.0:0")?;
         socket.set_read_timeout(Some(Duration::from_millis(200)))?;
+        // The traffic of the client itself does not go through the exit
+        // node: it carries the mark, so the rule of the exit node skips it.
+        // Without it the STUN requests would leave the host through the
+        // tunnel, and the public address of the peer would be the one of
+        // the exit node.
+        set_socket_mark(&socket, crate::firewall::FW_MARK);
         let local_socket_addr = socket.local_addr()?;
         let local_port = local_socket_addr.port();
         let local_addr = match local_socket_addr.ip() {
@@ -172,6 +178,21 @@ impl IceRunner {
         let mut new = false;
         if let Some(s) = self.sessions.get_mut(peer) {
             new = s.add_remote_candidate(c);
+        }
+        if new {
+            self.last_check.remove(peer);
+        }
+        new
+    }
+
+    /// Adds the address a check came from as a peer reflexive candidate.
+    ///
+    /// The peer may be behind a NAT that hides its address, so the source
+    /// of the check is the only way to know where it listens.
+    pub fn add_reflexive(&mut self, peer: &str, addr: SocketAddr) -> bool {
+        let mut new = false;
+        if let Some(s) = self.sessions.get_mut(peer) {
+            new = s.add_reflexive(addr);
         }
         if new {
             self.last_check.remove(peer);
@@ -313,6 +334,33 @@ impl IceRunner {
             .unwrap_or(0);
         id[4..12].copy_from_slice(&ts.to_be_bytes());
         id
+    }
+}
+
+/// Sets the mark of the traffic of a socket.
+///
+/// The mark tells the routing rules that the traffic does not go through
+/// the tunnel.
+pub fn set_socket_mark(socket: &UdpSocket, mark: u32) {
+    const SO_MARK: libc::c_int = 36;
+    set_stream_mark(socket, mark);
+}
+
+/// Sets the mark of the traffic of a stream.
+pub fn set_stream_mark(socket: &impl std::os::fd::AsRawFd, mark: u32) {
+    const SO_MARK: libc::c_int = 36;
+    let fd = socket.as_raw_fd();
+    let rc = unsafe {
+        libc::setsockopt(
+            fd,
+            libc::SOL_SOCKET,
+            SO_MARK,
+            &mark as *const u32 as *const libc::c_void,
+            std::mem::size_of::<u32>() as libc::socklen_t,
+        )
+    };
+    if rc != 0 && std::env::var("TNB_DEBUG_MARK").is_ok() {
+        eprintln!("setsockopt(SO_MARK, {}) failed: errno {}", mark, unsafe { *libc::__errno_location() });
     }
 }
 

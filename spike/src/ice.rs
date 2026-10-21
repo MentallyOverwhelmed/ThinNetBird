@@ -332,6 +332,29 @@ impl IceSession {
         true
     }
 
+    /// Adds the address a check came from as a peer reflexive candidate.
+    ///
+    /// The peer that sends a check can be behind a NAT that hides its
+    /// address, so the source of the check is the only way to know where
+    /// it really listens. The address is also the one the peer uses to
+    /// reach us, so it replaces the candidates that do not work.
+    pub fn add_reflexive(&mut self, addr: SocketAddr) -> bool {
+        if self
+            .reflexive
+            .iter()
+            .any(|x| x.socket_addr() == addr)
+        {
+            return false;
+        }
+        let mut c = Candidate::new(CandidateType::Prflx, addr.ip(), addr.port(), 1);
+        c.foundation = "reflexive".to_string();
+        self.reflexive.push(c.clone());
+        // The reflexive candidate comes first: it is the address the peer
+        // used to reach us, so it is the one that answers.
+        self.remote_candidates.insert(0, c);
+        true
+    }
+
     /// Builds the connectivity check for a remote candidate.
     pub fn build_check(&mut self, c: &Candidate) -> Option<Vec<u8>> {
         let remote = self.remote_creds.as_ref()?;

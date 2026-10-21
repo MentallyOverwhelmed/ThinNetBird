@@ -28,7 +28,12 @@ pub struct MgmtClient {
 
 impl MgmtClient {
     /// Connects to the management server and fetches its public key.
-    pub fn connect(host: &str, port: u16) -> Result<Self, String> {
+    ///
+    /// The identity comes from `NB_PRIVATE_KEY` (WireGuard format, base64):
+    /// a client that logs in again as a peer that is already registered
+    /// needs its original key, because the setup key is single use and the
+    /// management server refuses to add the same key twice.
+    pub fn connect(host: &str, port: u16, key: PeerKey) -> Result<Self, String> {
         let cfg = tls::client_config().map_err(|e| e.to_string())?;
         let cfg = std::sync::Arc::new(cfg);
         let stream = tls::connect(host, port, &cfg).map_err(|e| format!("tls: {}", e))?;
@@ -36,7 +41,7 @@ impl MgmtClient {
 
         let mut me = Self {
             conn,
-            key: PeerKey::generate(),
+            key,
             server_key: [0u8; 32],
             authority: host.to_string(),
             token: None,
@@ -225,6 +230,32 @@ impl MgmtClient {
     /// The peer key pair, so the signal channel can reuse the same identity.
     pub fn key(&self) -> &PeerKey {
         &self.key
+    }
+
+    /// The identity of the peer, from the environment or a new one.
+    ///
+    /// `NB_PRIVATE_KEY` holds the key in WireGuard format (base64), either
+    /// directly or as the path of a file with it. An existing peer logs in
+    /// with this key; new peers generate one. The second value says whether
+    /// the environment was used, so the setup key argument is not required.
+    pub fn resolve_key() -> (PeerKey, bool) {
+        if let Ok(name) = std::env::var("NB_PRIVATE_KEY") {
+            let text = std::fs::read_to_string(&name)
+                .ok()
+                .unwrap_or_else(|| name.clone());
+            let text = text.trim().to_string();
+            if !text.is_empty() {
+                if let Some(bytes) = base64_decode(&text) {
+                    if bytes.len() == 32 {
+                        let mut b = [0u8; 32];
+                        b.copy_from_slice(&bytes);
+                        return (PeerKey::from_bytes(b), true);
+                    }
+                }
+            }
+            eprintln!("NB_PRIVATE_KEY: invalid key, generating a new one");
+        }
+        (PeerKey::generate(), false)
     }
 
     /// Server public key (for diagnostics).

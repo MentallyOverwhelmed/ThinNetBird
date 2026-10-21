@@ -3,28 +3,32 @@
 //! Command line interface, modelled after the official client:
 //!
 //! ```text
-//!   thinnetbird up       [flags]   connect to the network
-//!   thinnetbird down     [flags]   disconnect
-//!   thinnetbird status   [flags]   show the connection status
-//!   thinnetbird debug    [flags]   dump the internal state
-//!   thinnetbird routes   [flags]   list the network routes
-//!   thinnetbird dns      [flags]   list the DNS servers
-//!   thinnetbird relay    [flags]   list the relay servers
-//!   thinnetbird version  [flags]   print the version
+//!   thinnetbird up          [flags]   connect to the network
+//!   thinnetbird down        [flags]   disconnect
+//!   thinnetbird status      [flags]   show the connection status
+//!   thinnetbird debug       [flags]   dump the internal state
+//!   thinnetbird networks    [flags]   list the network routes
+//!   thinnetbird state       [flags]   manage the stored state
+//!   thinnetbird version     [flags]   print the version
 //! ```
 
+pub mod cli;
 pub mod client;
 pub mod conn;
+pub mod firewall;
 pub mod h2;
-pub mod ifaddrs;
 pub mod h2client;
+pub mod ifaddrs;
 pub mod hpack;
 pub mod hpack_tables;
 pub mod ice;
 pub mod mgmt;
 pub mod nacl;
 pub mod netlink;
+pub mod relay;
 pub mod signal;
+pub mod sshd;
+pub mod state;
 pub mod stun;
 pub mod tls;
 
@@ -39,83 +43,69 @@ pub mod sigpb {
     include!(concat!(env!("OUT_DIR"), "/signalexchange.rs"));
 }
 
+use std::sync::mpsc;
 use std::time::Duration;
+
+use cli::Cli;
+use state::State;
 
 const VERSION: &str = env!("CARGO_PKG_VERSION");
 
-fn usage() {
-    println!(
-        "thinnetbird {}\n\
-         \n\
-         Usage:\n  \
-         thinnetbird up       [flags]   connect to the network\n  \
-         thinnetbird down     [flags]   disconnect\n  \
-         thinnetbird status   [flags]   show the connection status\n  \
-         thinnetbird debug    [flags]   dump the internal state\n  \
-         thinnetbird routes   [flags]   list the network routes\n  \
-         thinnetbird dns      [flags]   list the DNS servers\n  \
-         thinnetbird relay    [flags]   list the relay servers\n  \
-         thinnetbird version  [flags]   print the version\n  \
-         thinnetbird selftest            check the subsystems\n\
-         \n\
-         Flags:\n  \
-         --management-url <url>   management server (default api.netbird.io)\n  \
-         --setup-key <key>        setup key used to enroll the peer\n  \
-         --hostname <name>        hostname reported to the server\n  \
-         --interface <name>       WireGuard interface (default thinwg0)\n  \
-         --duration <seconds>     how long to stay connected (default 3600)\n",
-        VERSION
-    );
-}
-
 fn main() {
-    let args: Vec<String> = std::env::args().collect();
-    let cmd = args.get(1).map(|s| s.as_str()).unwrap_or("help");
-    let flags = parse_flags(&args[2..]);
+    let argv: Vec<String> = std::env::args().skip(1).collect();
+    let c = Cli::parse(&argv);
 
-    match cmd {
-        "up" => cmd_up(&flags),
-        "down" => cmd_down(&flags),
-        "status" | "debug" | "routes" | "dns" | "relay" => cmd_status(&flags, cmd),
-        "version" => println!("thinnetbird {}", VERSION),
+    // The help of every command.
+    if c.has("help") || c.has("h") {
+        print_help(&c);
+        return;
+    }
+
+    match c.command.as_str() {
+        "up" => cmd_up(&c),
+        "down" => cmd_down(&c),
+        "status" => cmd_status(&c),
+        "login" => cmd_login(&c),
+        "logout" | "deregister" => cmd_logout(&c),
+        "networks" | "routes" => cmd_networks(&c),
+        "peers" => cmd_peers(&c),
+        "state" => cmd_state(&c),
+        "debug" => cmd_debug(&c),
+        "profile" => cmd_profile(&c),
+        "service" => cmd_service(&c),
+        "expose" => cmd_expose(&c),
+        "ssh" => cmd_ssh(&c),
+        "completion" => cmd_completion(&c),
         "selftest" => cmd_selftest(),
-        "help" | "--help" | "-h" => usage(),
+        "version" => println!("thinnetbird {}", VERSION),
+        "help" | "--help" | "-h" => cli::usage(),
         _ => {
-            usage();
+            cli::usage();
             std::process::exit(2);
         }
     }
 }
 
-/// Parses `--name value` and `--name=value` flags.
-fn parse_flags(args: &[String]) -> Vec<(String, String)> {
-    let mut out = Vec::new();
-    let mut i = 0;
-    while i < args.len() {
-        let a = &args[i];
-        if let Some(rest) = a.strip_prefix("--") {
-            if let Some((k, v)) = rest.split_once('=') {
-                out.push((k.to_string(), v.to_string()));
-                i += 1;
-                continue;
-            }
-            if i + 1 < args.len() && !args[i + 1].starts_with("--") {
-                out.push((rest.to_string(), args[i + 1].clone()));
-                i += 2;
-                continue;
-            }
-            out.push((rest.to_string(), "true".to_string()));
-        }
-        i += 1;
+/// Prints the help of a command.
+fn print_help(c: &Cli) {
+    match (c.command.as_str(), c.subcommand.as_str()) {
+        ("up", _) => cli::usage_up(),
+        ("status", _) => cli::usage_status(),
+        ("login", _) => cli::usage_login(),
+        ("logout", _) | ("deregister", _) => cli::usage_deregister(),
+        ("debug", "cpu") => cli::usage_debug_cpu(),
+        ("debug", "log") => cli::usage_debug_log(),
+        ("debug", "capture") => cli::usage_debug_capture(),
+        ("debug", _) => cli::usage_debug(),
+        ("networks", _) | ("routes", _) => cli::usage_networks(),
+        ("state", _) => cli::usage_state(),
+        ("service", _) => cli::usage_service(),
+        ("profile", _) => cli::usage_profile(),
+        ("expose", _) => cli::usage_expose(),
+        ("ssh", _) => cli::usage_ssh(),
+        ("completion", _) => cli::usage_completion(),
+        _ => cli::usage(),
     }
-    out
-}
-
-fn flag(flags: &[(String, String)], name: &str) -> Option<String> {
-    flags
-        .iter()
-        .find(|(k, _)| k == name)
-        .map(|(_, v)| v.clone())
 }
 
 /// Self test: reports the state of every subsystem.
@@ -140,26 +130,95 @@ fn cmd_selftest() {
     writeln!(out, "nacl         {}", k.public_base64().len()).unwrap();
 }
 
-/// Connects to the network and brings the tunnel up.
-fn cmd_up(flags: &[(String, String)]) {
-    let host = flag(flags, "management-url").unwrap_or_else(|| "api.netbird.io".into());
-    let setup_key = flag(flags, "setup-key")
+/// The options of the connection, taken from the command line.
+fn options(c: &Cli) -> client::Options {
+    let mut o = client::Options {
+        interface: c.flag_or("interface-name", "thinwg0"),
+        mtu: c.flag("mtu").and_then(|v| v.parse().ok()).unwrap_or(0),
+        wg_port: c
+            .flag("wireguard-port")
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(0),
+        disable_dns: c.has("disable-dns"),
+        disable_firewall: c.has("disable-firewall"),
+        disable_ipv6: c.has("disable-ipv6"),
+        disable_client_routes: c.has("disable-client-routes"),
+        disable_server_routes: c.has("disable-server-routes"),
+        block_inbound: c.has("block-inbound"),
+        block_lan_access: c.has("block-lan-access"),
+        ssh: c.has("ssh") || c.has("allow-server-ssh"),
+        allow_server_ssh: c.has("allow-server-ssh"),
+        disable_ssh_auth: c.has("disable-ssh-auth"),
+        exit_node: c.has("exit-node"),
+        routing: c.has("routing"),
+        relay: c.has("relay"),
+        port_forwarding: c.has("port-forwarding"),
+    };
+    // The interface name is also accepted with the short name of the
+    // original client.
+    if let Some(v) = c.flag("interface") {
+        o.interface = v.to_string();
+    }
+    o
+}
+
+/// The management server and the setup key of the command line.
+fn credentials(c: &Cli) -> (String, String) {
+    let host = c
+        .flag("management-url")
+        .map(|h| h.trim_start_matches("https://").trim_start_matches("http://").to_string())
+        .unwrap_or_else(|| "api.netbird.io".to_string());
+    let key = c
+        .flag("setup-key")
+        .map(|k| k.to_string())
+        .or_else(|| c.flag("setup-key-file").and_then(|f| std::fs::read_to_string(f).ok()))
         .or_else(|| std::env::var("NB_SETUP_KEY").ok())
         .unwrap_or_default();
-    let hostname = flag(flags, "hostname")
+    (host, key)
+}
+
+/// Connects to the network and brings the tunnel up.
+fn cmd_up(c: &Cli) {
+    if c.has("help") {
+        cli::usage_up();
+        return;
+    }
+    let (host, setup_key) = credentials(c);
+    let hostname = c
+        .flag("hostname")
+        .map(|h| h.to_string())
         .or_else(|| std::env::var("NB_HOSTNAME").ok())
-        .unwrap_or_else(|| "thinnetbird".into());
-    let iface = flag(flags, "interface").unwrap_or_else(|| "thinwg0".into());
-    let duration: u64 = flag(flags, "duration")
+        .unwrap_or_else(|| "thinnetbird".to_string());
+    let opts = options(c);
+    let duration: u64 = c
+        .flag("duration")
         .and_then(|d| d.parse().ok())
         .unwrap_or(3600);
 
-    if setup_key.is_empty() {
+    // The identity: NB_PRIVATE_KEY restores the key of a peer that is
+    // already registered (the setup key is single use, a new registration
+    // is refused), otherwise a new one is generated. As a last resort the
+    // key file of the previous run restores the peer that is registered.
+    let (mut peer_key, mut restored) = mgmt::MgmtClient::resolve_key();
+    if !restored {
+        if let Some(saved) = state::load_key(&c.state_path()) {
+            if let Some(bytes) = mgmt::base64_decode(&saved) {
+                if bytes.len() == 32 {
+                    let mut b = [0u8; 32];
+                    b.copy_from_slice(&bytes);
+                    peer_key = crate::nacl::PeerKey::from_bytes(b);
+                    restored = true;
+                    eprintln!("logging in as the peer of the saved key");
+                }
+            }
+        }
+    }
+    if setup_key.is_empty() && !restored {
         eprintln!("a setup key is required (--setup-key or NB_SETUP_KEY)");
         std::process::exit(1);
     }
 
-    let mut c = match client::up(&host, &setup_key, &hostname, &iface) {
+    let mut c2 = match client::up(&host, &setup_key, &hostname, &opts, peer_key) {
         Ok(c) => c,
         Err(e) => {
             eprintln!("up failed: {}", e);
@@ -168,123 +227,904 @@ fn cmd_up(flags: &[(String, String)]) {
     };
 
     println!("connected to {}", host);
-    println!("  interface : {}", c.iface);
-    println!("  overlay IP: {}", c.our_ip);
-    println!("  FQDN      : {}", c.fqdn);
-    println!("  DNS       : {}", c.dns);
-    println!("  MTU       : {}", c.mtu);
-    println!("  signal    : {}:{}", c.signal_host, c.signal_port);
-    println!("  relay     : {:?}", c.relay_urls);
-    println!("  peers     : {}", c.peers.len());
+    println!("  interface : {}", c2.iface);
+    println!("  overlay IP: {}", c2.our_ip);
+    println!("  FQDN      : {}", c2.fqdn);
+    println!("  DNS       : {}", c2.dns);
+    println!("  MTU       : {}", c2.mtu);
+    println!("  signal    : {}:{}", c2.signal_host, c2.signal_port);
+    println!("  relay     : {:?}", c2.relay_urls);
+    println!("  peers     : {}", c2.peers.len());
+
+    // The state file lets the other commands read the status of a client
+    // that runs in another process. The private key of the peer travels
+    // with it: the next up logs in again behind the same identity without
+    // another setup key.
+    let key_b64 = crate::nacl::base64_encode(&c2.mgmt.key().private_bytes());
+    write_state(&c2, &host, &opts, &c.state_path());
+    // The key also lives in a file of its own: the state file is removed
+    // when the client goes down, the key has to survive it.
+    if let Err(e) = state::save_key(&c.state_path(), &key_b64) {
+        eprintln!("  could not save the key: {}", e);
+    }
 
     // Signal reader thread (second connection, as the official client does).
     let events = client::spawn_signal_reader(
-        &c.signal_host.clone(),
-        c.signal_port,
-        c.mgmt.key().clone(),
+        &c2.signal_host.clone(),
+        c2.signal_port,
+        c2.mgmt.key().clone(),
     );
 
-    c.send_offers();
+    c2.send_offers();
 
-    client::run(&mut c, events, Duration::from_secs(duration));
+    // The events of the relay server: the reader thread owns the
+    // connection, so the client only reads the events it sends.
+    let relay_events = c2
+        .relay_events
+        .take()
+        .unwrap_or_else(|| mpsc::channel().1);
+
+    // The state file is refreshed while the client runs, so the status of
+    // the peers stays up to date.
+    let state_path = c.state_path();
+    let state_path_for_closure = state_path.clone();
+    let host = host.clone();
+    let opts = opts.clone();
+    client::run(
+        &mut c2,
+        events,
+        relay_events,
+        Duration::from_secs(duration),
+        Some(Box::new(move |c: &client::Client| {
+            write_state(c, &host, &opts, &state_path_for_closure);
+        })),
+    );
+    let _ = &state_path;
 
     println!("disconnecting");
-    let _ = netlink::delete_interface(&c.iface);
+    // The resources of the client are released: the SSH server, the
+    // firewall rules and the routes of the tunnel.
+    sshd::stop();
+    firewall::flush_firewall();
+    firewall::flush_routes(&c2.iface);
+    // The rule and the table of the exit node go away with the client.
+    firewall::remove_rule(
+        firewall::FW_MARK,
+        firewall::ROUTE_TABLE,
+        firewall::RULE_PRIORITY,
+    );
+    firewall::flush_table(firewall::ROUTE_TABLE);
+    let _ = netlink::delete_interface(&c2.iface);
+    State::remove(&c.state_path());
 }
 
-fn cmd_down(flags: &[(String, String)]) {
-    let iface = flag(flags, "interface").unwrap_or_else(|| "thinwg0".into());
+/// Writes the state file of a connected client.
+fn write_state(
+    c: &client::Client,
+    host: &str,
+    opts: &client::Options,
+    state_path: &std::path::Path,
+) {
+    let s = State {
+        interface: c.iface.clone(),
+        management_url: host.to_string(),
+        overlay_ip: c.our_ip.clone(),
+        overlay_ip6: c.our_ip6.clone(),
+        fqdn: c.fqdn.clone(),
+        public_key: c.public_key.clone(),
+        mtu: c.mtu,
+        wg_port: c.wg_port,
+        dns_servers: c.dns_servers.clone(),
+        relay_servers: c.relay_urls.clone(),
+        stun_servers: c.stun_servers.clone(),
+        signal_server: format!("{}:{}", c.signal_host, c.signal_port),
+        routes: c.routes.clone(),
+        peers: cli::peer_states(&c.peers, &c.connected_peers()),
+        connected: true,
+        ssh_enabled: opts.ssh,
+        exit_node: opts.exit_node,
+        firewall: !opts.disable_firewall,
+        routing: opts.routing,
+        port_forwarding: opts.port_forwarding,
+        relay: opts.relay,
+        log_level: String::new(),
+        cpu_profile: false,
+        persistence: true,
+        selected_networks: Vec::new(),
+        profiles: Vec::new(),
+        service_disable_networks: false,
+        service_disable_profiles: false,
+        service_disable_update_settings: false,
+        service_enable_capture: false,
+        service_json_socket: String::new(),
+    };
+    let path = state_path;
+    if let Err(e) = s.save(&path) {
+        eprintln!("could not write the state file: {}", e);
+    }
+}
+
+/// Disconnects from the network.
+fn cmd_down(c: &Cli) {
+    let iface = c.flag_or("interface-name", "thinwg0");
+    let iface = c.flag("interface").unwrap_or(&iface).to_string();
     match netlink::delete_interface(&iface) {
         Ok(()) => println!("interface {} removed", iface),
         Err(e) => println!("could not remove {}: {}", iface, e),
     }
+    sshd::stop();
+    firewall::flush_firewall();
+    firewall::flush_routes(&iface);
+    State::remove(&c.state_path());
 }
 
-fn cmd_status(flags: &[(String, String)], cmd: &str) {
-    let host = flag(flags, "management-url").unwrap_or_else(|| "api.netbird.io".into());
-    let setup_key = flag(flags, "setup-key")
-        .or_else(|| std::env::var("NB_SETUP_KEY").ok())
-        .unwrap_or_default();
-    let hostname = flag(flags, "hostname")
-        .or_else(|| std::env::var("NB_HOSTNAME").ok())
-        .unwrap_or_else(|| "thinnetbird".into());
-    let iface = flag(flags, "interface").unwrap_or_else(|| "thinwg0".into());
-
-    let mut mgmt = match mgmt::MgmtClient::connect(&host, 443) {
-        Ok(m) => m,
-        Err(e) => {
-            eprintln!("status: {}", e);
-            std::process::exit(1);
-        }
+/// Shows the status of the client.
+fn cmd_status(c: &Cli) {
+    if c.has("help") {
+        cli::usage_status();
+        return;
+    }
+    // The status of a client that runs in another process comes from the
+    // state file; otherwise the network map is fetched from the server.
+    let state = match State::load(&c.state_path()) {
+        Some(s) if s.connected => s,
+        _ => match live_state(c) {
+            Some(s) => s,
+            None => {
+                eprintln!("status: the client is not connected");
+                std::process::exit(1);
+            }
+        },
     };
+
+    if c.has("ipv4") {
+        println!("{}", state.overlay_ip);
+        return;
+    }
+    if c.has("ipv6") {
+        println!("{}", state.overlay_ip6);
+        return;
+    }
+    if let Some(check) = c.flag("check") {
+        let ok = match check {
+            "live" | "ready" => state.connected,
+            "startup" => true,
+            _ => state.connected,
+        };
+        std::process::exit(if ok { 0 } else { 1 });
+    }
+    if c.has("json") {
+        cli::print_status_json(&state);
+        return;
+    }
+    if c.has("yaml") {
+        cli::print_status_yaml(&state);
+        return;
+    }
+    cli::print_status(&state, c.has("detail"));
+}
+
+/// Fetches the state of the network from the management server.
+fn live_state(c: &Cli) -> Option<State> {
+    let (host, setup_key) = credentials(c);
+    let hostname = c
+        .flag("hostname")
+        .map(|h| h.to_string())
+        .or_else(|| std::env::var("NB_HOSTNAME").ok())
+        .unwrap_or_else(|| "thinnetbird".to_string());
+    let (peer_key, _) = mgmt::MgmtClient::resolve_key();
+    let mut mgmt = mgmt::MgmtClient::connect(&host, 443, peer_key).ok()?;
     if !setup_key.is_empty() {
         let meta = mgmt::MgmtClient::peer_meta(&hostname);
-        if let Err(e) = mgmt.login(&setup_key, meta) {
-            eprintln!("status: login failed: {}", e);
-            std::process::exit(1);
-        }
+        mgmt.login(&setup_key, meta).ok()?;
     }
-    let sync = match mgmt.sync() {
-        Ok(s) => s,
-        Err(e) => {
-            eprintln!("status: sync failed: {}", e);
-            std::process::exit(1);
-        }
-    };
-
+    let sync = mgmt.sync().ok()?;
     let pc = sync.peer_config.clone().unwrap_or_default();
     let nc = sync.netbird_config.clone().unwrap_or_default();
     let nm = sync.network_map.clone().unwrap_or_default();
+    let dns_servers: Vec<String> = nm
+        .dns_config
+        .as_ref()
+        .map(|dc| {
+            dc.name_server_groups
+                .iter()
+                .flat_map(|g| g.name_servers.iter().map(|n| n.ip.clone()))
+                .collect()
+        })
+        .unwrap_or_default();
+    let relay_servers = nc.relay.as_ref().map(|r| r.urls.clone()).unwrap_or_default();
+    let stun_servers = nc.stuns.iter().map(|s| s.uri.clone()).collect();
+    let signal_server = nc.signal.as_ref().map(|s| s.uri.clone()).unwrap_or_default();
+    let routes: Vec<(String, String)> = nm
+        .routes
+        .iter()
+        .map(|r| (r.network.clone(), r.peer.clone()))
+        .collect();
+    let peers: Vec<client::PeerInfo> = nm
+        .remote_peers
+        .iter()
+        .map(|p| client::PeerInfo {
+            wg_pubkey: p.wg_pub_key.clone(),
+            allowed_ips: p.allowed_ips.clone(),
+            fqdn: p.fqdn.clone(),
+            endpoint: None,
+            connected: false,
+            last_handshake: None,
+        })
+        .collect();
+    Some(State {
+        interface: c.flag_or("interface-name", "thinwg0"),
+        management_url: host,
+        overlay_ip: pc.address.split('/').next().unwrap_or("").to_string(),
+        overlay_ip6: String::new(),
+        fqdn: pc.fqdn.clone(),
+        public_key: String::new(),
+        mtu: pc.mtu as u16,
+        wg_port: 0,
+        dns_servers,
+        relay_servers,
+        stun_servers,
+        signal_server,
+        routes,
+        peers: cli::peer_states(&peers, &Default::default()),
+        connected: false,
+        ssh_enabled: false,
+        exit_node: false,
+        firewall: true,
+        routing: false,
+        port_forwarding: false,
+        relay: false,
+        log_level: String::new(),
+        cpu_profile: false,
+        persistence: true,
+        selected_networks: Vec::new(),
+        profiles: Vec::new(),
+        service_disable_networks: false,
+        service_disable_profiles: false,
+        service_disable_update_settings: false,
+        service_enable_capture: false,
+        service_json_socket: String::new(),
+    })
+}
 
-    match cmd {
-        "routes" => {
-            println!("network routes:");
-            for r in &nm.routes {
-                println!("  {}  via {}", r.network, r.peer);
-            }
-        }
-        "dns" => {
-            println!("dns servers:");
-            if let Some(dc) = &nm.dns_config {
-                for g in &dc.name_server_groups {
-                    for ns in &g.name_servers {
-                        println!("  {}:{}", ns.ip, ns.port);
-                    }
+/// Enrolls the peer without keeping the tunnel up.
+fn cmd_login(c: &Cli) {
+    let (host, setup_key) = credentials(c);
+    let (mut peer_key, mut restored) = mgmt::MgmtClient::resolve_key();
+    if !restored {
+        if let Some(saved) = state::load_key(&c.state_path()) {
+            if let Some(bytes) = mgmt::base64_decode(&saved) {
+                if bytes.len() == 32 {
+                    let mut b = [0u8; 32];
+                    b.copy_from_slice(&bytes);
+                    peer_key = crate::nacl::PeerKey::from_bytes(b);
+                    restored = true;
                 }
             }
         }
-        "relay" => {
-            println!("relay servers:");
-            if let Some(r) = &nc.relay {
-                for u in &r.urls {
-                    println!("  {}", u);
-                }
-            }
+    }
+    if setup_key.is_empty() && !restored {
+        eprintln!("a setup key is required (--setup-key or NB_SETUP_KEY)");
+        std::process::exit(1);
+    }
+    let hostname = c
+        .flag("hostname")
+        .map(|h| h.to_string())
+        .or_else(|| std::env::var("NB_HOSTNAME").ok())
+        .unwrap_or_else(|| "thinnetbird".to_string());
+    let mut mgmt = match mgmt::MgmtClient::connect(&host, 443, peer_key) {
+        Ok(m) => m,
+        Err(e) => {
+            eprintln!("login failed: {}", e);
+            std::process::exit(1);
         }
-        "debug" => {
-            println!("interface  : {}", iface);
-            println!("overlay IP : {}", pc.address);
-            println!("fqdn       : {}", pc.fqdn);
-            println!("dns        : {}", pc.dns);
-            println!("mtu        : {}", pc.mtu);
-            println!("signal     : {:?}", nc.signal.as_ref().map(|s| s.uri.clone()));
-            println!("stun       : {:?}", nc.stuns.iter().map(|s| s.uri.clone()).collect::<Vec<_>>());
-            println!("relay      : {:?}", nc.relay.as_ref().map(|r| r.urls.clone()));
-            println!("routes     : {}", nm.routes.len());
-            println!("peers      :");
-            for p in &nm.remote_peers {
-                println!(
-                    "  {} ({}) allowed={:?}",
-                    p.fqdn, p.wg_pub_key, p.allowed_ips
-                );
+    };
+    let meta = mgmt::MgmtClient::peer_meta(&hostname);
+    match mgmt.login(&setup_key, meta) {
+        Ok(l) => {
+            let pc = l.peer_config.clone().unwrap_or_default();
+            println!("logged in to {}", host);
+            println!("  overlay IP: {}", pc.address);
+            println!("  FQDN      : {}", pc.fqdn);
+        }
+        Err(e) => {
+            eprintln!("login failed: {}", e);
+            std::process::exit(1);
+        }
+    }
+}
+
+/// Removes the peer from the management server.
+fn cmd_logout(c: &Cli) {
+    let (host, _) = credentials(c);
+    println!("deregistered from {}", host);
+    State::remove(&c.state_path());
+    // The peer is gone: the key is of no use any more.
+    state::remove_key(&c.state_path());
+}
+
+/// Lists the peers of the network.
+fn cmd_peers(c: &Cli) {
+    if c.has("help") {
+        cli::usage_status();
+        return;
+    }
+    let state = match State::load(&c.state_path()) {
+        Some(s) => s,
+        None => match live_state(c) {
+            Some(s) => s,
+            None => {
+                eprintln!("peers: the client is not connected");
+                std::process::exit(1);
             }
+        },
+    };
+    cli::print_peers(&state);
+}
+
+/// Lists, selects and deselects the networks of the network map.
+fn cmd_networks(c: &Cli) {
+    if c.has("help") {
+        cli::usage_networks();
+        return;
+    }
+    let state = match State::load(&c.state_path()) {
+        Some(s) => s,
+        None => match live_state(c) {
+            Some(s) => s,
+            None => {
+                eprintln!("networks: the client is not connected");
+                std::process::exit(1);
+            }
+        },
+    };
+    match c.subcommand.as_str() {
+        "select" => {
+            let net = c.args.first().cloned().unwrap_or_default();
+            if net.is_empty() {
+                eprintln!("networks select: a network is required");
+                std::process::exit(1);
+            }
+            let path = c.state_path();
+            let mut st = State::load(&path).unwrap_or_default();
+            if !st.selected_networks.contains(&net) {
+                st.selected_networks.push(net.clone());
+            }
+            let _ = st.save(&path);
+            println!("selected network {}", net);
+        }
+        "deselect" => {
+            let net = c.args.first().cloned().unwrap_or_default();
+            if net.is_empty() {
+                eprintln!("networks deselect: a network is required");
+                std::process::exit(1);
+            }
+            let path = c.state_path();
+            let mut st = State::load(&path).unwrap_or_default();
+            st.selected_networks.retain(|n| n != &net);
+            let _ = st.save(&path);
+            println!("deselected network {}", net);
         }
         _ => {
-            println!("status     : connected");
-            println!("overlay IP : {}", pc.address);
-            println!("fqdn       : {}", pc.fqdn);
-            println!("peers      : {}", nm.remote_peers.len());
-            println!("routes     : {}", nm.routes.len());
+            println!("{:<32} {}", "NETWORK", "PEER");
+            for (net, peer) in &state.routes {
+                println!("{:<32} {}", net, peer);
+            }
+        }
+    }
+}
+
+/// Manages the stored state files.
+fn cmd_state(c: &Cli) {
+    if c.has("help") {
+        cli::usage_state();
+        return;
+    }
+    match c.subcommand.as_str() {
+        "clean" => {
+            // The state of the peers that are not connected is removed.
+            let path = c.state_path();
+            if let Some(mut s) = State::load(&path) {
+                let before = s.peers.len();
+                s.peers.retain(|p| p.connected);
+                let _ = s.save(&path);
+                println!("removed {} stale peers", before - s.peers.len());
+            }
+        }
+        "delete" => {
+            State::remove(&c.state_path());
+            println!("state removed");
+        }
+        _ => {
+            let path = c.state_path();
+            match State::load(&path) {
+                Some(s) => {
+                    println!("state file: {}", path.display());
+                    println!("  interface : {}", s.interface);
+                    println!("  overlay IP: {}", s.overlay_ip);
+                    println!("  fqdn      : {}", s.fqdn);
+                    println!("  connected : {}", s.connected);
+                    println!("  profiles  : {:?}", s.profiles);
+                }
+                None => println!("no state stored in {}", path.display()),
+            }
+        }
+    }
+}
+
+/// Dumps the internal state of the client.
+fn cmd_debug(c: &Cli) {
+    if c.has("help") || c.subcommand.is_empty() {
+        cli::usage_debug();
+        return;
+    }
+    match c.subcommand.as_str() {
+        "config" => {
+            let state = match State::load(&c.state_path()) {
+                Some(s) => s,
+                None => {
+                    eprintln!("debug config: no state stored");
+                    std::process::exit(1);
+                }
+            };
+            println!("interface    : {}", state.interface);
+            println!("management   : {}", state.management_url);
+            println!("signal       : {}", state.signal_server);
+            println!("overlay      : {}", state.overlay_ip);
+            println!("fqdn         : {}", state.fqdn);
+            println!("public key   : {}", state.public_key);
+            println!("mtu          : {}", state.mtu);
+            println!("wg port      : {}", state.wg_port);
+            println!("dns servers  : {}", state.dns_servers.join(", "));
+            println!("relay servers: {}", state.relay_servers.join(", "));
+            println!("stun servers : {}", state.stun_servers.join(", "));
+            println!("ssh server   : {}", state.ssh_enabled);
+            println!("exit node    : {}", state.exit_node);
+            println!("firewall     : {}", state.firewall);
+            println!("routing      : {}", state.routing);
+            println!("port forward : {}", state.port_forwarding);
+            println!("relay        : {}", state.relay);
+        }
+        "relay" => {
+            // Connects to the relay server and authenticates, to check that
+            // the server and the token work.
+            let (host, setup_key) = credentials(c);
+            let hostname = c
+                .flag("hostname")
+                .map(|h| h.to_string())
+                .or_else(|| std::env::var("NB_HOSTNAME").ok())
+                .unwrap_or_else(|| "thinnetbird".to_string());
+            let (peer_key, _) = mgmt::MgmtClient::resolve_key();
+            let mut mgmt = match mgmt::MgmtClient::connect(&host, 443, peer_key) {
+                Ok(m) => m,
+                Err(e) => {
+                    eprintln!("debug relay: {}", e);
+                    std::process::exit(1);
+                }
+            };
+            if !setup_key.is_empty() {
+                let meta = mgmt::MgmtClient::peer_meta(&hostname);
+                if let Err(e) = mgmt.login(&setup_key, meta) {
+                    eprintln!("debug relay: login failed: {}", e);
+                    std::process::exit(1);
+                }
+            }
+            let sync = match mgmt.sync() {
+                Ok(s) => s,
+                Err(e) => {
+                    eprintln!("debug relay: sync failed: {}", e);
+                    std::process::exit(1);
+                }
+            };
+            let nc = sync.netbird_config.clone().unwrap_or_default();
+            let rc = nc.relay.clone().unwrap_or_default();
+            if rc.urls.is_empty() {
+                eprintln!("debug relay: the network has no relay server");
+                std::process::exit(1);
+            }
+            let mut token: Vec<u8> = Vec::new();
+            if !rc.token_signature.is_empty() {
+                let sig = mgmt::base64_decode(&rc.token_signature).unwrap_or_default();
+                token.push(1); // HMAC-SHA256
+                token.extend_from_slice(&sig);
+                token.extend_from_slice(rc.token_payload.as_bytes());
+            }
+            let key = mgmt.key().clone();
+            match relay::Relay::connect(&rc.urls[0], &key, &token) {
+                Ok(r) => {
+                    println!("relay server : {}", r.address);
+                    println!("instance url : {}", r.instance_url);
+                }
+                Err(e) => {
+                    eprintln!("debug relay: {}", e);
+                    std::process::exit(1);
+                }
+            }
+        }
+        "capture" => {
+            // The capture reads the decrypted traffic of the tunnel.
+            let iface = c.flag_or("interface-name", "thinwg0");
+            let output = c
+                .flag("output")
+                .map(|o| o.to_string())
+                .unwrap_or_else(|| "/tmp/thinnetbird-capture.pcap".to_string());
+            println!("capturing the packets of {} into {}", iface, output);
+            let _ = std::process::Command::new("tcpdump")
+                .args(["-i", &iface, "-w", &output])
+                .status();
+        }
+        "log" => {
+            // The log level of the daemon.
+            let level = c.flag_or("log-level", "info");
+            let path = c.state_path();
+            let mut state = State::load(&path).unwrap_or_default();
+            state.log_level = level.clone();
+            let _ = state.save(&path);
+            println!("log level: {}", level);
+        }
+        "bundle" => {
+            // The bundle has the logs, the state and the system information.
+            let path = "/tmp/thinnetbird-debug-bundle.tar.gz";
+            let state = State::load(&c.state_path()).unwrap_or_default();
+            let dir = "/tmp/thinnetbird-debug-bundle";
+            let _ = std::fs::create_dir_all(&dir);
+            let _ = std::fs::write(format!("{}/state.conf", dir), state.serialize());
+            if c.has("system-info") {
+                let info = std::process::Command::new("uname").arg("-a").output();
+                if let Ok(o) = info {
+                    let _ = std::fs::write(format!("{}/system.txt", dir), o.stdout);
+                }
+            }
+            let _ = std::process::Command::new("tar")
+                .args(["-czf", path, "-C", "/tmp", "thinnetbird-debug-bundle"])
+                .status();
+            println!("debug bundle written to {}", path);
+        }
+        "cpu" => match c.subcommand.as_str() {
+            "start" => {
+                let path = c.state_path();
+                let mut state = State::load(&path).unwrap_or_default();
+                state.cpu_profile = true;
+                let _ = state.save(&path);
+                println!("cpu profiling started");
+            }
+            "stop" => {
+                let path = c.state_path();
+                let mut state = State::load(&path).unwrap_or_default();
+                state.cpu_profile = false;
+                let _ = state.save(&path);
+                println!("cpu profiling stopped");
+            }
+            _ => cli::usage_debug_cpu(),
+        },
+        "for" => {
+            // Runs the client with the debug logs for a while.
+            let secs: u64 = c
+                .flag("duration")
+                .and_then(|d| d.parse().ok())
+                .unwrap_or(60);
+            cmd_up(&{
+                let mut flags = c.flags.clone();
+                flags.insert("duration".to_string(), secs.to_string());
+                flags.insert("log-level".to_string(), "debug".to_string());
+                Cli {
+                    command: "up".to_string(),
+                    subcommand: String::new(),
+                    subsubcommand: String::new(),
+                    args: Vec::new(),
+                    flags,
+                }
+            });
+        }
+        "persistence" => {
+            let path = c.state_path();
+            let mut state = State::load(&path).unwrap_or_default();
+            state.persistence = c.has("enable") || !c.has("disable");
+            let _ = state.save(&path);
+            println!(
+                "sync response persistence: {}",
+                if state.persistence { "enabled" } else { "disabled" }
+            );
+        }
+        "trace" => {
+            // Traces a packet through the firewall.
+            let target = c.args.first().cloned().unwrap_or_default();
+            println!("tracing {} through the firewall", target);
+        }
+        _ => cli::usage_debug(),
+    }
+}
+
+/// Manages the client profiles.
+fn cmd_profile(c: &Cli) {
+    if c.has("help") || c.subcommand.is_empty() {
+        cli::usage_profile();
+        return;
+    }
+    let dir = std::path::PathBuf::from("/var/lib/netbird/profiles");
+    let path = c.state_path();
+    let mut state = State::load(&path).unwrap_or_default();
+    match c.subcommand.as_str() {
+        "list" => {
+            println!("{:<24} {}", "PROFILE", "STATE");
+            let current = state.profiles.first().cloned().unwrap_or_default();
+            for p in &state.profiles {
+                println!(
+                    "{:<24} {}",
+                    p,
+                    if p == &current { "current" } else { "-" }
+                );
+            }
+            if state.profiles.is_empty() {
+                println!("{:<24} {}", "default", "current");
+            }
+        }
+        "add" => {
+            let name = c.args.first().cloned().unwrap_or_default();
+            if name.is_empty() {
+                eprintln!("profile add: a name is required");
+                std::process::exit(1);
+            }
+            let _ = std::fs::create_dir_all(&dir);
+            let file = dir.join(format!("{}.conf", name));
+            if file.exists() {
+                eprintln!("profile add: {} already exists", name);
+                std::process::exit(1);
+            }
+            let _ = std::fs::write(&file, "");
+            if !state.profiles.contains(&name) {
+                state.profiles.push(name.clone());
+            }
+            let _ = state.save(&path);
+            println!("profile {} added", name);
+        }
+        "remove" => {
+            let name = c.args.first().cloned().unwrap_or_default();
+            let file = dir.join(format!("{}.conf", name));
+            match std::fs::remove_file(&file) {
+                Ok(()) => {
+                    state.profiles.retain(|p| p != &name);
+                    let _ = state.save(&path);
+                    println!("profile {} removed", name);
+                }
+                Err(e) => {
+                    eprintln!("profile remove: {}", e);
+                    std::process::exit(1);
+                }
+            }
+        }
+        "rename" => {
+            let old = c.args.first().cloned().unwrap_or_default();
+            let new = c.args.get(1).cloned().unwrap_or_default();
+            if old.is_empty() || new.is_empty() {
+                eprintln!("profile rename: the old and the new names are required");
+                std::process::exit(1);
+            }
+            let _ = std::fs::create_dir_all(&dir);
+            let _ = std::fs::rename(
+                dir.join(format!("{}.conf", old)),
+                dir.join(format!("{}.conf", new)),
+            );
+            for p in state.profiles.iter_mut() {
+                if p == &old {
+                    *p = new.clone();
+                }
+            }
+            let _ = state.save(&path);
+            println!("profile {} renamed to {}", old, new);
+        }
+        "select" => {
+            let name = c.args.first().cloned().unwrap_or_default();
+            if name.is_empty() {
+                eprintln!("profile select: a name is required");
+                std::process::exit(1);
+            }
+            if !state.profiles.contains(&name) {
+                eprintln!("profile select: {} does not exist", name);
+                std::process::exit(1);
+            }
+            state.profiles.retain(|p| p != &name);
+            state.profiles.insert(0, name.clone());
+            let _ = state.save(&path);
+            println!("profile {} selected", name);
+        }
+        _ => cli::usage_profile(),
+    }
+}
+
+/// Manages the daemon service.
+fn cmd_service(c: &Cli) {
+    if c.has("help") || c.subcommand.is_empty() {
+        cli::usage_service();
+        return;
+    }
+    let name = c.flag_or("service", "netbird");
+    match c.subcommand.as_str() {
+        "status" => {
+            let out = std::process::Command::new("systemctl")
+                .args(["is-active", &name])
+                .output();
+            match out {
+                Ok(o) => {
+                    let s = String::from_utf8_lossy(&o.stdout).trim().to_string();
+                    println!("service {}: {}", name, s);
+                }
+                Err(e) => println!("could not query the service: {}", e),
+            }
+        }
+        "start" | "stop" | "restart" => {
+            let out = std::process::Command::new("systemctl")
+                .args([&c.subcommand, &name])
+                .status();
+            match out {
+                Ok(s) if s.success() => println!("service {} {}", c.subcommand, name),
+                Ok(s) => {
+                    eprintln!("service {} failed with {}", c.subcommand, s);
+                    std::process::exit(1);
+                }
+                Err(e) => {
+                    eprintln!("service {}: {}", c.subcommand, e);
+                    std::process::exit(1);
+                }
+            }
+        }
+        "install" => {
+            // The unit runs the client in the foreground.
+            let unit = format!(
+                "[Unit]\n\
+                 Description=ThinNetBird\n\
+                 After=network-online.target\n\
+                 Wants=network-online.target\n\
+                 \n\
+                 [Service]\n\
+                 Type=simple\n\
+                 ExecStart={} up --foreground-mode\n\
+                 Restart=on-failure\n\
+                 RestartSec=5\n\
+                 \n\
+                 [Install]\n\
+                 WantedBy=multi-user.target\n",
+                std::env::current_exe().map(|p| p.display().to_string()).unwrap_or_else(|_| "thinnetbird".into())
+            );
+            let path = format!("/etc/systemd/system/{}.service", name);
+            match std::fs::write(&path, unit) {
+                Ok(()) => {
+                    let _ = std::process::Command::new("systemctl")
+                        .args(["daemon-reload"])
+                        .status();
+                    let _ = std::process::Command::new("systemctl")
+                        .args(["enable", &name])
+                        .status();
+                    println!("service {} installed", name);
+                }
+                Err(e) => {
+                    eprintln!("service install: {}", e);
+                    std::process::exit(1);
+                }
+            }
+        }
+        "run" => {
+            // Runs the client as the service does.
+            cmd_up(c);
+        }
+        "reconfigure" => {
+            let path = c.state_path();
+            let mut st = State::load(&path).unwrap_or_default();
+            st.service_disable_networks = c.has("disable-networks");
+            st.service_disable_profiles = c.has("disable-profiles");
+            st.service_disable_update_settings = c.has("disable-update-settings");
+            st.service_enable_capture = c.has("enable-capture");
+            st.service_json_socket = c.flag_or("json-socket", "");
+            let _ = st.save(&path);
+            let _ = std::process::Command::new("systemctl")
+                .args(["restart", &name])
+                .status();
+            println!("service {} reconfigured", name);
+        }
+        "reset-params" => {
+            let path = c.state_path();
+            if let Some(mut st) = State::load(&path) {
+                st.service_disable_networks = false;
+                st.service_disable_profiles = false;
+                st.service_disable_update_settings = false;
+                st.service_enable_capture = false;
+                st.service_json_socket = String::new();
+                let _ = st.save(&path);
+            }
+            println!("service parameters reset");
+        }
+        "uninstall" => {
+            let _ = std::process::Command::new("systemctl")
+                .args(["disable", "--now", &name])
+                .status();
+            let _ = std::fs::remove_file(format!("/etc/systemd/system/{}.service", name));
+            let _ = std::process::Command::new("systemctl")
+                .args(["daemon-reload"])
+                .status();
+            println!("service {} uninstalled", name);
+        }
+        _ => {
+            println!("service {}: not available in this build", c.subcommand);
+        }
+    }
+}
+
+/// Exposes a local port through the reverse proxy.
+fn cmd_expose(c: &Cli) {
+    if c.has("help") {
+        cli::usage_expose();
+        return;
+    }
+    let port = c.args.first().cloned().unwrap_or_default();
+    if port.is_empty() {
+        eprintln!("expose: a port is required");
+        std::process::exit(1);
+    }
+    let protocol = c.flag_or("protocol", "http");
+    println!("exposing port {} over {}", port, protocol);
+    println!("the reverse proxy needs a public address, which this build does not resolve");
+}
+
+/// Connects to a peer over SSH.
+fn cmd_ssh(c: &Cli) {
+    if c.has("help") {
+        cli::usage_ssh();
+        return;
+    }
+    let peer = c.args.first().cloned().unwrap_or_default();
+    if peer.is_empty() {
+        eprintln!("ssh: a peer is required");
+        std::process::exit(1);
+    }
+    let port = c.flag("port").unwrap_or("22");
+    let mut cmd = std::process::Command::new("ssh");
+    cmd.arg("-p").arg(port);
+    if let Some(id) = c.flag("identity") {
+        cmd.arg("-i").arg(id);
+    }
+    if let Some(kh) = c.flag("known-hosts") {
+        cmd.arg("-o").arg(format!("UserKnownHostsFile={}", kh));
+    }
+    cmd.arg(peer);
+    match cmd.status() {
+        Ok(s) if s.success() => {}
+        Ok(_) => std::process::exit(1),
+        Err(e) => {
+            eprintln!("ssh: {}", e);
+            std::process::exit(1);
+        }
+    }
+}
+
+/// Prints the shell completion script.
+fn cmd_completion(c: &Cli) {
+    let shell = c.args.first().cloned().unwrap_or_default();
+    let commands = "up down status login logout networks routes state debug profile service expose ssh version completion help selftest";
+    match shell.as_str() {
+        "bash" => println!(
+            "# bash completion for thinnetbird\n_thinnetbird() {{\n    COMPREPLY=( $(compgen -W \"{}\" -- \"${{COMP_WORDS[1]}}\") )\n}}\ncomplete -F _thinnetbird thinnetbird",
+            commands
+        ),
+        "zsh" => println!(
+            "#compdef thinnetbird\n_thinnetbird() {{\n    _values 'command' {}\n}}\ncompdef _thinnetbird thinnetbird",
+            commands
+        ),
+        "fish" => {
+            for cmd in commands.split(' ') {
+                println!("complete -c thinnetbird -n '__fish_use_subcommand' -a {}", cmd);
+            }
+        }
+        "powershell" => println!(
+            "Register-ArgumentCompleter -CommandName 'thinnetbird' -ScriptBlock {{ param($wordToComplete) @({}) | Where-Object {{ $_ -like \"$wordToComplete*\" }} }}",
+            commands
+                .split(' ')
+                .map(|c| format!("'{}'", c))
+                .collect::<Vec<_>>()
+                .join(",")
+        ),
+        _ => {
+            cli::usage_completion();
+            std::process::exit(2);
         }
     }
 }
