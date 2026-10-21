@@ -1,0 +1,284 @@
+//! NetBird management service client.
+//!
+//! Replica of upstream's `shared/management/client/grpc.go`, on top of the
+//! own HTTP/2 client.
+//!
+//! Flow:
+//!   1. `GetServerKey` → server's X25519 public key (unencrypted).
+//!   2. `Login` → `LoginRequest` encrypted with NaCl box against that key.
+//!   3. `Sync` → stream of encrypted `SyncResponse` (network map).
+
+use crate::h2client::{grpc_status, first_message, H2Conn, MgmtConn};
+use crate::nacl::PeerKey;
+use crate::pb;
+use crate::tls;
+use prost::Message;
+
+const SVC: &str = "management.ManagementService";
+
+/// Management server client.
+pub struct MgmtClient {
+    conn: MgmtConn,
+    key: PeerKey,
+    server_key: [u8; 32],
+    authority: String,
+    /// Session token (JWT) for authenticated calls.
+    token: Option<String>,
+}
+
+impl MgmtClient {
+    /// Connects to the management server and fetches its public key.
+    pub fn connect(host: &str, port: u16) -> Result<Self, String> {
+        let cfg = tls::client_config().map_err(|e| e.to_string())?;
+        let cfg = std::sync::Arc::new(cfg);
+        let stream = tls::connect(host, port, &cfg).map_err(|e| format!("tls: {}", e))?;
+        let conn = H2Conn::new(stream).start().map_err(|e| format!("h2: {}", e))?;
+
+        let mut me = Self {
+            conn,
+            key: PeerKey::generate(),
+            server_key: [0u8; 32],
+            authority: host.to_string(),
+            token: None,
+        };
+        me.server_key = me.get_server_key()?;
+        Ok(me)
+    }
+
+    /// `GetServerKey(Empty) returns (ServerKeyResponse)`.
+    pub fn get_server_key(&mut self) -> Result<[u8; 32], String> {
+        let resp = self
+            .conn
+            .call(
+                &format!("/{}/GetServerKey", SVC),
+                &self.authority,
+                &self.extra_headers(),
+                &[],
+            )
+            .map_err(|e| e.to_string())?;
+        grpc_status(&resp)?;
+        let body = first_message(&resp.body).ok_or("empty response")?;
+        let sk = pb::ServerKeyResponse::decode(body).map_err(|e| e.to_string())?;
+        let raw = base64_decode(&sk.key).ok_or("invalid server key")?;
+        if raw.len() != 32 {
+            return Err("server key with invalid length".into());
+        }
+        let mut out = [0u8; 32];
+        out.copy_from_slice(&raw);
+        Ok(out)
+    }
+
+    /// `Login(EncryptedMessage) returns (EncryptedMessage)`.
+    ///
+    /// The body is encrypted with NaCl box: server key + our key.
+    pub fn login(&mut self, setup_key: &str, meta: pb::PeerSystemMeta) -> Result<pb::LoginResponse, String> {
+        let req = pb::LoginRequest {
+            setup_key: setup_key.to_string(),
+            meta: Some(meta),
+            jwt_token: String::new(),
+            peer_keys: None,
+            dns_labels: vec![],
+        };
+        let body = prost::Message::encode_to_vec(&req);
+        let sealed = self.key.seal(&self.server_key, &body);
+        let env = pb::EncryptedMessage {
+            wg_pub_key: self.key.public_base64(),
+            body: sealed.into(),
+            version: 0,
+        };
+        let payload = prost::Message::encode_to_vec(&env);
+
+        let resp = self
+            .conn
+            .call(
+                &format!("/{}/Login", SVC),
+                &self.authority,
+                &self.extra_headers(),
+                &payload,
+            )
+            .map_err(|e| e.to_string())?;
+        grpc_status(&resp)?;
+        let raw = first_message(&resp.body).ok_or("empty response")?;
+        let env = pb::EncryptedMessage::decode(raw).map_err(|e| e.to_string())?;
+        let plain = self
+            .key
+            .open(&self.server_key, &env.body)
+            .ok_or("could not decrypt server response")?;
+        pb::LoginResponse::decode(plain.as_slice()).map_err(|e| e.to_string())
+    }
+
+    /// `GetDeviceAuthorizationFlow(EncryptedMessage) returns (EncryptedMessage)`.
+    ///
+    /// The response is ENCRYPTED with NaCl box: used to validate encryption
+    /// against the real server without needing to authenticate.
+    pub fn device_authorization_flow(
+        &mut self,
+    ) -> Result<pb::DeviceAuthorizationFlow, String> {
+        let req = pb::DeviceAuthorizationFlowRequest {};
+        let body = prost::Message::encode_to_vec(&req);
+        let sealed = self.key.seal(&self.server_key, &body);
+        let env = pb::EncryptedMessage {
+            wg_pub_key: self.key.public_base64(),
+            body: sealed.into(),
+            version: 0,
+        };
+        let payload = prost::Message::encode_to_vec(&env);
+
+        let resp = self
+            .conn
+            .call(
+                &format!("/{}/GetDeviceAuthorizationFlow", SVC),
+                &self.authority,
+                &self.extra_headers(),
+                &payload,
+            )
+            .map_err(|e| e.to_string())?;
+        grpc_status(&resp)?;
+        let raw = first_message(&resp.body).ok_or("empty response")?;
+        let env = pb::EncryptedMessage::decode(raw).map_err(|e| e.to_string())?;
+        let plain = self
+            .key
+            .open(&self.server_key, &env.body)
+            .ok_or("could not decrypt server response")?;
+        pb::DeviceAuthorizationFlow::decode(plain.as_slice()).map_err(|e| e.to_string())
+    }
+
+    /// Builds the peer metadata sent on login.
+    pub fn peer_meta(hostname: &str) -> pb::PeerSystemMeta {
+        pb::PeerSystemMeta {
+            hostname: hostname.to_string(),
+            go_os: "linux".to_string(),
+            kernel: kernel_version(),
+            core: std::env::consts::ARCH.to_string(),
+            platform: "linux".to_string(),
+            os: "linux".to_string(),
+            netbird_version: "0.1.0-thinnetbird".to_string(),
+            ui_version: String::new(),
+            kernel_version: kernel_version(),
+            os_version: os_version(),
+            network_addresses: vec![],
+            sys_serial_number: String::new(),
+            sys_product_name: String::new(),
+            sys_manufacturer: String::new(),
+            environment: None,
+            files: vec![],
+            flags: None,
+            capabilities: vec![],
+            // SyncMessageVersion::Base: the server sends an expanded network
+            // map instead of the "components" format, which would have to be
+            // recomputed locally.
+            sync_message_version: 0,
+            certificate_proofs: vec![],
+        }
+    }
+
+    /// `Sync(EncryptedMessage) returns (stream EncryptedMessage)`.
+    ///
+    /// Opens the stream and returns the first `SyncResponse` (the network map).
+    pub fn sync(&mut self) -> Result<pb::SyncResponse, String> {
+        let req = pb::SyncRequest { meta: None };
+        let body = prost::Message::encode_to_vec(&req);
+        let sealed = self.key.seal(&self.server_key, &body);
+        let env = pb::EncryptedMessage {
+            wg_pub_key: self.key.public_base64(),
+            body: sealed.into(),
+            version: 0,
+        };
+        let payload = prost::Message::encode_to_vec(&env);
+
+        let stream_id = self
+            .conn
+            .open_stream(
+                &format!("/{}/Sync", SVC),
+                &self.authority,
+                &self.extra_headers(),
+                &payload,
+            )
+            .map_err(|e| e.to_string())?;
+
+        let msg = self
+            .conn
+            .recv_message(stream_id)
+            .map_err(|e| e.to_string())?
+            .ok_or("stream closed without sending data")?;
+        let env = pb::EncryptedMessage::decode(msg.as_slice()).map_err(|e| e.to_string())?;
+        let plain = self
+            .key
+            .open(&self.server_key, &env.body)
+            .ok_or("could not decrypt the SyncResponse")?;
+        pb::SyncResponse::decode(plain.as_slice()).map_err(|e| e.to_string())
+    }
+
+    /// Extra headers (session token).
+    fn extra_headers(&self) -> Vec<(String, String)> {
+        match &self.token {
+            Some(t) => vec![("authorization".into(), format!("Bearer {}", t))],
+            None => vec![],
+        }
+    }
+
+    /// Public key of the peer (WireGuard identity).
+    pub fn public_key(&self) -> String {
+        self.key.public_base64()
+    }
+
+    /// The peer key pair, so the signal channel can reuse the same identity.
+    pub fn key(&self) -> &PeerKey {
+        &self.key
+    }
+
+    /// Server public key (for diagnostics).
+    pub fn server_key_for_print(&self) -> [u8; 32] {
+        self.server_key
+    }
+}
+
+/// Kernel version string (best effort).
+fn kernel_version() -> String {
+    std::fs::read_to_string("/proc/sys/kernel/osrelease")
+        .map(|s| s.trim().to_string())
+        .unwrap_or_default()
+}
+
+/// OS version string (best effort).
+fn os_version() -> String {
+    std::fs::read_to_string("/etc/os-release")
+        .ok()
+        .and_then(|s| {
+            s.lines()
+                .find(|l| l.starts_with("PRETTY_NAME="))
+                .map(|l| l.trim_start_matches("PRETTY_NAME=").trim_matches('"').to_string())
+        })
+        .unwrap_or_default()
+}
+
+/// Standard base64 with padding (NetBird keys are base64).
+pub fn base64_decode(s: &str) -> Option<Vec<u8>> {
+    fn val(c: u8) -> Option<u8> {
+        match c {
+            b'A'..=b'Z' => Some(c - b'A'),
+            b'a'..=b'z' => Some(c - b'a' + 26),
+            b'0'..=b'9' => Some(c - b'0' + 52),
+            b'+' => Some(62),
+            b'/' => Some(63),
+            _ => None,
+        }
+    }
+    let bytes: Vec<u8> = s.bytes().filter(|b| !b.is_ascii_whitespace()).collect();
+    let mut out = Vec::new();
+    let mut acc: u32 = 0;
+    let mut bits = 0u32;
+    for b in bytes {
+        if b == b'=' {
+            break;
+        }
+        let v = val(b)? as u32;
+        acc = (acc << 6) | v;
+        bits += 6;
+        if bits >= 8 {
+            bits -= 8;
+            out.push((acc >> bits) as u8);
+        }
+    }
+    Some(out)
+}

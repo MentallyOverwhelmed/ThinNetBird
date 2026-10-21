@@ -1,36 +1,36 @@
 # ThinNetBird
 
-Cliente NetBird reimplementado desde cero, con el objetivo de ocupar **≤ 1 MB**
-(unidos, el actual cliente oficial ocupa **41 MB**).
+NetBird client reimplemented from scratch, with the goal of occupying **≤ 1 MB**
+(together, the current official client occupies **41 MB**).
 
-Objetivo: dispositivos con poco espacio (routers OpenWrt, handheld, contenedores
-en RAM, imágenes squashfs).
+Goal: devices with little space (OpenWrt routers, handhelds, containers
+in RAM, squashfs images).
 
 ## TL;DR
 
-**Sí, es factible**, pero solo si se cambian tres decisiones que hoy trae el
-cliente oficial:
+**Yes, it is feasible**, but only if three decisions currently made by the
+official client are changed:
 
-| Decisión | Cliente oficial (41 MB) | ThinNetBird |
+| Decision | Official client (41 MB) | ThinNetBird |
 |---|---|---|
-| Lenguaje | Go (runtime solo ya son 1.16 MB) | Rust o C |
-| WireGuard | userspace (`wireguard-go`) | **kernel** vía netlink (o userspace propio) |
-| gRPC/protobuf | `grpc-go` + `grpc-gateway` + OTel | **a mano**: HTTP/2 + framing gRPC + protobuf parcial |
-| TLS | `crypto/tls` embebido | `rustls` estático o OpenSSL del sistema |
+| Language | Go (runtime alone is 1.16 MB) | Rust or C |
+| WireGuard | userspace (`wireguard-go`) | **kernel** via netlink (or own userspace) |
+| gRPC/protobuf | `grpc-go` + `grpc-gateway` + OTel | **by hand**: HTTP/2 + gRPC framing + partial protobuf |
+| TLS | embedded `crypto/tls` | static `rustls` or system OpenSSL |
 
-El presupuesto realista de tamaño está en
-**[docs/FEASIBILITY.md](docs/FEASIBILITY.md)** y el protocolo que hay que
-implementar está detallado en **[docs/PROTOCOL.md](docs/PROTOCOL.md)**.
+The realistic size budget is in
+**[docs/FEASIBILITY.md](docs/FEASIBILITY.md)** and the protocol to be
+implemented is detailed in **[docs/PROTOCOL.md](docs/PROTOCOL.md)**.
 
-Los **resultados medidos** del spike (fase 0) están en
+The **measured results** of the spike (phase 0) are in
 **[docs/RESULTS.md](docs/RESULTS.md)**.
 
-### Estado actual: spike completado ✅
+### Current status: spike completed ✅
 
-El esqueleto ya compila y **corre en las 7 arquitecturas** de la matriz de
-NetBird, todas por debajo de 1 MiB:
+The skeleton already compiles and **runs on all 7 architectures** of NetBird's
+matrix, all below 1 MiB:
 
-| Target | Tamaño |
+| Target | Size |
 |---|---:|
 | i686 (386) | 337,0 KiB |
 | armv7 hardfloat | 395,4 KiB |
@@ -40,27 +40,27 @@ NetBird, todas por debajo de 1 MiB:
 | mips32 BE | 548,4 KiB |
 | x86_64 | 663,5 KiB |
 
-El esqueleto ya incluye TLS 1.3, protobuf, NaCl box (cifrado del canal de
-gestión), HTTP/2 + framing gRPC, netlink de WireGuard (crea y configura
-interfaces reales, verificado con `wg(8)`) y STUN/ICE.
+The skeleton already includes TLS 1.3, protobuf, NaCl box (management channel
+encryption), HTTP/2 + gRPC framing, WireGuard netlink (creates and configures
+real interfaces, verified with `wg(8)`) and STUN/ICE.
 
-## Documentos
+## Documents
 
-- [docs/FEASIBILITY.md](docs/FEASIBILITY.md) — análisis de viabilidad, presupuesto
-  de bytes por componente, riesgos y roadmap.
-- [docs/PROTOCOL.md](docs/PROTOCOL.md) — la superficie de protocolo real que hay
-  que hablar con el servidor de NetBird (RPCs, mensajes, criptografía).
+- [docs/FEASIBILITY.md](docs/FEASIBILITY.md) — feasibility analysis, byte
+  budget per component, risks and roadmap.
+- [docs/PROTOCOL.md](docs/PROTOCOL.md) — the real protocol surface to be
+  spoken with the NetBird server (RPCs, messages, cryptography).
 
-## Estado
+## Status
 
-Pre-planificación. El repositorio está vacío a propósito: primero se valida el
-presupuesto de tamaño con un *spike* (ver roadmap, fase 0) antes de escribir el
-cliente completo.
+Pre-planning. The repository is intentionally empty: first the size budget is
+validated with a *spike* (see roadmap, phase 0) before writing the complete
+client.
 
-## Referencias
+## References
 
 - NetBird `v0.81.3` (2026-10-19), commit `aa0f569`.
-- Licencia del lado cliente: BSD-3-Clause. Los directorios `management/`,
-  `signal/` y `relay/` del upstream (servidores) son AGPL-3.0-only: no se copia
-  código de ahí, solo se usan los `.proto` (`shared/`, BSD-3) como especificación
-  de interoperabilidad.
+- Client-side license: BSD-3-Clause. The `management/`,
+  `signal/` and `relay/` directories of upstream (servers) are AGPL-3.0-only: no
+  code is copied from there, only the `.proto` files (`shared/`, BSD-3) are used
+  as an interoperability specification.

@@ -1,34 +1,34 @@
 #!/usr/bin/env bash
-# Valida los binarios cross-compilados ejecutandolos dentro de Docker.
+# Validates cross-compiled binaries by running them inside Docker.
 #
-# Dos modos:
-#   * imagen multi-arch nativa (linux/arm/v7, linux/arm64, ...) -> usa binfmt_misc
-#   * qemu-user-static dentro de un contenedor amd64 (para mips/mipsel, sin
-#     imagen multi-arch en Docker Hub)
+# Two modes:
+#   * native multi-arch image (linux/arm/v7, linux/arm64, ...) -> uses binfmt_misc
+#   * qemu-user-static inside an amd64 container (for mips/mipsel, without
+#     multi-arch image on Docker Hub)
 #
-# Uso: scripts/test-docker.sh [target...]
+# Usage: scripts/test-docker.sh [target...]
 
 set -uo pipefail
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 SPIKE="$ROOT/spike"
 IMAGE="${TNB_TEST_IMAGE:-debian:bookworm-slim}"
-# podman (rootless, sin permisos especiales) o docker.
+# podman (rootless, no special permissions) or docker.
 DOCKER_CMD="${TNB_DOCKER:-podman}"
 WORK="$ROOT/.docker-test"
 mkdir -p "$WORK"
 
-# rust_target | plataforma docker | modo
+# rust_target | docker platform | mode
 TARGETS=(
     "x86_64-unknown-linux-musl|linux/amd64|native"
     "i686-unknown-linux-musl|linux/386|native"
     "aarch64-unknown-linux-musl|linux/arm64|native"
     "arm-unknown-linux-musleabihf|linux/arm/v7|native"
-    "arm-unknown-linux-musleabi|linux/arm/v6|qemu"  # no hay imagen arm/v6 en Docker Hub
+    "arm-unknown-linux-musleabi|linux/arm/v6|qemu"  # no arm/v6 image on Docker Hub
     "mips-unknown-linux-musl|linux/mips|qemu"
     "mipsel-unknown-linux-musl|linux/mipsle|qemu"
 )
 
-# binario qemu-user-static por arquitectura
+# qemu-user-static binary per architecture
 qemu_for() {
     case "$1" in
         mips-unknown-linux-musl) echo qemu-mips-static ;;
@@ -45,7 +45,7 @@ run_target() {
     local target="$1" platform="$2" mode="$3"
     local bin="$SPIKE/target/$target/release/thinnetbird-spike"
     if [ ! -f "$bin" ]; then
-        printf '  %-32s %s\n' "$target" "SIN BINARIO"
+        printf '  %-32s %s\n' "$target" "NO BINARY"
         return 1
     fi
     local size
@@ -61,7 +61,7 @@ run_target() {
         local qpath="/usr/lib/qemu/$qemu"
         [ -f "$qpath" ] || qpath=$(command -v "$qemu" 2>/dev/null)
         if [ ! -f "$qpath" ]; then
-            printf '  %-32s %s\n' "$target" "FALTA $qemu"
+            printf '  %-32s %s\n' "$target" "MISSING $qemu"
             return 1
         fi
         out=$($DOCKER_CMD run --rm -v "$bin:/tnb:ro" -v "$qpath:/qemu:ro" \
@@ -73,12 +73,12 @@ run_target() {
         printf '  %-32s %8s B   OK   %s\n' "$target" "$size" "$(echo "$out" | head -1)"
         return 0
     fi
-    printf '  %-32s %8s B   FALLO (rc=%s)\n' "$target" "$size" "$rc"
+    printf '  %-32s %8s B   FAIL (rc=%s)\n' "$target" "$size" "$rc"
     echo "$out" | head -5 | sed 's/^/      /'
     return 1
 }
 
-echo "== validacion en Docker ($IMAGE) =="
+echo "== Docker validation ($IMAGE) =="
 if [ $# -gt 0 ]; then
     for want in "$@"; do
         for row in "${TARGETS[@]}"; do
@@ -92,5 +92,5 @@ else
         IFS='|' read -r t p m <<< "$row"
         if run_target "$t" "$p" "$m"; then ok=$((ok+1)); else fail=$((fail+1)); fi
     done
-    echo "== $ok OK, $fail fallos =="
+    echo "== $ok OK, $fail failures =="
 fi

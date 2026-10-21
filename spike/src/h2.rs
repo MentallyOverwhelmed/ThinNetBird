@@ -1,14 +1,14 @@
-//! HTTP/2 mínimo + framing gRPC, escritos a mano.
+//! Minimal HTTP/2 + gRPC framing, hand-written.
 //!
-//! gRPC sobre HTTP/2 se reduce a:
-//!   - `POST /<paquete>.<Servicio>/<Método>` con `content-type: application/grpc`
-//!   - cada mensaje: 1 byte de flags + 4 bytes de longitud (big endian)
-//!   - `grpc-status` / `grpc-message` en los trailers
+//! gRPC over HTTP/2 reduces to:
+//!   - `POST /<package>.<Service>/<Method>` with `content-type: application/grpc`
+//!   - each message: 1 byte of flags + 4 bytes of length (big endian)
+//!   - `grpc-status` / `grpc-message` in the trailers
 //!
-//! La parte cara de HTTP/2 es HPACK. Aquí se usa sólo la tabla estática y
-//! codificación "literal sin indexar" (nunca se indexa dinámicamente), que es
-//! legal en HTTP/2 y suficiente para un cliente que envía las mismas cabeceras
-//! siempre.
+//! The expensive part of HTTP/2 is HPACK. Here only the static table and
+//! "literal without indexing" encoding (never dynamically indexed) are used,
+//! which is legal in HTTP/2 and sufficient for a client that always sends the
+//! same headers.
 
 pub const FRAME_DATA: u8 = 0x0;
 pub const FRAME_HEADERS: u8 = 0x1;
@@ -24,7 +24,7 @@ pub const FLAG_ACK: u8 = 0x1;
 pub const FLAG_END_STREAM: u8 = 0x1;
 pub const FLAG_END_HEADERS: u8 = 0x4;
 
-/// Cabecera HTTP/2 (nombre, valor) con su codificación HPACK.
+/// HTTP/2 header (name, value) with its HPACK encoding.
 pub struct Header {
     pub name: &'static str,
     pub value: Vec<u8>,
@@ -52,14 +52,14 @@ pub fn encode_frame(ty: u8, flags: u8, stream_id: u32, payload: &[u8], out: &mut
     out.extend_from_slice(payload);
 }
 
-/// Prefijo de 5 bytes de un mensaje gRPC.
+/// 5-byte prefix of a gRPC message.
 pub fn grpc_frame(msg: &[u8], out: &mut Vec<u8>) {
-    out.push(0); // sin compresión
+    out.push(0); // no compression
     out.extend_from_slice(&(msg.len() as u32).to_be_bytes());
     out.extend_from_slice(msg);
 }
 
-/// Lee un mensaje gRPC de un buffer, devuelve (mensaje, resto).
+/// Reads a gRPC message from a buffer, returns (message, rest).
 pub fn grpc_unframe(buf: &[u8]) -> Option<(&[u8], &[u8])> {
     if buf.len() < 5 {
         return None;
@@ -71,7 +71,7 @@ pub fn grpc_unframe(buf: &[u8]) -> Option<(&[u8], &[u8])> {
     Some((&buf[5..5 + len], &buf[5 + len..]))
 }
 
-/// Petición gRPC completa: headers + cuerpo en un stream nuevo.
+/// Complete gRPC request: headers + body on a new stream.
 pub fn grpc_request(
     stream_id: u32,
     service_method: &str,
@@ -118,27 +118,27 @@ pub fn grpc_request(
     encode_frame(FRAME_DATA, 0, stream_id, &body, out);
 }
 
-/// SETTINGS vacío (la configuración real iría aquí).
+/// Empty SETTINGS (real configuration would go here).
 pub fn settings(out: &mut Vec<u8>) {
     encode_frame(FRAME_SETTINGS, 0, 0, &[], out);
 }
 
-/// Decodifica una cabecera HPACK "literal sin indexar" (lo que emitimos nosotros
-/// y lo que aceptamos de un servidor propio). Suficiente para leer `grpc-status`.
+/// Decodes an HPACK "literal without indexing" header (what we emit
+/// and what we accept from our own server). Enough to read `grpc-status`.
 pub fn decode_headers(buf: &[u8]) -> Vec<(String, String)> {
     let mut out = Vec::new();
     let mut i = 0usize;
     while i < buf.len() {
         let b = buf[i];
         if b & 0x80 != 0 {
-            // indexed header field: no lo decodificamos (no lo usamos).
+            // indexed header field: not decoded (not used).
             break;
         }
         i += 1;
         if i >= buf.len() {
             break;
         }
-        // nombre
+        // name
         let (name, ni) = match hpack_read_str(buf, i) {
             Some(v) => v,
             None => break,
@@ -162,7 +162,7 @@ fn hpack_read_str(buf: &[u8], mut i: usize) -> Option<(String, usize)> {
     let mut len = (buf[i] & 0x7f) as usize;
     i += 1;
     if len == 0x7f {
-        // longitud extendida
+        // extended length
         let mut shift = 0;
         loop {
             if i >= buf.len() {
@@ -183,7 +183,7 @@ fn hpack_read_str(buf: &[u8], mut i: usize) -> Option<(String, usize)> {
     let raw = &buf[i..i + len];
     i += len;
     if huff {
-        // No se decodifica huffman: no lo usamos en el servidor.
+        // Huffman not decoded: not used on the server.
         return None;
     }
     Some((String::from_utf8_lossy(raw).into_owned(), i))
