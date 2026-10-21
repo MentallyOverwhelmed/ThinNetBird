@@ -3,7 +3,7 @@ rustflags = [
     # panic=abort ya no necesita tablas de desenrollado: ~97 KB de .eh_frame
     # que no aportan nada (a cambio: sin backtraces symbolizados).
     "-C", "force-unwind-tables=no",
-    # Binario no-PIE: elimina .rela.dyn (~34 KB) y permite mejor optimización.
+    # Non-PIE binary: drops .rela.dyn (~34 KB) and allows better optimization.
     "-C", "relocation-model=static",
 ]
 

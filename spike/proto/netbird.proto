@@ -121,6 +121,18 @@ message DNSSettingsCompact {
   repeated string disabled_management_group_ids = 1;
 }
 
+message DeviceAuthorizationFlow {
+  // An IDP provider , (eg. Auth0)
+  provider Provider = 1;
+  ProviderConfig ProviderConfig = 2;
+
+  enum provider {
+    HOSTED = 0;
+  }
+}
+
+message DeviceAuthorizationFlowRequest {}
+
 message Empty {}
 
 message EncryptedMessage {
@@ -201,7 +213,7 @@ message FlowConfig {
   string url = 1;
   string tokenPayload = 2;
   string tokenSignature = 3;
-  google.protobuf.Duration interval = 4;
+
   bool enabled = 5;
 
   // counters determines if flow packets and bytes counters should be sent
@@ -288,7 +300,7 @@ message LoginResponse {
   //   field unset (nil)        → no info; client keeps any deadline it had
   //   set, seconds=0 nanos=0   → explicit "expiry disabled" / non-SSO peer
   //   set, valid timestamp     → new absolute UTC deadline
-  google.protobuf.Timestamp sessionExpiresAt = 4;
+
 }
 
 message MachineUserIndexes {
@@ -524,6 +536,21 @@ message NetworkRouterList {
   repeated NetworkRouterEntry entries = 1;
 }
 
+message PKCEAuthorizationFlow {
+  ProviderConfig ProviderConfig = 1;
+}
+
+message PKCEAuthorizationFlowRequest {
+  // SessionExtend indicates the flow will renew the SSO session of a peer that
+  // is already registered, rather than log in or register one. An extend is
+  // bound to the account that peer belongs to, so the server must not answer it
+  // with a configuration that lets the IdP reply from whatever session is
+  // already active: with several accounts signed in at the IdP that need not be
+  // the peer's own, and the resulting token is rejected as a peer/user mismatch
+  // with no way for the user to correct it.
+  bool SessionExtend = 1;
+}
+
 message PeerCompact {
   // Raw 32-byte WireGuard public key (no base64 wrapping).
   bytes wg_pub_key = 1;
@@ -720,6 +747,34 @@ message ProtectedHostConfig {
   string password = 3;
 }
 
+message ProviderConfig {
+  // An IDP application client id
+  string ClientID = 1;
+  // Deprecated: use embedded IdP for providers that require a client secret (e.g. Google Workspace).
+  string ClientSecret = 2 [deprecated = true];
+  // An IDP API domain
+  // Deprecated. Use a DeviceAuthEndpoint and TokenEndpoint
+  string Domain = 3;
+  // An Audience for validation
+  string Audience = 4;
+  // DeviceAuthEndpoint is an endpoint to request device authentication code.
+  string DeviceAuthEndpoint = 5;
+  // TokenEndpoint is an endpoint to request auth token.
+  string TokenEndpoint = 6;
+  // Scopes provides the scopes to be included in the token request
+  string Scope = 7;
+  // UseIDToken indicates if the id token should be used for authentication
+  bool UseIDToken = 8;
+  // AuthorizationEndpoint is the endpoint of an IDP manager where clients can obtain authorization code.
+  string AuthorizationEndpoint = 9;
+  // RedirectURLs handles authorization code from IDP manager
+  repeated string RedirectURLs = 10;
+  // DisablePromptLogin makes the PKCE flow to not prompt the user for login
+  bool DisablePromptLogin = 11;
+  // LoginFlags sets the PKCE flow login details 
+  uint32 LoginFlag = 12;
+}
+
 message ProxyPatch {
   option deprecated = true;
 
@@ -872,7 +927,7 @@ message ServerKeyResponse {
   // Server's Wireguard public key
   string key = 1;
   // Key expiration timestamp after which the key should be fetched again by the client
-  google.protobuf.Timestamp expiresAt = 2;
+
   // Version of the Netbird Management Service protocol
   int32 version = 3;
 }
@@ -917,7 +972,7 @@ message SyncResponse {
   //   set, seconds=0 nanos=0   → explicit "expiry disabled" or peer is not
   //                              SSO-registered; client clears its anchor
   //   set, valid timestamp     → new absolute UTC deadline
-  google.protobuf.Timestamp sessionExpiresAt = 7;
+
 
   // NetworkMapEnvelope carries the component-based wire format for peers that
   // advertise PeerCapabilityComponentNetworkMap. When set, NetworkMap (field 5)

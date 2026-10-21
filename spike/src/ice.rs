@@ -1,0 +1,393 @@
+//! Minimal ICE implementation: enough for the NetBird peer handshake.
+//!
+//! The upstream client uses pion/ice, which is a full ICE agent. This is a
+//! reduced version that covers what a peer-to-peer connection needs:
+//!
+//! * host candidates (local interface addresses) and server reflexive
+//!   candidates (discovered with a STUN binding request),
+//! * trickle of candidates over the signal channel,
+//! * connectivity checks (STUN binding requests with ICE short-term
+//!   credentials) and the corresponding responses,
+//! * selection of the first pair that answers.
+//!
+//! Candidate serialization follows RFC 5245 section 15.1, the same format
+//! pion uses (`ice.MarshalCandidate` / `ice.UnmarshalCandidate`).
+
+use std::io;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+
+use crate::stun::{self, IceCredentials};
+
+/// Candidate type.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum CandidateType {
+    Host,
+    Srflx,
+    Prflx,
+    Relay,
+}
+
+impl CandidateType {
+    fn as_str(&self) -> &'static str {
+        match self {
+            CandidateType::Host => "host",
+            CandidateType::Srflx => "srflx",
+            CandidateType::Prflx => "prflx",
+            CandidateType::Relay => "relay",
+        }
+    }
+
+    fn from_str(s: &str) -> Option<CandidateType> {
+        match s {
+            "host" => Some(CandidateType::Host),
+            "srflx" => Some(CandidateType::Srflx),
+            "prflx" => Some(CandidateType::Prflx),
+            "relay" => Some(CandidateType::Relay),
+            _ => None,
+        }
+    }
+
+    /// Type preference (RFC 5245).
+    fn preference(&self) -> u32 {
+        match self {
+            CandidateType::Host => 126,
+            CandidateType::Prflx => 110,
+            CandidateType::Srflx => 100,
+            CandidateType::Relay => 0,
+        }
+    }
+}
+
+/// An ICE candidate.
+#[derive(Clone, Debug)]
+pub struct Candidate {
+    pub foundation: String,
+    pub component: u8,
+    pub transport: String,
+    pub priority: u32,
+    pub address: IpAddr,
+    pub port: u16,
+    pub kind: CandidateType,
+    pub raddr: Option<IpAddr>,
+    pub rport: Option<u16>,
+}
+
+impl Candidate {
+    /// Builds a candidate with the standard priority computation.
+    pub fn new(kind: CandidateType, address: IpAddr, port: u16, component: u8) -> Self {
+        let local_pref = 65535 - (65535 - (match address {
+            IpAddr::V4(v4) => v4.octets()[3] as u32,
+            IpAddr::V6(v6) => v6.octets()[15] as u32,
+        }));
+        let priority =
+            (kind.preference() << 24) + (local_pref << 8) + (256 - component as u32);
+        Self {
+            foundation: String::new(),
+            component,
+            transport: "udp".to_string(),
+            priority,
+            address,
+            port,
+            kind,
+            raddr: None,
+            rport: None,
+        }
+    }
+
+    /// Serializes the candidate in the ICE format used by pion.
+    pub fn to_ice_string(&self) -> String {
+        let foundation = if self.foundation.is_empty() {
+            "1"
+        } else {
+            &self.foundation
+        };
+        let mut s = format!(
+            "candidate:{} {} {} {} {} {} typ {}",
+            foundation,
+            self.component,
+            self.transport,
+            self.priority,
+            self.address,
+            self.port,
+            self.kind.as_str()
+        );
+        if let Some(raddr) = self.raddr {
+            s.push_str(&format!(" raddr {}", raddr));
+        }
+        if let Some(rport) = self.rport {
+            s.push_str(&format!(" rport {}", rport));
+        }
+        s.push_str(" generation 0");
+        s
+    }
+
+    /// Parses a candidate in the ICE format.
+    pub fn parse(raw: &str) -> Option<Candidate> {
+        let raw = raw.trim().strip_prefix("candidate:").unwrap_or(raw.trim());
+        let mut parts = raw.split_whitespace();
+        let foundation = parts.next()?.to_string();
+        let component: u8 = parts.next()?.parse().ok()?;
+        let transport = parts.next()?.to_string();
+        let priority: u32 = parts.next()?.parse().ok()?;
+        let address: IpAddr = parts.next()?.parse().ok()?;
+        let port: u16 = parts.next()?.parse().ok()?;
+        let typ = parts.next()?;
+        if typ != "typ" {
+            return None;
+        }
+        let kind = CandidateType::from_str(parts.next()?)?;
+        let mut raddr = None;
+        let mut rport = None;
+        while let Some(key) = parts.next() {
+            match key {
+                "raddr" => raddr = parts.next().and_then(|v| v.parse().ok()),
+                "rport" => rport = parts.next().and_then(|v| v.parse().ok()),
+                _ => {
+                    parts.next();
+                }
+            }
+        }
+        Some(Candidate {
+            foundation,
+            component,
+            transport,
+            priority,
+            address,
+            port,
+            kind,
+            raddr,
+            rport,
+        })
+    }
+
+    pub fn socket_addr(&self) -> SocketAddr {
+        SocketAddr::new(self.address, self.port)
+    }
+}
+
+/// Gathers the host candidates of the local host.
+pub fn host_candidates(port: u16) -> Vec<Candidate> {
+    let mut out = Vec::new();
+    for (name, ip) in interface_addresses() {
+        if ip.is_loopback() {
+            continue;
+        }
+        let mut c = Candidate::new(CandidateType::Host, ip, port, 1);
+        c.foundation = name;
+        out.push(c);
+    }
+    out
+}
+
+/// Builds a STUN binding request used to discover the server reflexive
+/// address. It has no credentials: it is sent to the STUN server, not to a
+/// peer.
+pub fn srflx_request(tx_id: &[u8; 12]) -> Vec<u8> {
+    let mut req = Vec::with_capacity(20);
+    req.extend_from_slice(&stun::BINDING_REQUEST.to_be_bytes());
+    req.extend_from_slice(&0u16.to_be_bytes());
+    req.extend_from_slice(&stun::MAGIC_COOKIE.to_be_bytes());
+    req.extend_from_slice(tx_id);
+    req
+}
+
+/// Resolves a STUN server address (the URI may carry a hostname).
+pub fn resolve_stun(uri: &str, default_port: u16) -> io::Result<SocketAddr> {
+    let (host, port) = split_host_port(uri, default_port);
+    std::net::ToSocketAddrs::to_socket_addrs(&format!("{}:{}", host, port))
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "invalid stun server"))?
+        .next()
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "invalid stun server"))
+}
+
+/// Splits "host:port" (or "scheme:host:port").
+pub fn split_host_port(uri: &str, default_port: u16) -> (String, u16) {
+    let mut s = uri.trim();
+    for prefix in ["stun:", "stuns:", "turn:", "turns:", "relay://", "rel://"] {
+        if let Some(rest) = s.strip_prefix(prefix) {
+            s = rest;
+            break;
+        }
+    }
+    if let Some(i) = s.find('/') {
+        s = &s[..i];
+    }
+    match s.rsplit_once(':') {
+        Some((h, p)) => match p.parse::<u16>() {
+            Ok(p) => (h.to_string(), p),
+            Err(_) => (s.to_string(), default_port),
+        },
+        None => (s.to_string(), default_port),
+    }
+}
+
+/// Local interface addresses (name, ip).
+///
+/// Uses the `getifaddrs` syscall directly: the `libc` crate does not expose
+/// it, and the struct layout is stable ABI.
+pub fn interface_addresses() -> Vec<(String, IpAddr)> {
+    let mut out = Vec::new();
+    // struct ifaddrs { next, name, flags, addr, netmask, ifu_broadaddr, data, ... }
+    #[repr(C)]
+    struct IfAddrs {
+        next: *mut IfAddrs,
+        name: *mut libc::c_char,
+        flags: u32,
+        addr: *mut libc::sockaddr,
+        netmask: *mut libc::sockaddr,
+        ifu_broadaddr: *mut libc::sockaddr,
+        data: *mut libc::c_void,
+    }
+    unsafe {
+        let mut ifap: *mut IfAddrs = std::ptr::null_mut();
+        // getifaddrs(int *ifap) -> int  (syscall number varies per arch, so we
+        // use the glibc symbol through dlsym-less extern declaration).
+        extern "C" {
+            fn getifaddrs(ifap: *mut *mut IfAddrs) -> libc::c_int;
+            fn freeifaddrs(ifa: *mut IfAddrs) -> libc::c_int;
+        }
+        if getifaddrs(&mut ifap) != 0 {
+            return out;
+        }
+        let mut cur = ifap;
+        while !cur.is_null() {
+            let ifa = &*cur;
+            if !ifa.addr.is_null() {
+                let family = (*ifa.addr).sa_family as i32;
+                let name = std::ffi::CStr::from_ptr(ifa.name)
+                    .to_string_lossy()
+                    .into_owned();
+                if family == libc::AF_INET {
+                    let sa = ifa.addr as *const libc::sockaddr_in;
+                    let ip = Ipv4Addr::from(u32::from_be((*sa).sin_addr.s_addr));
+                    out.push((name.clone(), IpAddr::V4(ip)));
+                } else if family == libc::AF_INET6 {
+                    let sa = ifa.addr as *const libc::sockaddr_in6;
+                    let ip = Ipv6Addr::from((*sa).sin6_addr.s6_addr);
+                    out.push((name, IpAddr::V6(ip)));
+                }
+            }
+            cur = ifa.next;
+        }
+        freeifaddrs(ifap);
+    }
+    out
+}
+
+/// A pending connectivity check.
+pub struct PendingCheck {
+    pub tx_id: [u8; 12],
+    pub candidate: Candidate,
+    pub sent_at: std::time::Instant,
+}
+
+/// The local ICE state of a peer connection.
+pub struct IceSession {
+    pub creds: IceCredentials,
+    pub remote_creds: Option<IceCredentials>,
+    /// The session id of the peer: the recent versions of NetBird reject
+    /// the messages that do not carry the same one.
+    pub session_id: Option<Vec<u8>>,
+    /// The ICE role of the peer: we must use the opposite one, otherwise
+    /// the peer rejects our checks with a role conflict.
+    pub peer_controlling: Option<bool>,
+    pub local_port: u16,
+    /// The peer's WireGuard listen port (from the signal offer/answer).
+    /// Used for ICE checks instead of the candidate's port, because NetBird
+    /// peers only respond to STUN on their WireGuard listen port.
+    pub peer_wg_port: Option<u16>,
+    pub remote_candidates: Vec<Candidate>,
+    pub pending: Vec<PendingCheck>,
+    pub selected: Option<SocketAddr>,
+    /// Peer reflexive candidates discovered from incoming checks.
+    pub reflexive: Vec<Candidate>,
+}
+
+impl IceSession {
+    pub fn new(creds: IceCredentials, local_port: u16) -> Self {
+        Self {
+            creds,
+            remote_creds: None,
+            session_id: None,
+            peer_controlling: None,
+            local_port,
+            peer_wg_port: None,
+            remote_candidates: Vec::new(),
+            pending: Vec::new(),
+            selected: None,
+            reflexive: Vec::new(),
+        }
+    }
+
+    /// Adds a remote candidate and returns true when it is new.
+    pub fn add_remote_candidate(&mut self, c: Candidate) -> bool {
+        if self
+            .remote_candidates
+            .iter()
+            .any(|x| x.address == c.address && x.port == c.port && x.kind == c.kind)
+        {
+            return false;
+        }
+        self.remote_candidates.push(c);
+        true
+    }
+
+    /// Builds the connectivity check for a remote candidate.
+    pub fn build_check(&mut self, c: &Candidate) -> Option<Vec<u8>> {
+        let remote = self.remote_creds.as_ref()?;
+        // Use the peer's WireGuard listen port for the check, since NetBird
+        // peers only respond to STUN on their WireGuard listen port.
+        let check_port = self.peer_wg_port.unwrap_or(c.port);
+        let mut tx_id = [0u8; 12];
+        unsafe {
+            libc::getrandom(tx_id.as_mut_ptr() as *mut libc::c_void, 12, 0);
+        }
+        // The peer that sends the offer is the ICE controller, so we use the
+        // controlled role unless the peer tells us otherwise.
+        let controlling = !self.peer_controlling.unwrap_or(true);
+        let msg = stun::binding_request(
+            &self.creds,
+            &remote.ufrag,
+            &remote.pwd,
+            &tx_id,
+            c.priority,
+            controlling,
+        );
+        if std::env::var("TNB_DEBUG_STUN").is_ok() {
+            eprintln!(
+                "  check to {}:{} (candidate port {}) ufrag={} pwd={} controlling={} peer_controlling={:?} mirror={} hex={}",
+                c.address,
+                check_port,
+                c.port,
+                remote.ufrag,
+                remote.pwd,
+                controlling,
+                self.peer_controlling,
+                self.creds.ufrag,
+                msg.iter().map(|b| format!("{:02x}", b)).collect::<String>()
+            );
+        }
+        self.pending.push(PendingCheck {
+            tx_id,
+            candidate: Candidate {
+                port: check_port,
+                ..c.clone()
+            },
+            sent_at: std::time::Instant::now(),
+        });
+        Some(msg)
+    }
+
+    /// Handles a response: returns the selected address when a check succeeds.
+    pub fn on_response(&mut self, msg: &stun::StunMessage) -> Option<SocketAddr> {
+        let idx = self
+            .pending
+            .iter()
+            .position(|p| p.tx_id == msg.tx_id)?;
+        let check = self.pending.remove(idx);
+        // The pair works: the remote endpoint is the candidate we checked.
+        let addr = check.candidate.socket_addr();
+        self.selected = Some(addr);
+        Some(addr)
+    }
+}

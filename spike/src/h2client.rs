@@ -1,0 +1,577 @@
+//! Minimal HTTP/2 client for gRPC.
+//!
+//! Implements just what gRPC needs over TLS:
+//!   * client preface + SETTINGS
+//!   * HEADERS (+ CONTINUATION) with HPACK
+//!   * DATA with the gRPC message
+//!   * trailers with `grpc-status`
+//!
+//! No complex multiplexing: one connection, one stream per request, but
+//! stream ids grow and the server may keep a stream open
+//! (Sync is server-streaming).
+
+use std::collections::HashMap;
+use std::io::{self, Read, Write};
+use std::net::TcpStream;
+
+use crate::hpack::Decoder;
+
+pub const FRAME_DATA: u8 = 0x0;
+pub const FRAME_HEADERS: u8 = 0x1;
+pub const FRAME_RST_STREAM: u8 = 0x3;
+pub const FRAME_SETTINGS: u8 = 0x4;
+pub const FRAME_PING: u8 = 0x6;
+pub const FRAME_GOAWAY: u8 = 0x7;
+pub const FRAME_WINDOW_UPDATE: u8 = 0x8;
+pub const FRAME_CONTINUATION: u8 = 0x9;
+
+pub const FLAG_ACK: u8 = 0x1;
+pub const FLAG_END_STREAM: u8 = 0x1;
+pub const FLAG_END_HEADERS: u8 = 0x4;
+pub const FLAG_PADDED: u8 = 0x8;
+pub const FLAG_PRIORITY: u8 = 0x20;
+
+const PREFACE: &[u8] = b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n";
+
+/// Protocol error.
+#[derive(Debug)]
+pub enum H2Error {
+    Io(io::Error),
+    Protocol(String),
+}
+
+impl From<io::Error> for H2Error {
+    fn from(e: io::Error) -> Self {
+        H2Error::Io(e)
+    }
+}
+
+impl std::fmt::Display for H2Error {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            H2Error::Io(e) => write!(f, "io: {}", e),
+            H2Error::Protocol(m) => write!(f, "http2: {}", m),
+        }
+    }
+}
+
+/// Complete response of a stream (unary).
+pub struct Response {
+    pub headers: Vec<(String, String)>,
+    pub trailers: Vec<(String, String)>,
+    pub body: Vec<u8>,
+}
+
+impl Response {
+    pub fn header(&self, name: &str) -> Option<&str> {
+        self.headers
+            .iter()
+            .chain(self.trailers.iter())
+            .find(|(n, _)| n.eq_ignore_ascii_case(name))
+            .map(|(_, v)| v.as_str())
+    }
+}
+
+/// HTTP/2 connection over a TLS stream.
+pub struct H2Conn<S: Read + Write> {
+    stream: S,
+    decoder: Decoder,
+    next_stream_id: u32,
+    /// Bytes read from the socket not yet consumed by a frame.
+    inbuf: Vec<u8>,
+    /// In-progress gRPC message buffer, one per stream: streams of a
+    /// connection are multiplexed and their data must not be mixed.
+    msgbuf: HashMap<u32, Vec<u8>>,
+}
+
+impl<S: Read + Write> H2Conn<S> {
+    pub fn new(stream: S) -> Self {
+        Self {
+            stream,
+            decoder: Decoder::new(),
+            next_stream_id: 1,
+            inbuf: Vec::new(),
+            msgbuf: HashMap::new(),
+        }
+    }
+
+    /// Writes the preface and initial SETTINGS.
+    pub fn start(mut self) -> io::Result<Self> {
+        self.stream.write_all(PREFACE)?;
+        write_frame(&mut self.stream, FRAME_SETTINGS, 0, 0, &[])?;
+        // High MAX_CONCURRENT_STREAMS: we don't multiplex, but the server
+        // might limit it to 1 and that must not block us.
+        let mut payload = Vec::new();
+        payload.extend_from_slice(&3u16.to_be_bytes());
+        payload.extend_from_slice(&1000u32.to_be_bytes());
+        write_frame(&mut self.stream, FRAME_SETTINGS, 0, 0, &payload)?;
+        self.stream.flush()?;
+        Ok(self)
+    }
+
+    /// Sends a gRPC message (unary) and returns the complete response.
+    pub fn call(
+        &mut self,
+        path: &str,
+        authority: &str,
+        extra_headers: &[(String, String)],
+        message: &[u8],
+    ) -> Result<Response, H2Error> {
+        let stream_id = self.next_stream_id;
+        self.next_stream_id += 2;
+
+        let mut headers: Vec<(&str, Vec<u8>)> = vec![
+            (":method", b"POST".to_vec()),
+            (":scheme", b"https".to_vec()),
+            (":path", path.as_bytes().to_vec()),
+            (":authority", authority.as_bytes().to_vec()),
+            ("content-type", b"application/grpc+proto".to_vec()),
+            ("te", b"trailers".to_vec()),
+            ("user-agent", b"thinnetbird/0.1".to_vec()),
+        ];
+        for (n, v) in extra_headers {
+            headers.push((n.as_str(), v.clone().into_bytes()));
+        }
+
+        let mut block = Vec::new();
+        encode_headers(&headers, &mut block);
+        write_frame(
+            &mut self.stream,
+            FRAME_HEADERS,
+            FLAG_END_HEADERS,
+            stream_id,
+            &block,
+        )?;
+
+        let mut framed = Vec::with_capacity(message.len() + 5);
+        framed.push(0); // no compression
+        framed.extend_from_slice(&(message.len() as u32).to_be_bytes());
+        framed.extend_from_slice(message);
+        write_frame(
+            &mut self.stream,
+            FRAME_DATA,
+            FLAG_END_STREAM,
+            stream_id,
+            &framed,
+        )?;
+        self.stream.flush()?;
+
+        self.read_until_end(stream_id)
+    }
+
+    /// Opens a stream. When `message` is empty the stream is left open (no
+    /// DATA frame and no END_STREAM), which is what a bidirectional stream
+    /// needs: sending an empty DATA with END_STREAM would close it.
+    pub fn open_stream(
+        &mut self,
+        path: &str,
+        authority: &str,
+        extra_headers: &[(String, String)],
+        message: &[u8],
+    ) -> Result<u32, H2Error> {
+        let stream_id = self.next_stream_id;
+        self.next_stream_id += 2;
+
+        let mut headers: Vec<(&str, Vec<u8>)> = vec![
+            (":method", b"POST".to_vec()),
+            (":scheme", b"https".to_vec()),
+            (":path", path.as_bytes().to_vec()),
+            (":authority", authority.as_bytes().to_vec()),
+            ("content-type", b"application/grpc+proto".to_vec()),
+            ("te", b"trailers".to_vec()),
+            ("user-agent", b"thinnetbird/0.1".to_vec()),
+        ];
+        for (n, v) in extra_headers {
+            headers.push((n.as_str(), v.clone().into_bytes()));
+        }
+
+        let mut block = Vec::new();
+        encode_headers(&headers, &mut block);
+        write_frame(
+            &mut self.stream,
+            FRAME_HEADERS,
+            FLAG_END_HEADERS,
+            stream_id,
+            &block,
+        )?;
+        if !message.is_empty() {
+            let mut framed = Vec::with_capacity(message.len() + 5);
+            framed.push(0);
+            framed.extend_from_slice(&(message.len() as u32).to_be_bytes());
+            framed.extend_from_slice(message);
+            write_frame(
+                &mut self.stream,
+                FRAME_DATA,
+                FLAG_END_STREAM,
+                stream_id,
+                &framed,
+            )?;
+        }
+        self.stream.flush()?;
+        Ok(stream_id)
+    }
+
+    /// Reads the response headers of an open stream (without consuming the
+    /// rest of the stream). Used for the signal server registration.
+    pub fn read_response_headers(&mut self, stream_id: u32) -> Result<Vec<(String, String)>, H2Error> {
+        let mut headers = Vec::new();
+        let mut block: Vec<u8> = Vec::new();
+        loop {
+            let (ty, flags, _id, payload) = self.read_frame()?;
+            match ty {
+                FRAME_HEADERS | FRAME_CONTINUATION => {
+                    let mut data = payload.as_slice();
+                    if ty == FRAME_HEADERS {
+                        if flags & FLAG_PADDED != 0 {
+                            let pad = data[0] as usize;
+                            data = &data[1..data.len() - pad];
+                        }
+                        if flags & FLAG_PRIORITY != 0 {
+                            data = &data[5..];
+                        }
+                    }
+                    block.extend_from_slice(data);
+                    if flags & FLAG_END_HEADERS != 0 {
+                        headers = self
+                            .decoder
+                            .decode(&block)
+                            .map_err(H2Error::Protocol)?;
+                        block.clear();
+                        return Ok(headers);
+                    }
+                    if flags & FLAG_END_STREAM != 0 {
+                        return Ok(headers);
+                    }
+                }
+                FRAME_SETTINGS => {
+                    if flags & FLAG_ACK == 0 {
+                        write_frame(&mut self.stream, FRAME_SETTINGS, FLAG_ACK, 0, &[])?;
+                        self.stream.flush()?;
+                    }
+                }
+                FRAME_PING => {
+                    if flags & FLAG_ACK == 0 {
+                        write_frame(&mut self.stream, FRAME_PING, FLAG_ACK, 0, &payload)?;
+                        self.stream.flush()?;
+                    }
+                }
+                _ => {}
+            }
+        }
+        #[allow(unreachable_code)]
+        {
+            let _ = stream_id;
+            Ok(headers)
+        }
+    }
+
+    /// Sends a gRPC message on an already open stream.
+    pub fn send_stream_message(&mut self, stream_id: u32, message: &[u8]) -> Result<(), H2Error> {
+        let mut framed = Vec::with_capacity(message.len() + 5);
+        framed.push(0);
+        framed.extend_from_slice(&(message.len() as u32).to_be_bytes());
+        framed.extend_from_slice(message);
+        write_frame(&mut self.stream, FRAME_DATA, 0, stream_id, &framed)?;
+        self.stream.flush()?;
+        Ok(())
+    }
+
+    /// Reads the next gRPC message from a stream. `None` = end of stream.
+    pub fn recv_message(&mut self, stream_id: u32) -> Result<Option<Vec<u8>>, H2Error> {
+        loop {
+            // Is there already a complete message in this stream's buffer?
+            if let Some(buf) = self.msgbuf.get_mut(&stream_id) {
+                if buf.len() >= 5 {
+                    let len =
+                        u32::from_be_bytes([buf[1], buf[2], buf[3], buf[4]]) as usize;
+                    if buf.len() >= 5 + len {
+                        let msg: Vec<u8> = buf[5..5 + len].to_vec();
+                        buf.drain(..5 + len);
+                        return Ok(Some(msg));
+                    }
+                }
+            }
+            let (ty, flags, id, payload) = self.read_frame()?;
+            match ty {
+                FRAME_DATA => {
+                    let mut data = payload.as_slice();
+                    if flags & FLAG_PADDED != 0 {
+                        let pad = data[0] as usize;
+                        data = &data[1..data.len() - pad];
+                    }
+                    self.msgbuf.entry(id).or_default().extend_from_slice(data);
+                    if !payload.is_empty() {
+                        let inc = (payload.len() as u32).to_be_bytes();
+                        write_frame(&mut self.stream, FRAME_WINDOW_UPDATE, 0, 0, &inc)?;
+                        self.stream.flush()?;
+                    }
+                    if flags & FLAG_END_STREAM != 0 {
+                        return Ok(None);
+                    }
+                }
+                FRAME_HEADERS | FRAME_CONTINUATION => {
+                    // Trailers: if grpc-status != 0 arrives, there is an error.
+                    let mut block = payload.as_slice();
+                    if ty == FRAME_HEADERS {
+                        if flags & FLAG_PADDED != 0 {
+                            let pad = block[0] as usize;
+                            block = &block[1..block.len() - pad];
+                        }
+                        if flags & FLAG_PRIORITY != 0 {
+                            block = &block[5..];
+                        }
+                    }
+                    if flags & FLAG_END_HEADERS != 0 {
+                        if let Ok(h) = self.decoder.decode(block) {
+                            for (n, v) in h {
+                                if n.eq_ignore_ascii_case("grpc-status") && v != "0" {
+                                    return Err(H2Error::Protocol(format!(
+                                        "grpc-status {}",
+                                        v
+                                    )));
+                                }
+                            }
+                        }
+                    }
+                    if flags & FLAG_END_STREAM != 0 {
+                        return Ok(None);
+                    }
+                }
+                FRAME_SETTINGS => {
+                    if flags & FLAG_ACK == 0 {
+                        write_frame(&mut self.stream, FRAME_SETTINGS, FLAG_ACK, 0, &[])?;
+                        self.stream.flush()?;
+                    }
+                }
+                FRAME_PING => {
+                    if flags & FLAG_ACK == 0 {
+                        write_frame(&mut self.stream, FRAME_PING, FLAG_ACK, 0, &payload)?;
+                        self.stream.flush()?;
+                    }
+                }
+                FRAME_GOAWAY => {
+                    return Err(H2Error::Protocol("GOAWAY from the server".into()));
+                }
+                FRAME_RST_STREAM => {
+                    return Err(H2Error::Protocol("RST_STREAM".into()));
+                }
+                _ => {}
+            }
+        }
+    }
+
+    /// Reads until the end of the stream (unary response).
+    fn read_until_end(&mut self, stream_id: u32) -> Result<Response, H2Error> {
+        let mut headers = Vec::new();
+        let mut trailers = Vec::new();
+        let mut body = Vec::new();
+        let mut block: Vec<u8> = Vec::new();
+        let mut first = true;
+
+        loop {
+            let (ty, flags, _id, payload) = self.read_frame()?;
+            match ty {
+                FRAME_HEADERS | FRAME_CONTINUATION => {
+                    let mut data = payload.as_slice();
+                    if ty == FRAME_HEADERS {
+                        if flags & FLAG_PADDED != 0 {
+                            let pad = data[0] as usize;
+                            data = &data[1..data.len() - pad];
+                        }
+                        if flags & FLAG_PRIORITY != 0 {
+                            data = &data[5..];
+                        }
+                    }
+                    block.extend_from_slice(data);
+                    if flags & FLAG_END_HEADERS != 0 {
+                        let decoded = self
+                            .decoder
+                            .decode(&block)
+                            .map_err(H2Error::Protocol)?;
+                        block.clear();
+                        if first {
+                            headers = decoded;
+                            first = false;
+                        } else {
+                            trailers = decoded;
+                        }
+                    }
+                    if flags & FLAG_END_STREAM != 0 {
+                        break;
+                    }
+                }
+                FRAME_DATA => {
+                    let mut data = payload.as_slice();
+                    if flags & FLAG_PADDED != 0 {
+                        let pad = data[0] as usize;
+                        data = &data[1..data.len() - pad];
+                    }
+                    body.extend_from_slice(data);
+                    if !payload.is_empty() {
+                        let inc = (payload.len() as u32).to_be_bytes();
+                        write_frame(&mut self.stream, FRAME_WINDOW_UPDATE, 0, 0, &inc)?;
+                        self.stream.flush()?;
+                    }
+                    if flags & FLAG_END_STREAM != 0 {
+                        break;
+                    }
+                }
+                FRAME_SETTINGS => {
+                    if flags & FLAG_ACK == 0 {
+                        write_frame(&mut self.stream, FRAME_SETTINGS, FLAG_ACK, 0, &[])?;
+                        self.stream.flush()?;
+                    }
+                }
+                FRAME_PING => {
+                    if flags & FLAG_ACK == 0 {
+                        write_frame(&mut self.stream, FRAME_PING, FLAG_ACK, 0, &payload)?;
+                        self.stream.flush()?;
+                    }
+                }
+                FRAME_GOAWAY => {
+                    return Err(H2Error::Protocol("GOAWAY from the server".into()));
+                }
+                FRAME_RST_STREAM => {
+                    return Err(H2Error::Protocol("RST_STREAM".into()));
+                }
+                _ => {}
+            }
+        }
+        if std::env::var("TNB_DEBUG_H2").is_ok() {
+            eprintln!("h2 status: {:?}", resp_headers_debug(&headers, &trailers));
+            eprintln!(
+                "h2 body ({} bytes): {}",
+                body.len(),
+                body.iter().map(|b| format!("{:02x}", b)).collect::<String>()
+            );
+        }
+        let _ = stream_id;
+        Ok(Response {
+            headers,
+            trailers,
+            body,
+        })
+    }
+
+    /// Reads a complete frame.
+    fn read_frame(&mut self) -> Result<(u8, u8, u32, Vec<u8>), H2Error> {
+        while self.inbuf.len() < 9 {
+            self.fill()?;
+        }
+        let hdr = &self.inbuf[..9];
+        let len = ((hdr[0] as usize) << 16) | ((hdr[1] as usize) << 8) | hdr[2] as usize;
+        while self.inbuf.len() < 9 + len {
+            self.fill()?;
+        }
+        let ty = self.inbuf[3];
+        let flags = self.inbuf[4];
+        let id = u32::from_be_bytes([
+            self.inbuf[5] & 0x7f,
+            self.inbuf[6],
+            self.inbuf[7],
+            self.inbuf[8],
+        ]);
+        let payload = self.inbuf[9..9 + len].to_vec();
+        self.inbuf.drain(..9 + len);
+        Ok((ty, flags, id, payload))
+    }
+
+    fn fill(&mut self) -> io::Result<()> {
+        let mut tmp = [0u8; 4096];
+        let n = self.stream.read(&mut tmp)?;
+        if n == 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::UnexpectedEof,
+                "end of connection",
+            ));
+        }
+        self.inbuf.extend_from_slice(&tmp[..n]);
+        Ok(())
+    }
+}
+
+fn write_frame<W: Write>(
+    w: &mut W,
+    ty: u8,
+    flags: u8,
+    stream_id: u32,
+    payload: &[u8],
+) -> io::Result<()> {
+    let mut hdr = [0u8; 9];
+    let len = payload.len();
+    hdr[0] = (len >> 16) as u8;
+    hdr[1] = (len >> 8) as u8;
+    hdr[2] = len as u8;
+    hdr[3] = ty;
+    hdr[4] = flags;
+    hdr[5..9].copy_from_slice(&(stream_id & 0x7fff_ffff).to_be_bytes());
+    w.write_all(&hdr)?;
+    w.write_all(payload)?;
+    Ok(())
+}
+
+/// Header dump for debugging.
+fn resp_headers_debug(h: &[(String, String)], t: &[(String, String)]) -> Vec<String> {
+    let mut v: Vec<String> = h.iter().map(|(n, val)| format!("{}: {}", n, val)).collect();
+    for (n, val) in t {
+        v.push(format!("[trailer] {}: {}", n, val));
+    }
+    v
+}
+
+/// Encodes HPACK headers as "literal without indexing" (0x00).
+fn encode_headers(headers: &[(&str, Vec<u8>)], out: &mut Vec<u8>) {
+    for (name, value) in headers {
+        out.push(0x00);
+        out.push(name.len() as u8);
+        out.extend_from_slice(name.as_bytes());
+        write_int(value.len() as u64, 7, out);
+        out.extend_from_slice(value);
+    }
+}
+
+/// HPACK integer with N-bit prefix.
+fn write_int(mut value: u64, prefix: u32, out: &mut Vec<u8>) {
+    let mask = (1u64 << prefix) - 1;
+    if value < mask {
+        out.push(value as u8);
+        return;
+    }
+    out.push(mask as u8);
+    value -= mask;
+    while value >= 128 {
+        out.push(((value & 0x7f) as u8) | 0x80);
+        value >>= 7;
+    }
+    out.push(value as u8);
+}
+
+/// Checks the `grpc-status` of a response.
+pub fn grpc_status(resp: &Response) -> Result<(), String> {
+    let status = resp
+        .header("grpc-status")
+        .ok_or_else(|| "response without grpc-status".to_string())?;
+    let code: i32 = status
+        .parse()
+        .map_err(|_| format!("invalid grpc-status: {}", status))?;
+    if code == 0 {
+        return Ok(());
+    }
+    let msg = resp.header("grpc-message").unwrap_or("");
+    Err(format!("grpc-status {}: {}", code, msg))
+}
+
+/// Extracts the first gRPC message from the response body.
+pub fn first_message(body: &[u8]) -> Option<&[u8]> {
+    if body.len() < 5 {
+        return None;
+    }
+    let len = u32::from_be_bytes([body[1], body[2], body[3], body[4]]) as usize;
+    if body.len() < 5 + len {
+        return None;
+    }
+    Some(&body[5..5 + len])
+}
+
+/// TLS + HTTP/2 connection to the management server.
+pub type MgmtConn = H2Conn<rustls::StreamOwned<rustls::ClientConnection, TcpStream>>;

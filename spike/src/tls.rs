@@ -1,10 +1,10 @@
-//! TLS 1.3 contra el servidor de gestión.
+//! TLS 1.3 against the management server.
 //!
-//! Réplica del comportamiento de `client/grpc/dialer.go` del upstream:
-//! usa el trust store del SISTEMA (x509.SystemCertPool) y sólo recurre a
-//! roots embebidos si no hay ninguno disponible. En Rust eso es
-//! `rustls-native-certs`, que lee /etc/ssl/certs en runtime → 0 bytes de
-//! binario (frente a los ~250 KB de `webpki-roots` embebido).
+//! Replica of the behavior of `client/grpc/dialer.go` from upstream:
+//! uses the SYSTEM trust store (x509.SystemCertPool) and only falls back to
+//! embedded roots if none are available. In Rust that is
+//! `rustls-native-certs`, which reads /etc/ssl/certs at runtime → 0 bytes of
+//! binary (vs ~250 KB of embedded `webpki-roots`).
 
 use std::io;
 use std::io::Write;
@@ -15,7 +15,7 @@ use rustls::client::danger::ServerCertVerifier;
 use rustls::pki_types::{CertificateDer, ServerName, UnixTime};
 use rustls::{ClientConfig, ClientConnection, RootCertStore, StreamOwned};
 
-/// Construye la configuración TLS del cliente usando las raíces del sistema.
+/// Builds the client TLS configuration using the system roots.
 pub fn client_config() -> Result<ClientConfig, io::Error> {
     let mut roots = RootCertStore::empty();
     let mut count = 0usize;
@@ -27,7 +27,7 @@ pub fn client_config() -> Result<ClientConfig, io::Error> {
     if count == 0 {
         return Err(io::Error::new(
             io::ErrorKind::NotFound,
-            "sin trust store del sistema",
+            "no system trust store",
         ));
     }
     let cfg = ClientConfig::builder()
@@ -35,17 +35,17 @@ pub fn client_config() -> Result<ClientConfig, io::Error> {
         .with_no_client_auth();
 
     let mut cfg = cfg;
-    // ALPN: sólo HTTP/2 (gRPC).
+    // ALPN: only HTTP/2 (gRPC).
     cfg.alpn_protocols = vec![b"h2".to_vec()];
     Ok(cfg)
 }
 
-/// Número de raíces disponibles en el trust store del sistema.
+/// Number of roots available in the system trust store.
 pub fn native_roots_count() -> usize {
     rustls_native_certs::load_native_certs().certs.len()
 }
 
-/// Conexión TLS lista para hablar HTTP/2.
+/// TLS connection ready to speak HTTP/2.
 pub fn connect(
     host: &str,
     port: u16,
@@ -65,7 +65,7 @@ pub fn connect(
     Ok(stream)
 }
 
-/// Verificador dummy: sólo para la variante "sin trust store" (auto-firmado).
+/// Dummy verifier: only for the "no trust store" variant (self-signed).
 #[derive(Debug)]
 pub struct NoVerification;
 

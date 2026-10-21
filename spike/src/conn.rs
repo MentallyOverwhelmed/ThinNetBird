@@ -1,0 +1,397 @@
+//! Peer connection manager: ICE socket, connectivity checks and the bridge
+//! between the ICE socket and the kernel WireGuard interface.
+//!
+//! ## Why a bridge is needed
+//!
+//! The official client runs WireGuard in userspace (`wireguard-go`) and shares
+//! its UDP socket with the ICE agent, so the port the peer learns through STUN
+//! is the same one the WireGuard traffic uses.
+//!
+//! We use the kernel WireGuard instead (that is what keeps the binary small),
+//! and the kernel owns its own UDP socket, so the port learned through STUN is
+//! not the WireGuard port. The bridge fixes that: datagrams that arrive on the
+//! ICE socket and are not STUN are forwarded to the kernel interface, and the
+//! kernel sends straight to the endpoint we configured for the peer.
+//!
+//! The peer does not care about the source port of the packets it receives
+//! (WireGuard authenticates the payload, not the address).
+
+use std::collections::HashMap;
+use std::io;
+use std::net::{SocketAddr, UdpSocket};
+use std::sync::mpsc::{self, Receiver};
+use std::time::{Duration, Instant};
+
+use crate::ice::{Candidate, IceSession};
+use crate::stun::{self, IceCredentials};
+
+/// Events produced by the socket reader thread.
+pub enum IceEvent {
+    /// A datagram arrived on the ICE socket.
+    Datagram(Vec<u8>, SocketAddr),
+}
+
+/// Runs the ICE socket and the connectivity checks.
+pub struct IceRunner {
+    pub socket: UdpSocket,
+    pub local_port: u16,
+    /// The local address of the ICE socket.
+    pub local_addr: Option<std::net::IpAddr>,
+    pub sessions: HashMap<String, IceSession>,
+    /// Port of the kernel WireGuard interface (traffic is forwarded here).
+    pub wg_port: u16,
+    /// Address of the WireGuard interface: the packets are delivered to it
+    /// so that the kernel matches the interface.
+    pub wg_addr: Option<std::net::Ipv4Addr>,
+    /// Socket used to forward the traffic to the kernel interface.
+    wg_sock: Option<UdpSocket>,
+    /// Local ICE credentials, shared by every peer.
+    pub creds: IceCredentials,
+    /// Transaction id -> peer, to match the STUN responses.
+    pending: HashMap<[u8; 12], String>,
+    last_check: HashMap<String, Instant>,
+    next_tx: u32,
+}
+
+impl IceRunner {
+    /// Creates the ICE socket and starts the reader thread.
+    pub fn new(
+        wg_port: u16,
+        wg_addr: Option<std::net::Ipv4Addr>,
+        creds: IceCredentials,
+    ) -> io::Result<(Self, Receiver<IceEvent>)> {
+        let socket = UdpSocket::bind("0.0.0.0:0")?;
+        socket.set_read_timeout(Some(Duration::from_millis(200)))?;
+        let local_socket_addr = socket.local_addr()?;
+        let local_port = local_socket_addr.port();
+        let local_addr = match local_socket_addr.ip() {
+            std::net::IpAddr::V4(v4) if v4.is_unspecified() => None,
+            std::net::IpAddr::V6(v6) if v6.is_unspecified() => None,
+            ip => Some(ip),
+        };
+        let (tx, rx) = mpsc::channel();
+
+        let read_socket = socket.try_clone()?;
+        let events = tx.clone();
+        std::thread::spawn(move || {
+            let mut buf = [0u8; 2048];
+            loop {
+                match read_socket.recv_from(&mut buf) {
+                    Ok((n, from)) => {
+                        if events
+                            .send(IceEvent::Datagram(buf[..n].to_vec(), from))
+                            .is_err()
+                        {
+                            break;
+                        }
+                    }
+                    Err(e) if e.kind() == io::ErrorKind::WouldBlock => continue,
+                    Err(_) => continue,
+                }
+            }
+        });
+
+        let runner = Self {
+            socket: socket.try_clone()?,
+            local_port,
+            local_addr,
+            sessions: HashMap::new(),
+            wg_port,
+            wg_addr,
+            // The socket is not bound to a specific address: the source
+            // address of the forwarded packets is set with IP_PKTINFO, so
+            // it has to be the address the peer expects (the one in its
+            // allowed IPs).
+            wg_sock: Some(UdpSocket::bind((std::net::Ipv4Addr::UNSPECIFIED, 0))?),
+            creds,
+            pending: HashMap::new(),
+            last_check: HashMap::new(),
+            next_tx: 0,
+        };
+        Ok((runner, rx))
+    }
+
+    /// Registers a peer session (after the offer/answer exchange).
+    pub fn add_session(
+        &mut self,
+        peer: &str,
+        remote: IceCredentials,
+        session_id: Option<Vec<u8>>,
+        peer_wg_port: u16,
+    ) {
+        // Only create a new session if we don't have one, or if the remote
+        // credentials changed (the peer rotated its keys).
+        let session = self.sessions.entry(peer.to_string()).or_insert_with(|| {
+            let mut s = IceSession::new(self.creds.clone(), self.local_port);
+            s.remote_creds = Some(remote.clone());
+            s.session_id = session_id.clone();
+            s.peer_wg_port = Some(peer_wg_port);
+            s
+        });
+        session.remote_creds = Some(remote);
+        if session_id.is_some() {
+            session.session_id = session_id;
+        }
+        session.peer_wg_port = Some(peer_wg_port);
+    }
+
+    /// The session id of a peer, if it is known.
+    pub fn session_id(&self, peer: &str) -> Option<Vec<u8>> {
+        self.sessions.get(peer).and_then(|s| s.session_id.clone())
+    }
+
+    /// Records the ICE role of a peer: we have to use the opposite one.
+    pub fn set_peer_role(&mut self, peer: &str, controlling: bool) {
+        if let Some(s) = self.sessions.get_mut(peer) {
+            s.peer_controlling = Some(controlling);
+        }
+    }
+
+    /// Returns the remote ufrag of a peer, if it is known.
+    pub fn remote_ufrag(&self, peer: &str) -> Option<String> {
+        self.sessions
+            .get(peer)
+            .and_then(|s| s.remote_creds.as_ref().map(|c| c.ufrag.clone()))
+    }
+
+    /// Finds the peer whose remote ufrag matches.
+    pub fn peer_by_remote_ufrag(&self, ufrag: &str) -> Option<String> {
+        self.sessions
+            .iter()
+            .find(|(_, s)| {
+                s.remote_creds
+                    .as_ref()
+                    .map(|c| c.ufrag == ufrag)
+                    .unwrap_or(false)
+            })
+            .map(|(k, _)| k.clone())
+    }
+
+    /// Adds a remote candidate; returns true when it is new.
+    pub fn add_candidate(&mut self, peer: &str, c: Candidate) -> bool {
+        let mut new = false;
+        if let Some(s) = self.sessions.get_mut(peer) {
+            new = s.add_remote_candidate(c);
+        }
+        if new {
+            self.last_check.remove(peer);
+        }
+        new
+    }
+
+    /// Sends the connectivity checks that are due. Returns the peers that
+    /// answered.
+    pub fn run_checks(&mut self) -> Vec<(String, SocketAddr)> {
+        let now = Instant::now();
+        let peers: Vec<String> = self.sessions.keys().cloned().collect();
+        for peer in peers {
+            let due = self
+                .last_check
+                .get(&peer)
+                .map(|t| now.duration_since(*t) > Duration::from_secs(2))
+                .unwrap_or(true);
+            if !due {
+                continue;
+            }
+            self.last_check.insert(peer.clone(), now);
+
+            let session = match self.sessions.get_mut(&peer) {
+                Some(s) => s,
+                None => continue,
+            };
+            let candidates: Vec<Candidate> = session.remote_candidates.clone();
+            for c in candidates {
+                if let Some(msg) = session.build_check(&c) {
+                    if let Some(tx_id) = last_transaction_id(&msg) {
+                        self.pending.insert(tx_id, peer.clone());
+                        let _ = self.socket.send_to(&msg, c.socket_addr());
+                    }
+                }
+            }
+        }
+        Vec::new()
+    }
+
+    /// Handles a STUN response: returns the selected address of the peer.
+    pub fn on_stun_response(
+        &mut self,
+        msg: &stun::StunMessage,
+    ) -> Option<(String, SocketAddr)> {
+        let peer = self.pending.remove(&msg.tx_id)?;
+        let session = self.sessions.get_mut(&peer)?;
+        let addr = session.on_response(msg)?;
+        Some((peer, addr))
+    }
+
+    /// Builds the response to an incoming connectivity check.
+    ///
+    /// The peer expects the USERNAME `our_ufrag:their_ufrag` and verifies the
+    /// integrity with our local password.
+    pub fn answer_check(
+        &self,
+        msg: &stun::StunMessage,
+        from: SocketAddr,
+    ) -> Option<Vec<u8>> {
+        let username = msg.username.as_ref()?;
+        // The USERNAME of a check carries the two ufrags of the session. The
+        // order depends on the implementation, so look for ours instead of
+        // assuming a position.
+        let mut parts = username.split(':');
+        let first = parts.next()?;
+        let second = parts.next()?;
+        let remote_ufrag = if first == self.creds.ufrag {
+            second
+        } else if second == self.creds.ufrag {
+            first
+        } else {
+            return None;
+        };
+        // The response is authenticated with OUR password (the peer verifies
+        // it with its remotePwd) and carries the mirrored USERNAME, which is
+        // "local_ufrag:remote_ufrag".
+        // The mirrored username of the request is echoed back; when the peer
+        // does not send one, build it from the ufrags of the session.
+        let mirror = msg
+            .username_mirror
+            .clone()
+            .unwrap_or_else(|| format!("{}:{}", self.creds.ufrag, remote_ufrag));
+        let resp = stun::binding_success(&msg.tx_id, from, &mirror, &self.creds.pwd);
+        if std::env::var("TNB_DEBUG_STUN").is_ok() {
+            eprintln!(
+                "  answering check: username={:?} our_pwd={} remote_pwd={} resp={}",
+                username,
+                self.creds.pwd,
+                self.sessions
+                    .values()
+                    .find(|s| {
+                        s.remote_creds
+                            .as_ref()
+                            .map(|c| c.ufrag == remote_ufrag)
+                            .unwrap_or(false)
+                    })
+                    .and_then(|s| s.remote_creds.as_ref().map(|c| c.pwd.clone()))
+                    .unwrap_or_default(),
+                resp.iter().map(|b| format!("{:02x}", b)).collect::<String>()
+            );
+        }
+        Some(resp)
+    }
+
+    /// Forwards a non STUN datagram to the kernel WireGuard interface.
+    ///
+    /// The kernel checks that the source address of the packet belongs to
+    /// the allowed IPs of the peer, and the source address of a direct
+    /// connection is the public address of the peer, not the overlay one.
+    /// IP_TRANSPARENT lets us set the source address of the datagram.
+    pub fn forward_to_wg(&self, data: &[u8], src: Option<std::net::Ipv4Addr>) -> io::Result<usize> {
+        let sock = self.wg_sock.as_ref().ok_or_else(|| {
+            io::Error::new(io::ErrorKind::NotConnected, "no wireguard socket")
+        })?;
+        let dst = match self.wg_addr {
+            Some(ip) => std::net::SocketAddr::from((ip, self.wg_port)),
+            None => std::net::SocketAddr::from(([127, 0, 0, 1], self.wg_port)),
+        };
+        match src {
+            Some(ip) => send_transparent(sock, data, ip, dst),
+            None => sock.send_to(data, dst),
+        }
+    }
+
+    /// Sends a datagram from the ICE socket.
+    pub fn send(&self, data: &[u8], to: SocketAddr) -> io::Result<usize> {
+        self.socket.send_to(data, to)
+    }
+
+    /// Generates a new transaction id.
+    pub fn next_transaction_id(&mut self) -> [u8; 12] {
+        self.next_tx = self.next_tx.wrapping_add(1);
+        let mut id = [0u8; 12];
+        id[..4].copy_from_slice(&self.next_tx.to_be_bytes());
+        let ts = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos() as u64)
+            .unwrap_or(0);
+        id[4..12].copy_from_slice(&ts.to_be_bytes());
+        id
+    }
+}
+
+/// Extracts the transaction id of a STUN message.
+fn last_transaction_id(msg: &[u8]) -> Option<[u8; 12]> {
+    if msg.len() < 20 {
+        return None;
+    }
+    let mut id = [0u8; 12];
+    id.copy_from_slice(&msg[8..20]);
+    Some(id)
+}
+
+/// Sends a datagram with a forged source address (IP_TRANSPARENT).
+fn send_transparent(
+    sock: &UdpSocket,
+    data: &[u8],
+    src: std::net::Ipv4Addr,
+    dst: SocketAddr,
+) -> io::Result<usize> {
+    const IP_TRANSPARENT: libc::c_int = 19;
+
+    let fd = std::os::fd::AsRawFd::as_raw_fd(sock);
+    let enabled = 1i32;
+    unsafe {
+        if libc::setsockopt(
+            fd,
+            libc::IPPROTO_IP,
+            IP_TRANSPARENT,
+            &enabled as *const i32 as *const libc::c_void,
+            std::mem::size_of::<i32>() as libc::socklen_t,
+        ) != 0
+        {
+            return Err(io::Error::last_os_error());
+        }
+    }
+
+    // in_pktinfo: ipi_spec_dst is the source address of the packet.
+    let mut pktinfo: libc::in_pktinfo = unsafe { std::mem::zeroed() };
+    pktinfo.ipi_spec_dst = libc::in_addr {
+        s_addr: u32::from_ne_bytes(src.octets()),
+    };
+    pktinfo.ipi_addr = libc::in_addr {
+        s_addr: match dst.ip() {
+            std::net::IpAddr::V4(v4) => u32::from_ne_bytes(v4.octets()),
+            std::net::IpAddr::V6(v6) => u32::from_ne_bytes(
+                v6.to_ipv4_mapped().unwrap_or(std::net::Ipv4Addr::UNSPECIFIED).octets(),
+            ),
+        },
+    };
+
+    // The destination has to be a real sockaddr_in.
+    let dst_addr = match dst.ip() {
+        std::net::IpAddr::V4(v4) => v4,
+        std::net::IpAddr::V6(v6) => v6.to_ipv4_mapped().unwrap_or(std::net::Ipv4Addr::UNSPECIFIED),
+    };
+    let mut sa: libc::sockaddr_in = unsafe { std::mem::zeroed() };
+    sa.sin_family = libc::AF_INET as u16;
+    sa.sin_port = dst.port().to_be();
+    sa.sin_addr = libc::in_addr {
+        s_addr: u32::from_ne_bytes(dst_addr.octets()),
+    };
+
+    let mut iov = libc::iovec {
+        iov_base: data.as_ptr() as *mut libc::c_void,
+        iov_len: data.len(),
+    };
+    let mut msg: libc::msghdr = unsafe { std::mem::zeroed() };
+    msg.msg_name = &mut sa as *mut libc::sockaddr_in as *mut libc::c_void;
+    msg.msg_namelen = std::mem::size_of::<libc::sockaddr_in>() as libc::socklen_t;
+    msg.msg_iov = &mut iov;
+    msg.msg_iovlen = 1;
+    msg.msg_control = &mut pktinfo as *mut libc::in_pktinfo as *mut libc::c_void;
+    let controllen = std::mem::size_of::<libc::in_pktinfo>();
+    msg.msg_controllen = controllen as _;
+
+    let sent = unsafe { libc::sendmsg(fd, &msg, 0) };
+    if sent < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(sent as usize)
+}

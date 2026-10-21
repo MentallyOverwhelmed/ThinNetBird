@@ -4,25 +4,25 @@ version = "0.1.0"
 edition = "2021"
 publish = false
 
-# Spike de tamaño: TODAS las dependencias realistas del cliente final.
-# No se puede escribir un cliente real sin estas piezas:
-#   rustls+ring        -> TLS 1.3 contra el servidor de gestión y el de señal
-#   rustls-native-certs-> trust store del sistema (0 bytes en el binario)
-#   prost              -> protobuf (gRPC no trae codificador de payload)
-#   x25519-dalek       -> X25519 para NaCl box (identidad del peer)
-#   xsalsa20poly1305   -> XSalsa20-Poly1305 para NaCl box
+# Size spike: ALL the realistic dependencies of the final client.
+# A real client cannot be written without these pieces:
+#   rustls+ring        -> TLS 1.3 against the management and signal servers
+#   rustls-native-certs -> system trust store (0 bytes in the binary)
+#   prost              -> protobuf (gRPC brings no payload encoder)
+#   crypto_box         -> NaCl box (X25519 + HChaCha20 + XSalsa20-Poly1305)
 #   libc               -> netlink WireGuard, TUN, sockets
 
 [dependencies]
-rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12", "logging"] }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std"] }
 rustls-native-certs = "0.8"
 rustls-pki-types = "1"
 prost = "0.13"
-prost-types = "0.13"
+salsa20 = "0.10.2"
+crypto_secretbox = { version = "0.1", default-features = false, features = ["salsa20", "alloc"] }
 x25519-dalek = { version = "2", default-features = false, features = ["alloc", "static_secrets"] }
-xsalsa20poly1305 = "0.9"
-ring = "0.17"
 libc = "0.2"
+ring = "0.17"
+generic-array = "0.14"
 
 [build-dependencies]
 prost-build = "0.13"

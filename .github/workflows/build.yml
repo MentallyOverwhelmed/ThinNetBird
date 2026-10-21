@@ -32,7 +32,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - name: Instalar toolchain
+      - name: Install toolchain
         run: |
           rustup toolchain install nightly --profile minimal --component rust-src
           rustup +nightly target add \
@@ -43,19 +43,19 @@ jobs:
             | tar xJ -C /opt --strip-components=1
           echo "/opt/zig" >> "$GITHUB_PATH"
 
-      - name: Compilar
+      - name: Build
         run: ./scripts/build-matrix.sh ${{ matrix.target }}
 
-      - name: Comprobar tamaño
+      - name: Check size
         run: |
           BIN="spike/target/${{ matrix.target }}/release/thinnetbird-spike"
           SIZE=$(stat -c%s "$BIN")
-          echo "tamaño: $SIZE bytes"
+          echo "size: $SIZE bytes"
           if [ "$SIZE" -gt 1048576 ]; then
-            echo "::error::supera 1 MiB"; exit 1
+            echo "::error::exceeds 1 MiB"; exit 1
           fi
 
-      - name: Probar en Docker
+      - name: Test in Docker
         run: ./scripts/test-docker.sh ${{ matrix.target }}
 
       - uses: actions/upload-artifact@v4

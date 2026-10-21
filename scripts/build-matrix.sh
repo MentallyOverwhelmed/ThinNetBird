@@ -1,13 +1,18 @@
 #!/usr/bin/env bash
-# Cross-compila ThinNetBird para toda la matriz de arquitecturas de NetBird.
+# Cross-compiles ThinNetBird for every architecture NetBird supports.
 #
-# Usa zig como compilador C y linker (musl incluido) con wrappers propios en
-# lugar de cargo-zigbuild, para poder controlar RUSTFLAGS (panic=immediate-abort,
-# force-unwind-tables, relocation-model) sin que las sobrescriban.
+# Zig is used as the C compiler and the linker (it brings musl for the
+# architectures that rustup does not ship). The build goes through
+# -Zbuild-std=std,panic_abort, which is required for the MIPS targets (they
+# are tier 3) and enables panic=immediate-abort.
 #
-# Uso: scripts/build-matrix.sh [target...]   (sin args = matriz completa)
+# The resulting binaries are copied to dist/<target>/thinnetbird with the
+# unwind tables removed: with panic=abort they are not used, and they cost
+# ~95 KB.
+#
+# Usage: scripts/build-matrix.sh [target...]
 
-set -euo pipefail
+set -uo pipefail
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 SPIKE="$ROOT/spike"
 export PATH="$HOME/.cargo/bin:$PATH"
@@ -15,9 +20,7 @@ export PATH="$HOME/.cargo/bin:$PATH"
 WRAPDIR="$ROOT/.zigwrap"
 mkdir -p "$WRAPDIR"
 
-
-# --- tabla de targets -------------------------------------------------------
-# rust_target|zig_target|descripcion
+# rust target | zig target | description
 TARGETS=(
   "x86_64-unknown-linux-musl|x86_64-linux-musl|x86_64"
   "i686-unknown-linux-musl|x86-linux-musl|386"
@@ -26,24 +29,25 @@ TARGETS=(
   "arm-unknown-linux-musleabihf|arm-linux-musleabihf|armv7 (hardfloat)"
   "mips-unknown-linux-musl|mips-linux-musleabi|mips32 BE"
   "mipsel-unknown-linux-musl|mipsel-linux-musleabi|mips32 LE"
-  # NOTA mips64: musl no soporta el ABI n64, asi que en hardware mips64 se
-  # usa el binario o32 de 32 bits (mips/mipsel), igual que hace musl.
+  # NOTE on mips64: musl does not implement the n64 ABI and rustc has no
+  # n32/o32 target for mips64, so mips64 hosts run the o32 (32 bit) build,
+  # exactly like musl itself does.
 )
+
+LIMIT=1048576
 
 make_wrappers() {
     local zig_target="$1"
-    local cc="$WRAPDIR/cc-$zig_target"
-    # rust pasa --target=<triple-rust> que zig no entiende: se filtra y se
-    # usa el target de zig, que es el que manda.
-    cat > "$cc" <<EOF
+    cat > "$WRAPDIR/cc-$zig_target" <<EOF
 #!/usr/bin/env bash
+# Zig as the C compiler: rust passes --target=<rust triple>, which zig does
+# not understand, so it is filtered out.
 args=(); skip=false
 for a in "\$@"; do
   if \$skip; then skip=false; continue; fi
   case "\$a" in
     --target=*) ;;
     -target) skip=true ;;
-    # Args que emite rustc y que zig cc no entiende:
     -melf_i386) ;;
     -Wl,-melf_i386) ;;
     --fix-cortex-a53-*) ;;
@@ -53,63 +57,66 @@ for a in "\$@"; do
 done
 exec zig cc -target $zig_target "\${args[@]}"
 EOF
-    chmod +x "$cc"
-    local ar="$WRAPDIR/ar-$zig_target"
-    cat > "$ar" <<EOF
+    chmod +x "$WRAPDIR/cc-$zig_target"
+    cat > "$WRAPDIR/ar-$zig_target" <<EOF
 #!/usr/bin/env bash
 exec zig ar "\$@"
 EOF
-    chmod +x "$ar"
-    local ranlib="$WRAPDIR/ranlib-$zig_target"
-    cat > "$ranlib" <<EOF
-#!/usr/bin/env bash
-exec zig ranlib "\$@"
-EOF
-    chmod +x "$ranlib"
+    chmod +x "$WRAPDIR/ar-$zig_target"
 }
 
 build_one() {
     local rust_target="$1" zig_target="$2" desc="$3"
     make_wrappers "$zig_target"
 
-    local up; up=$(echo "$rust_target" | tr 'a-z-' 'A-Z_')
-    local under; under=$(echo "$rust_target" | tr '-' '_')
+    local up under
+    up=$(echo "$rust_target" | tr 'a-z-' 'A-Z_')
+    under=$(echo "$rust_target" | tr '-' '_')
 
     export "CC_${under}=$WRAPDIR/cc-$zig_target"
     export "AR_${under}=$WRAPDIR/ar-$zig_target"
-    export "RANLIB_${under}=$WRAPDIR/ranlib-$zig_target"
+    export "RANLIB_${under}=$WRAPDIR/ar-$zig_target"
     export "CARGO_TARGET_${up}_LINKER=$WRAPDIR/cc-$zig_target"
-    # Sin tablas de desenrollado en el código C de ring: ahorra ~90 KB.
+    # No unwind tables in the C code (ring): ~95 KB.
     export "CFLAGS_${under}=-fno-asynchronous-unwind-tables"
-    export "CFLAGS_${under}_FOR_TARGET=-fno-asynchronous-unwind-tables"
-    # Flags de Rust: sin unwind tables, no-PIE y panic inmediato.
+    # panic=immediate-abort drops the panic formatting machinery (~180 KB).
     export RUSTFLAGS="-C force-unwind-tables=no -C relocation-model=static -Zunstable-options -Cpanic=immediate-abort -C link-self-contained=no"
 
-    # panic=immediate-abort exige compilar core/std desde cero
-    # (-Zbuild-std). Necesario además para los targets mips (tier 3, no
-    # distribuidos por rustup).
-    local extra=(-Zbuild-std=std,panic_abort)
-
-    ( cd "$SPIKE" && cargo +nightly build --release "${extra[@]}" --target "$rust_target" ) \
-        >/tmp/opencode/build-$$.log 2>&1 || {
-        echo "  FALLO $rust_target:"; tail -5 /tmp/opencode/build-$$.log | sed 's/^/    /'; return 1; }
+    local log="/tmp/opencode/build-$rust_target.log"
+    if ! ( cd "$SPIKE" && cargo +nightly build --release -Zbuild-std=std,panic_abort \
+            --target "$rust_target" ) > "$log" 2>&1; then
+        printf '  %-34s FALLO\n' "$rust_target"
+        tail -6 "$log" | sed 's/^/      /'
+        return 1
+    fi
 
     local bin="$SPIKE/target/$rust_target/release/thinnetbird-spike"
-    [ -f "$bin" ] || { echo "  FALLO $rust_target: sin binario"; return 1; }
+    if [ ! -f "$bin" ]; then
+        printf '  %-34s FALLO (sin binario)\n' "$rust_target"
+        return 1
+    fi
 
-    # Elimina .eh_frame (con panic=immediate-abort no se usa para desenrollar).
+    # Copy to dist/ and strip the unwind tables there, so that the target
+    # directory keeps the binary cargo expects.
+    local out="$ROOT/dist/$rust_target"
+    mkdir -p "$out"
+    # Unlink first: the destination may still be running, and renaming over
+    # a running binary fails with ETXTBSY.
+    rm -f "$out/thinnetbird"
+    cp "$bin" "$out/thinnetbird"
     if command -v objcopy >/dev/null; then
-        objcopy --remove-section=.eh_frame --remove-section=.eh_frame_hdr "$bin" 2>/dev/null || true
+        objcopy --remove-section=.eh_frame --remove-section=.eh_frame_hdr \
+            "$out/thinnetbird" 2>/dev/null || true
     fi
 
     local size
-    size=$(stat -c%s "$bin")
+    size=$(stat -c%s "$out/thinnetbird")
     printf '  %-34s %9s B  %6.1f KiB  %-22s %s\n' \
         "$rust_target" "$size" "$(awk -v s="$size" 'BEGIN{printf "%.1f", s/1024}')" "$desc" \
-        "$([ "$size" -le 1048576 ] && echo 'OK' || echo 'EXCEDE 1MiB')"
+        "$([ "$size" -le "$LIMIT" ] && echo 'OK' || echo 'OVER 1MiB')"
 }
 
-echo "== matriz de arquitecturas =="
+echo "== architecture matrix =="
 if [ $# -gt 0 ]; then
     for want in "$@"; do
         for row in "${TARGETS[@]}"; do
@@ -120,6 +127,6 @@ if [ $# -gt 0 ]; then
 else
     for row in "${TARGETS[@]}"; do
         IFS='|' read -r rt zt desc <<< "$row"
-        build_one "$rt" "$zt" "$desc" || true
+        build_one "$rt" "$zt" "$desc"
     done
 fi

@@ -9,3 +9,4 @@
 # Estado local
 /state.json
 *.log
+dist/

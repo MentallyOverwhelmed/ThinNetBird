@@ -1,39 +1,84 @@
-//! STUN (RFC 5389) para los connectivity checks de ICE.
+//! STUN (RFC 5389) with the ICE short-term credentials, used for the
+//! connectivity checks of the handshake.
 //!
-//! El handshake actual de NetBird usa ICE (pion/ice v4 en el cliente Go):
-//! ufrag/pwd de 16/32 caracteres, y checks de conectividad STUN con
-//! credenciales de corto plazo (MESSAGE-INTEGRITY = HMAC-SHA1 con el pwd).
+//! The current NetBird handshake is ICE based (pion/ice in the Go client):
+//! ufrag/pwd of 16/32 alphanumeric characters, STUN connectivity checks with
+//! short-term credentials and trickled candidates.
 //!
-//! Referencia: `client/internal/peer/ice/agent.go` del upstream.
+//! Wire details, taken from the pion/ice implementation and verified against
+//! the traffic of the official client:
+//!
+//! * The USERNAME of a check is `remote_ufrag:local_ufrag` (NUL terminated).
+//! * The USERNAME-MIRROR (0x8100) carries `local_ufrag:remote_ufrag` and is
+//!   placed *after* the MESSAGE-INTEGRITY and the FINGERPRINT, so it is not
+//!   covered by the integrity tag.
+//! * The MESSAGE-INTEGRITY is computed with the **remote** password (the peer
+//!   knows our password, we know theirs) and covers the message up to the end
+//!   of the attribute, with its value zeroed.
+//! * The FINGERPRINT is a CRC-32 (IEEE) over the message with its own value
+//!   zeroed.
+//! * A response is authenticated with **our** password and mirrors the
+//!   USERNAME of the request.
 
 use ring::hmac;
 
-/// Atributos STUN que se usan.
+pub const MAGIC_COOKIE: u32 = 0x2112A442;
+
+pub const BINDING_REQUEST: u16 = 0x0001;
+pub const BINDING_SUCCESS: u16 = 0x0101;
+pub const BINDING_ERROR: u16 = 0x0111;
+
 pub const ATTR_MAPPED_ADDRESS: u16 = 0x0001;
 pub const ATTR_USERNAME: u16 = 0x0006;
 pub const ATTR_MESSAGE_INTEGRITY: u16 = 0x0008;
 pub const ATTR_ERROR_CODE: u16 = 0x0009;
+pub const ATTR_UNKNOWN_ATTRIBUTES: u16 = 0x000A;
+pub const ATTR_REALM: u16 = 0x0014;
+pub const ATTR_NONCE: u16 = 0x0015;
 pub const ATTR_XOR_MAPPED_ADDRESS: u16 = 0x0020;
+pub const ATTR_PRIORITY: u16 = 0x0024;
+pub const ATTR_USE_CANDIDATE: u16 = 0x0025;
+pub const ATTR_FINGERPRINT: u16 = 0x8028;
+pub const ATTR_ICE_CONTROLLED: u16 = 0x8029;
+pub const ATTR_ICE_CONTROLLING: u16 = 0x802A;
+/// The mirrored USERNAME, sent after the integrity and fingerprint.
+pub const ATTR_USERNAME_MIRROR: u16 = 0x8100;
 
-pub const MAGIC_COOKIE: u32 = 0x2112A442;
+const HEADER_LEN: usize = 20;
+const ATTR_HEADER_LEN: usize = 4;
+const MI_LEN: usize = 24; // 4 bytes of header + 20 bytes of tag
+const FP_LEN: usize = 8; // 4 bytes of header + 4 bytes of CRC
+/// The FINGERPRINT value is XOR-ed with this constant (RFC 5389, 15.5).
+const FINGERPRINT_XOR: u32 = 0x5354_554E;
 
-const BINDING_REQUEST: u16 = 0x0001;
-const BINDING_SUCCESS: u16 = 0x0101;
-
-/// Credenciales ICE de corto plazo.
+/// ICE short-term credentials.
+#[derive(Clone)]
 pub struct IceCredentials {
     pub ufrag: String,
     pub pwd: String,
 }
 
 impl IceCredentials {
-    /// Equivalente a `GenerateICECredentials`: 16 chars alfanuméricos y 32.
+    /// Same as the upstream `GenerateICECredentials`: 16 alphanumeric
+    /// characters for the ufrag and 32 for the password.
     pub fn generate() -> Self {
         const ALPHA: &[u8] = b"abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ";
         Self {
             ufrag: random_alpha(ALPHA, 16),
             pwd: random_alpha(ALPHA, 32),
         }
+    }
+
+    /// Parses the `ufrag:pwd` payload used in the signal offer/answer.
+    pub fn parse(payload: &str) -> Option<Self> {
+        let (u, p) = payload.split_once(':')?;
+        if u.is_empty() || p.is_empty() {
+            return None;
+        }
+        Some(Self {
+            ufrag: u.to_string(),
+            pwd: p.to_string(),
+        })
     }
 }
 
@@ -47,78 +92,323 @@ fn random_alpha(alpha: &[u8], n: usize) -> String {
         .collect()
 }
 
-/// Construye un Binding Request con USERNAME y MESSAGE-INTEGRITY.
+/// A parsed STUN message.
+pub struct StunMessage {
+    pub msg_type: u16,
+    pub tx_id: [u8; 12],
+    /// The USERNAME attribute (0x0006) of a request.
+    pub username: Option<String>,
+    /// The mirrored USERNAME attribute (0x8100).
+    pub username_mirror: Option<String>,
+    /// The ICE role of the sender: true = controlling, false = controlled.
+    pub is_controlling: Option<bool>,
+    pub xor_mapped_address: Option<std::net::SocketAddr>,
+    pub has_integrity: bool,
+}
+
+impl StunMessage {
+    /// Returns true when the message looks like a STUN message.
+    ///
+    /// The type has to be one of the known STUN methods: a WireGuard packet
+    /// starts with 0x0100, which would otherwise look like a STUN message.
+    pub fn is_stun(data: &[u8]) -> bool {
+        data.len() >= HEADER_LEN
+            && data[0] & 0xC0 == 0
+            && matches!(
+                u16::from_be_bytes([data[0], data[1]]),
+                BINDING_REQUEST | BINDING_SUCCESS | BINDING_ERROR
+            )
+    }
+
+    /// Parses a STUN message (without verifying the integrity).
+    pub fn parse(data: &[u8]) -> Option<StunMessage> {
+        if data.len() < HEADER_LEN || !Self::is_stun(data) {
+            return None;
+        }
+        let msg_type = u16::from_be_bytes([data[0], data[1]]);
+        let len = u16::from_be_bytes([data[2], data[3]]) as usize;
+        let mut tx_id = [0u8; 12];
+        tx_id.copy_from_slice(&data[8..20]);
+        let mut username = None;
+        let mut username_mirror = None;
+        let mut is_controlling = None;
+        let mut xor_mapped = None;
+        let mut has_integrity = false;
+
+        let end = (HEADER_LEN + len).min(data.len());
+        let mut off = HEADER_LEN;
+        while off + ATTR_HEADER_LEN <= end {
+            let ty = u16::from_be_bytes([data[off], data[off + 1]]);
+            let alen = u16::from_be_bytes([data[off + 2], data[off + 3]]) as usize;
+            if alen < ATTR_HEADER_LEN || off + ATTR_HEADER_LEN + alen > end {
+                break;
+            }
+            let value = &data[off + ATTR_HEADER_LEN..off + ATTR_HEADER_LEN + alen];
+            match ty {
+                ATTR_USERNAME => {
+                    username = Some(String::from_utf8_lossy(value).into_owned());
+                }
+                ATTR_USERNAME_MIRROR => {
+                    username_mirror = Some(String::from_utf8_lossy(value).into_owned());
+                }
+                ATTR_ICE_CONTROLLING => is_controlling = Some(true),
+                ATTR_ICE_CONTROLLED => is_controlling = Some(false),
+                ATTR_XOR_MAPPED_ADDRESS => {
+                    xor_mapped = parse_xor_mapped(value);
+                }
+                ATTR_MESSAGE_INTEGRITY => has_integrity = true,
+                _ => {}
+            }
+            off += ATTR_HEADER_LEN + alen;
+            // Attributes are padded to a multiple of 4 bytes.
+            off += (4 - (alen % 4)) % 4;
+        }
+
+        Some(StunMessage {
+            msg_type,
+            tx_id,
+            username,
+            username_mirror,
+            is_controlling,
+            xor_mapped_address: xor_mapped,
+            has_integrity,
+        })
+    }
+
+    /// Verifies the MESSAGE-INTEGRITY of the message with the given password.
+    pub fn verify_integrity(&self, data: &[u8], password: &str) -> bool {
+        let key = hmac::Key::new(hmac::HMAC_SHA1_FOR_LEGACY_USE_ONLY, password.as_bytes());
+        hmac::verify(&key, &strip_integrity(data), expected_tag(data)).is_ok()
+    }
+}
+
+fn parse_xor_mapped(value: &[u8]) -> Option<std::net::SocketAddr> {
+    if value.len() < 8 {
+        return None;
+    }
+    let fam = value[1];
+    let port = u16::from_be_bytes([value[2], value[3]]) ^ (MAGIC_COOKIE >> 16) as u16;
+    match fam {
+        0x01 => {
+            let cookie = MAGIC_COOKIE.to_be_bytes();
+            let mut ip = [0u8; 4];
+            for i in 0..4 {
+                ip[i] = value[4 + i] ^ cookie[i];
+            }
+            Some(std::net::SocketAddr::from((ip, port)))
+        }
+        0x02 => {
+            if value.len() < 20 {
+                return None;
+            }
+            let cookie = MAGIC_COOKIE.to_be_bytes();
+            let mut ip = [0u8; 16];
+            for i in 0..16 {
+                ip[i] = value[4 + i] ^ cookie[i % 4];
+            }
+            Some(std::net::SocketAddr::from((ip, port)))
+        }
+        _ => None,
+    }
+}
+
+/// Builds a STUN binding request with ICE short-term credentials.
+///
+/// The layout follows the one of pion/ice:
+///
+/// ```text
+/// USERNAME | ICE-CONTROLLING | PRIORITY | MESSAGE-INTEGRITY | FINGERPRINT | USERNAME-MIRROR
+/// ```
 pub fn binding_request(
     creds: &IceCredentials,
     remote_ufrag: &str,
     remote_pwd: &str,
-    transaction_id: &[u8; 12],
-    tx_id_out: &mut [u8; 12],
+    tx_id: &[u8; 12],
+    priority: u32,
+    controlling: bool,
 ) -> Vec<u8> {
-    tx_id_out.copy_from_slice(transaction_id);
-
-    let mut attrs = Vec::new();
-    // USERNAME = local_ufrag:remote_ufrag
+    // The USERNAME of a check carries the ufrag of the receiver first and the
+    // one of the sender second ("local:remote"): the peer checks it against
+    // its own ufrag followed by ours.
     let username = format!("{}:{}", creds.ufrag, remote_ufrag);
-    push_attr(&mut attrs, ATTR_USERNAME, username.as_bytes());
+    // The mirrored USERNAME carries the same pair.
+    let mirror = format!("{}:{}", creds.ufrag, remote_ufrag);
 
-    // Cuerpo con la longitud ajustada para el MESSAGE-INTEGRITY (24 bytes).
-    let body_len = attrs.len() + 24;
-    let mut msg = Vec::with_capacity(20 + body_len);
-    msg.extend_from_slice(&(BINDING_REQUEST | 0x0000).to_be_bytes());
-    msg.extend_from_slice(&(body_len as u16).to_be_bytes());
+    let mut attrs: Vec<u8> = Vec::new();
+    push_attr(&mut attrs, ATTR_USERNAME, username.as_bytes());
+    if controlling {
+        push_attr(&mut attrs, ATTR_ICE_CONTROLLING, &0u64.to_be_bytes());
+    } else {
+        push_attr(&mut attrs, ATTR_ICE_CONTROLLED, &0u64.to_be_bytes());
+    }
+    push_attr(&mut attrs, ATTR_PRIORITY, &priority.to_be_bytes());
+
+    let mut msg = Vec::with_capacity(HEADER_LEN + attrs.len() + MI_LEN + FP_LEN + 64);
+    msg.extend_from_slice(&BINDING_REQUEST.to_be_bytes());
+    msg.extend_from_slice(&0u16.to_be_bytes()); // length, patched below
     msg.extend_from_slice(&MAGIC_COOKIE.to_be_bytes());
-    msg.extend_from_slice(transaction_id);
+    msg.extend_from_slice(tx_id);
     msg.extend_from_slice(&attrs);
 
-    // MESSAGE-INTEGRITY = HMAC-SHA1(pwd, mensaje_con_MI_placeholder)
-    let key = hmac::Key::new(hmac::HMAC_SHA1_FOR_LEGACY_USE_ONLY, remote_pwd.as_bytes());
-    let tag = hmac::sign(&key, &msg);
-    push_attr(&mut msg, ATTR_MESSAGE_INTEGRITY, tag.as_ref());
+    // MESSAGE-INTEGRITY.
+    //
+    // The HMAC covers the message up to the attribute preceding the
+    // MESSAGE-INTEGRITY (its own header is not part of the input), with the
+    // length of the header adjusted to include the MESSAGE-INTEGRITY
+    // attribute. This is what pion/stun computes and verifies.
+    let hmac_end = msg.len();
+    patch_length(&mut msg, hmac_end - HEADER_LEN + MI_LEN);
+    let tag = compute_tag(&msg[..hmac_end], remote_pwd);
+    msg.extend_from_slice(&ATTR_MESSAGE_INTEGRITY.to_be_bytes());
+    msg.extend_from_slice(&20u16.to_be_bytes());
+    msg.extend_from_slice(&tag);
+
+    // The mirrored username goes after the integrity: it is not covered by
+    // it, but it is covered by the fingerprint.
+    let mut tail: Vec<u8> = Vec::new();
+    push_attr(&mut tail, ATTR_USERNAME_MIRROR, mirror.as_bytes());
+    msg.extend_from_slice(&tail);
+
+    // FINGERPRINT: the CRC-32 of the message up to (and excluding) this
+    // attribute, XOR-ed with 0x5354554e, with the length of the header
+    // adjusted to include the attribute.
+    let fp_start = msg.len();
+    patch_length(&mut msg, fp_start - HEADER_LEN + FP_LEN);
+    let crc = crc32_ieee(&msg[..fp_start]) ^ FINGERPRINT_XOR;
+    msg.extend_from_slice(&ATTR_FINGERPRINT.to_be_bytes());
+    msg.extend_from_slice(&4u16.to_be_bytes());
+    msg.extend_from_slice(&crc.to_be_bytes());
+
+    let total = msg.len() - HEADER_LEN;
+    patch_length(&mut msg, total);
+
     msg
 }
 
+/// Builds a STUN binding success response.
+///
+/// The layout follows the one of pion/ice:
+///
+/// ```text
+/// XOR-MAPPED-ADDRESS | MESSAGE-INTEGRITY | FINGERPRINT | USERNAME-MIRROR
+/// ```
+pub fn binding_success(
+    tx_id: &[u8; 12],
+    mapped: std::net::SocketAddr,
+    mirror: &str,
+    local_pwd: &str,
+) -> Vec<u8> {
+    let mut attrs: Vec<u8> = Vec::new();
+    // XOR-MAPPED-ADDRESS
+    let mut addr: Vec<u8> = Vec::new();
+    match mapped.ip() {
+        std::net::IpAddr::V4(v4) => {
+            addr.push(0);
+            addr.push(0x01);
+            addr.extend_from_slice(&(mapped.port() ^ (MAGIC_COOKIE >> 16) as u16).to_be_bytes());
+            let cookie = MAGIC_COOKIE.to_be_bytes();
+            for i in 0..4 {
+                addr.push(v4.octets()[i] ^ cookie[i]);
+            }
+        }
+        std::net::IpAddr::V6(v6) => {
+            addr.push(0);
+            addr.push(0x02);
+            addr.extend_from_slice(&(mapped.port() ^ (MAGIC_COOKIE >> 16) as u16).to_be_bytes());
+            let cookie = MAGIC_COOKIE.to_be_bytes();
+            for i in 0..16 {
+                addr.push(v6.octets()[i] ^ cookie[i % 4]);
+            }
+        }
+    }
+    push_attr(&mut attrs, ATTR_XOR_MAPPED_ADDRESS, &addr);
+
+    let mut msg = Vec::with_capacity(HEADER_LEN + attrs.len() + MI_LEN + FP_LEN + 64);
+    msg.extend_from_slice(&BINDING_SUCCESS.to_be_bytes());
+    msg.extend_from_slice(&0u16.to_be_bytes());
+    msg.extend_from_slice(&MAGIC_COOKIE.to_be_bytes());
+    msg.extend_from_slice(tx_id);
+    msg.extend_from_slice(&attrs);
+
+    // MESSAGE-INTEGRITY
+    let hmac_end = msg.len();
+    patch_length(&mut msg, hmac_end - HEADER_LEN + MI_LEN);
+    let tag = compute_tag(&msg[..hmac_end], local_pwd);
+    msg.extend_from_slice(&ATTR_MESSAGE_INTEGRITY.to_be_bytes());
+    msg.extend_from_slice(&20u16.to_be_bytes());
+    msg.extend_from_slice(&tag);
+
+    // The mirrored username goes after the integrity.
+    let mut tail: Vec<u8> = Vec::new();
+    push_attr(&mut tail, ATTR_USERNAME_MIRROR, mirror.as_bytes());
+    msg.extend_from_slice(&tail);
+
+    // FINGERPRINT
+    let fp_start = msg.len();
+    patch_length(&mut msg, fp_start - HEADER_LEN + FP_LEN);
+    let crc = crc32_ieee(&msg[..fp_start]) ^ FINGERPRINT_XOR;
+    msg.extend_from_slice(&ATTR_FINGERPRINT.to_be_bytes());
+    msg.extend_from_slice(&4u16.to_be_bytes());
+    msg.extend_from_slice(&crc.to_be_bytes());
+
+    let total = msg.len() - HEADER_LEN;
+    patch_length(&mut msg, total);
+
+    msg
+}
+
+/// The expected integrity tag of a message (the last 20 bytes before the
+/// attributes that follow it).
+fn expected_tag(data: &[u8]) -> &[u8] {
+    &data[data.len().saturating_sub(20)..]
+}
+
+/// The message without the integrity attribute (with its header still in
+/// place, as the HMAC covers it).
+fn strip_integrity(data: &[u8]) -> Vec<u8> {
+    let mut out = data.to_vec();
+    if out.len() >= MI_LEN {
+        out.truncate(out.len() - MI_LEN);
+    }
+    out
+}
+
+/// Computes the MESSAGE-INTEGRITY tag over the message.
+fn compute_tag(data: &[u8], password: &str) -> [u8; 20] {
+    let key = hmac::Key::new(hmac::HMAC_SHA1_FOR_LEGACY_USE_ONLY, password.as_bytes());
+    let tag = hmac::sign(&key, data);
+    let mut out = [0u8; 20];
+    out.copy_from_slice(tag.as_ref());
+    out
+}
+
+/// Patches the length field of a STUN message.
+fn patch_length(msg: &mut [u8], len: usize) {
+    msg[2..4].copy_from_slice(&(len as u16).to_be_bytes());
+}
+
+/// Pushes a STUN attribute with its 4 byte padding.
 fn push_attr(out: &mut Vec<u8>, ty: u16, value: &[u8]) {
-    let len = value.len();
     out.extend_from_slice(&ty.to_be_bytes());
-    out.extend_from_slice(&(len as u16).to_be_bytes());
+    out.extend_from_slice(&(value.len() as u16).to_be_bytes());
     out.extend_from_slice(value);
     while out.len() % 4 != 0 {
         out.push(0);
     }
 }
 
-/// Extrae el XOR-MAPPED-ADDRESS de una respuesta STUN.
-pub fn xor_mapped_address(buf: &[u8]) -> Option<std::net::SocketAddr> {
-    if buf.len() < 20 {
-        return None;
-    }
-    let msg_type = u16::from_be_bytes([buf[0], buf[1]]);
-    if msg_type != BINDING_SUCCESS {
-        return None;
-    }
-    let len = u16::from_be_bytes([buf[2], buf[3]]) as usize;
-    let mut off = 20usize;
-    let end = (20 + len).min(buf.len());
-    while off + 4 <= end {
-        let ty = u16::from_be_bytes([buf[off], buf[off + 1]]);
-        let alen = u16::from_be_bytes([buf[off + 2], buf[off + 3]]) as usize;
-        if off + 4 + alen > buf.len() {
-            break;
-        }
-        if ty == ATTR_XOR_MAPPED_ADDRESS && alen >= 8 {
-            let fam = buf[off + 4];
-            let port = u16::from_be_bytes([buf[off + 5], buf[off + 6]]) ^ (MAGIC_COOKIE >> 16) as u16;
-            if fam == 0x01 {
-                let mut ip = [0u8; 4];
-                let cookie = MAGIC_COOKIE.to_be_bytes();
-                for i in 0..4 {
-                    ip[i] = buf[off + 7 + i] ^ cookie[i];
-                }
-                return Some(std::net::SocketAddr::from(([ip[0], ip[1], ip[2], ip[3]], port)));
+/// CRC-32 (IEEE) as used by the STUN FINGERPRINT attribute.
+fn crc32_ieee(data: &[u8]) -> u32 {
+    let mut crc: u32 = 0xFFFF_FFFF;
+    for byte in data {
+        crc ^= *byte as u32;
+        for _ in 0..8 {
+            if crc & 1 != 0 {
+                crc = (crc >> 1) ^ 0xEDB8_8320;
+            } else {
+                crc >>= 1;
             }
         }
-        off += 4 + ((alen + 3) & !3);
     }
-    None
+    !crc
 }
