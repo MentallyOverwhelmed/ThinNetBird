@@ -45,8 +45,20 @@ pub struct Client {
     pub fqdn: String,
     pub peers: Vec<PeerInfo>,
     pub routes: Vec<(String, String)>,
+    /// The networks that every peer routes, by public key.
+    pub routed: HashMap<String, Vec<String>>,
+    /// The peers that can route every network, by network.
+    pub candidates: HashMap<String, Vec<String>>,
     pub dns_servers: Vec<String>,
     pub relay_urls: Vec<String>,
+    /// The token that authenticates this peer with the relay server.
+    pub relay_token: Vec<u8>,
+    /// The handle of the relay server, when it is connected.
+    pub relay: Option<crate::relay::Handle>,
+    /// The events that come from the relay server.
+    pub relay_events: Option<Receiver<RelayEvent>>,
+    /// The local proxy of the peers that go through the relay.
+    pub relay_proxies: HashMap<String, crate::relay::Proxy>,
     pub stun_servers: Vec<String>,
     pub signal_host: String,
     pub signal_port: u16,
@@ -64,16 +76,91 @@ pub struct Client {
     pending_stun: Option<([u8; 12], SocketAddr)>,
     /// Last time the endpoint of a peer was restored.
     last_refresh: HashMap<String, std::time::Instant>,
+    /// Whether the route of the exit node is already installed.
+    exit_node_installed: bool,
+    /// The options of the connection.
+    pub options: Options,
+    /// The public key of this peer.
+    pub public_key: String,
+}
+
+/// Options of the connection, taken from the command line.
+#[derive(Clone, Debug)]
+pub struct Options {
+    /// Name of the WireGuard interface.
+    pub interface: String,
+    /// MTU of the interface: zero takes the one of the peer configuration.
+    pub mtu: u16,
+    /// WireGuard listen port: zero picks a free one.
+    pub wg_port: u16,
+    /// Do not configure the DNS.
+    pub disable_dns: bool,
+    /// Do not manage the firewall rules.
+    pub disable_firewall: bool,
+    /// Do not request the IPv6 overlay.
+    pub disable_ipv6: bool,
+    /// Do not install the routes of the network map.
+    pub disable_client_routes: bool,
+    /// Do not act as a router for the server routes.
+    pub disable_server_routes: bool,
+    /// Block the inbound connections.
+    pub block_inbound: bool,
+    /// Block the access to the local networks.
+    pub block_lan_access: bool,
+    /// Run the SSH server.
+    pub ssh: bool,
+    /// Allow the SSH server from the management server.
+    pub allow_server_ssh: bool,
+    /// Disable the SSH authentication.
+    pub disable_ssh_auth: bool,
+    /// Act as an exit node.
+    pub exit_node: bool,
+    /// Accept the routes of the network map.
+    pub routing: bool,
+    /// Use the relay.
+    pub relay: bool,
+    /// Enable the port forwarding.
+    pub port_forwarding: bool,
+}
+
+impl Default for Options {
+    fn default() -> Self {
+        Options {
+            interface: "thinwg0".to_string(),
+            mtu: 0,
+            wg_port: 0,
+            disable_dns: false,
+            disable_firewall: false,
+            disable_ipv6: false,
+            disable_client_routes: false,
+            disable_server_routes: false,
+            block_inbound: false,
+            block_lan_access: false,
+            ssh: false,
+            allow_server_ssh: false,
+            disable_ssh_auth: false,
+            exit_node: false,
+            routing: false,
+            relay: false,
+            port_forwarding: false,
+        }
+    }
 }
 
 /// Connects and brings the tunnel up.
+///
+/// The `key` is the identity of the peer: resolved from `NB_PRIVATE_KEY`
+/// when the host logs in again as a peer that is already registered, or a
+/// fresh one otherwise.
 pub fn up(
     host: &str,
     setup_key: &str,
     hostname: &str,
-    iface: &str,
+    opts: &Options,
+    key: crate::nacl::PeerKey,
 ) -> Result<Client, String> {
-    let mut mgmt = MgmtClient::connect(host, 443)?;
+    let iface = opts.interface.as_str();
+    let mut mgmt = MgmtClient::connect(host, 443, key)?;
     let meta = MgmtClient::peer_meta(hostname);
     let login = mgmt.login(setup_key, meta)?;
     let peer_config = login.peer_config.clone().unwrap_or_default();
@@ -82,7 +169,9 @@ pub fn up(
     let our_ip = peer_config.address.split('/').next().unwrap_or("").to_string();
     let our_ip6 = String::new();
     let dns = peer_config.dns.clone();
-    let mtu = if peer_config.mtu > 0 {
+    let mtu = if opts.mtu > 0 {
+        opts.mtu
+    } else if peer_config.mtu > 0 {
         peer_config.mtu as u16
     } else {
         1280
@@ -100,11 +189,20 @@ pub fn up(
         .iter()
         .map(|s| s.uri.clone())
         .collect();
-    let relay_urls: Vec<String> = netbird_config
-        .relay
-        .as_ref()
-        .map(|r| r.urls.clone())
-        .unwrap_or_default();
+    let relay_cfg = netbird_config.relay.clone().unwrap_or_default();
+    let relay_urls: Vec<String> = relay_cfg.urls.clone();
+    // The token authenticates the peer with the relay server: the payload
+    // is the expiration timestamp and the signature the management server
+    // computed with the secret both share.
+    let relay_token: Vec<u8> = if relay_cfg.token_signature.is_empty() {
+        Vec::new()
+    } else {
+        let sig = crate::mgmt::base64_decode(&relay_cfg.token_signature).unwrap_or_default();
+        let mut algo = vec![1u8]; // HMAC-SHA256
+        algo.extend_from_slice(&sig);
+        algo.extend_from_slice(relay_cfg.token_payload.as_bytes());
+        algo
+    };
 
     let sync = mgmt.sync()?;
     let nm = sync.network_map.clone().unwrap_or_default();
@@ -123,14 +221,40 @@ pub fn up(
         .collect();
 
     let mut routes: Vec<(String, String)> = Vec::new();
-    for r in &nm.routes {
-        routes.push((r.network.clone(), r.peer.clone()));
+    if !opts.disable_client_routes {
+        for r in &nm.routes {
+            if std::env::var("TNB_DEBUG_ROUTES").is_ok() {
+                eprintln!(
+                    "  route {} via {} (metric {}, masquerade {})",
+                    r.network, r.peer, r.metric, r.masquerade
+                );
+            }
+            routes.push((r.network.clone(), r.peer.clone()));
+        }
     }
+
+    // Every peer that announces a network can route it, but only one of
+    // them can be the gateway: the kernel checks the destination of every
+    // packet against the allowed IPs of the peers and picks the most
+    // specific one, so the network has to be in a single peer.
+    //
+    // The peer that connects first takes it, so the network is assigned
+    // when the connections are known and not when the map arrives.
+    let mut candidates: HashMap<String, Vec<String>> = HashMap::new();
+    for (network, peer) in &routes {
+        let entry = candidates.entry(network.clone()).or_default();
+        if !entry.contains(peer) {
+            entry.push(peer.clone());
+        }
+    }
+    let routed: HashMap<String, Vec<String>> = HashMap::new();
     let mut dns_servers: Vec<String> = Vec::new();
-    if let Some(dc) = &nm.dns_config {
-        for g in &dc.name_server_groups {
-            for ns in &g.name_servers {
-                dns_servers.push(ns.ip.clone());
+    if !opts.disable_dns {
+        if let Some(dc) = &nm.dns_config {
+            for g in &dc.name_server_groups {
+                for ns in &g.name_servers {
+                    dns_servers.push(ns.ip.clone());
+                }
             }
         }
     }
@@ -140,7 +264,11 @@ pub fn up(
     // The listen port has to be free: the kernel WireGuard module creates a
     // UDP socket for it and fails with EADDRINUSE if another process (for
     // example the official client running on the same host) already uses it.
-    let wg_port = free_udp_port()?;
+    let wg_port = if opts.wg_port > 0 {
+        opts.wg_port
+    } else {
+        free_udp_port()?
+    };
     // The netlink layout depends on the kernel module: the current ones use
     // YNL and the old ones generic netlink with the legacy attributes.
     let priv_key = mgmt.key().private_bytes();
@@ -161,6 +289,12 @@ pub fn up(
         }
     }
     crate::ifaddrs::set_link_up(iface, true).map_err(|e| format!("link up: {}", e))?;
+    // The packets the kernel sends through the interface carry the mark, so
+    // the rule of the exit node does not send the traffic of the tunnel
+    // through the tunnel.
+    if let Err(e) = netlink::set_fwmark(layout, iface, crate::firewall::FW_MARK) {
+        eprintln!("  set_fwmark failed: {}", e);
+    }
     // The MTU comes from the peer configuration: it has to match the one
     // of the peers, or the big packets are dropped and the connections
     // stall.
@@ -170,10 +304,22 @@ pub fn up(
 
     // Peers without endpoint yet: the allowed IPs create the routes.
     for p in &peers {
-        let allowed: Vec<std::net::IpAddr> = p
+        // The allowed IPs keep their prefix: the kernel routes the whole
+        // network through the peer that routes it.
+        let allowed: Vec<netlink::AllowedIp> = p
             .allowed_ips
             .iter()
-            .filter_map(|a| a.split('/').next().and_then(|ip| ip.parse().ok()))
+            .filter_map(|a| netlink::AllowedIp::parse(a))
+            .chain(
+                routed
+                    .get(&p.wg_pubkey)
+                    .map(|v| {
+                        v.iter()
+                            .filter_map(|a| netlink::AllowedIp::parse(a))
+                            .collect::<Vec<_>>()
+                    })
+                    .unwrap_or_default(),
+            )
             .collect();
         if allowed.is_empty() {
             continue;
@@ -196,6 +342,86 @@ pub fn up(
         );
     }
 
+    // The addresses of the peers go through the tunnel, one route each, so
+    // they are not taken by another client of the same network.
+    for p in &peers {
+        for allowed in &p.allowed_ips {
+            if let Some(addr) = allowed
+                .split('/')
+                .next()
+                .and_then(|ip| ip.parse::<std::net::Ipv4Addr>().ok())
+            {
+                let _ = crate::firewall::add_host_route(iface, addr);
+            }
+        }
+    }
+
+    // Routes of the network map: the peer that routes a network is the
+    // gateway, and the exit node is the peer that routes everything.
+    if !opts.disable_client_routes {
+        for (network, peer) in &routes {
+            let gateway = match peers
+                .iter()
+                .find(|p| &p.wg_pubkey == peer)
+                .and_then(|p| {
+                    p.allowed_ips
+                        .iter()
+                        .filter_map(|a| a.split('/').next())
+                        .find_map(|ip| ip.parse::<std::net::Ipv4Addr>().ok())
+                }) {
+                Some(g) => g,
+                None => continue,
+            };
+            // The default route goes to the table of the exit node: in
+            // the main table it would take the traffic of the host.
+            if network == "0.0.0.0/0" {
+                continue;
+            }
+            // The route is installed when the peer that routes the
+            // network connects: the other peers that announce it may be
+            // behind a NAT that does not forward the traffic.
+            let _ = gateway;
+        }
+        // The exit node routes every address, so it becomes the default
+        // gateway of the host.
+        //
+        // The route goes to a table of its own: the traffic of the client
+        // itself carries the mark of the interface, so it leaves the host
+        // directly and the tunnel does not send the traffic of the tunnel
+        // through itself.
+
+    }
+
+    // The SSH server: the official client embeds one, but the system sshd
+    // does the same job with a fraction of the size.
+    if opts.ssh {
+        if let Err(e) = crate::sshd::start(iface, opts.disable_ssh_auth) {
+            eprintln!("  ssh server: {}", e);
+        }
+    }
+
+    // The firewall of the peers, unless it is disabled.
+    if !opts.disable_firewall {
+        let rules: Vec<crate::firewall::FirewallRule> = Vec::new();
+        if let Err(e) = crate::firewall::apply_firewall(&rules) {
+            eprintln!("  firewall: {}", e);
+        }
+    }
+
+    // The relay server is used when the peers cannot reach each other
+    // directly, so the connection is only opened when it is needed.
+    let (relay, relay_events) = if opts.relay {
+        match connect_relay_to(&relay_urls, &relay_token, &mgmt.key()) {
+            Ok(h) => (Some(h.0), Some(h.1)),
+            Err(e) => {
+                eprintln!("  relay: {}", e);
+                (None, None)
+            }
+        }
+    } else {
+        (None, None)
+    };
+
     // Signal channel (sending) with the same identity as the management one.
     // The receiving side uses a separate connection: the signal server refuses
     // a second registration of the same peer id.
@@ -207,6 +433,7 @@ pub fn up(
         IceRunner::new(wg_port, our_ip.parse::<std::net::Ipv4Addr>().ok(), creds.clone())
             .map_err(|e| e.to_string())?;
 
+    let public_key = mgmt.key().public_base64();
     Ok(Client {
         mgmt,
         signal,
@@ -221,19 +448,151 @@ pub fn up(
         fqdn,
         peers,
         routes,
+        routed,
+        candidates,
         dns_servers,
         relay_urls,
+        relay_token,
+        relay,
+        relay_events,
+        relay_proxies: HashMap::new(),
         stun_servers,
         signal_host: signal_host.clone(),
         signal_port,
         state: "connected".to_string(),
         connected: HashMap::new(),
         last_refresh: HashMap::new(),
+        exit_node_installed: false,
         session_id: random_session_id(),
         public_addr: None,
         ice_events: events,
         pending_stun: None,
+        options: opts.clone(),
+        public_key,
     })
+}
+
+/// Opens the connection with the relay server.
+///
+/// The connection is owned by the reader thread: the client sends the
+/// messages of the peers through a channel, so the socket is never used by
+/// two threads at the same time.
+fn connect_relay_to(
+    urls: &[String],
+    token: &[u8],
+    key: &crate::nacl::PeerKey,
+) -> Result<(crate::relay::Handle, Receiver<RelayEvent>), String> {
+    let url = match urls.first() {
+        Some(u) => u.clone(),
+        None => return Err("the network has no relay server".into()),
+    };
+    if token.is_empty() {
+        return Err("the network has no relay token".into());
+    }
+    // The address of the relay can be overridden, to test the client
+    // against a local server.
+    let url = match std::env::var("NB_RELAY_URL") {
+        Ok(u) if !u.is_empty() => u,
+        _ => url,
+    };
+    let relay = crate::relay::Relay::connect(&url, key, token)?;
+    eprintln!("  relay connected: {} ({})", url, relay.instance_url);
+    let (tx, rx) = mpsc::channel::<Vec<u8>>();
+    // The reader thread owns the connection and writes the messages that
+    // the client sends through the channel.
+    let events = spawn_relay_reader(relay, rx);
+    Ok((crate::relay::Handle { tx, address: url }, events))
+}
+
+/// Decodes the list of peer ids of a message of the relay server.
+fn peer_ids_of(payload: &[u8]) -> Vec<[u8; crate::relay::PEER_ID_SIZE]> {
+    let mut out = Vec::new();
+    let mut rest = payload;
+    while rest.len() >= crate::relay::PEER_ID_SIZE {
+        let mut id = [0u8; crate::relay::PEER_ID_SIZE];
+        id.copy_from_slice(&rest[..crate::relay::PEER_ID_SIZE]);
+        out.push(id);
+        rest = &rest[crate::relay::PEER_ID_SIZE..];
+    }
+    out
+}
+
+/// The datagrams that come from the relay server.
+pub enum RelayEvent {
+    /// A datagram of a peer: the id of the peer and the payload.
+    ///
+    /// The server only knows the hash of the public key of the peer, so
+    /// the id comes as it is and the client translates it.
+    Datagram {
+        /// The id of the peer that sent it.
+        id: [u8; crate::relay::PEER_ID_SIZE],
+        /// The payload of the datagram.
+        data: Vec<u8>,
+    },
+    /// The peers that are online in the relay server.
+    PeersOnline(Vec<[u8; crate::relay::PEER_ID_SIZE]>),
+    /// The peers that went offline in the relay server.
+    PeersWentOffline(Vec<[u8; crate::relay::PEER_ID_SIZE]>),
+    /// The connection with the relay server was lost.
+    Disconnected,
+}
+
+/// Starts the reader thread of the relay server.
+///
+/// The thread owns the connection: it reads the messages of the server and
+/// writes the ones that the client sends through the channel, so the socket
+/// is never used by two threads at the same time.
+///
+/// The peer id of the server is the hash of the public key, so the datagrams
+/// of a peer are matched with the proxy that serves it.
+pub fn spawn_relay_reader(
+    relay: crate::relay::Relay,
+    outgoing: Receiver<Vec<u8>>,
+) -> Receiver<RelayEvent> {
+    let (tx, rx) = mpsc::channel();
+    std::thread::spawn(move || {
+        let mut relay = relay;
+        loop {
+            // The messages that the client sends go first, so the peers do
+            // not wait for the server to say something.
+            while let Ok(msg) = outgoing.try_recv() {
+                if let Err(e) = relay.send(&msg) {
+                    eprintln!("  relay write: {}", e);
+                    break;
+                }
+            }
+            match relay.read_message() {
+                Ok(Some(m)) => match m.kind {
+                    crate::relay::msg::TRANSPORT => {
+                        if m.payload.len() >= crate::relay::PEER_ID_SIZE {
+                            let mut id = [0u8; crate::relay::PEER_ID_SIZE];
+                            id.copy_from_slice(&m.payload[..crate::relay::PEER_ID_SIZE]);
+                            let data = m.payload[crate::relay::PEER_ID_SIZE..].to_vec();
+                            let _ = tx.send(RelayEvent::Datagram { id, data });
+                        }
+                    }
+                    crate::relay::msg::PEERS_ONLINE
+                    | crate::relay::msg::PEERS_WENT_OFFLINE => {
+                        let ids = peer_ids_of(&m.payload);
+                        let event = if m.kind == crate::relay::msg::PEERS_ONLINE {
+                            RelayEvent::PeersOnline(ids)
+                        } else {
+                            RelayEvent::PeersWentOffline(ids)
+                        };
+                        let _ = tx.send(event);
+                    }
+                    _ => {}
+                },
+                Ok(None) => continue,
+                Err(e) => {
+                    eprintln!("  relay: {}", e);
+                    break;
+                }
+            }
+        }
+        let _ = tx.send(RelayEvent::Disconnected);
+    });
+    rx
 }
 
 /// Events coming from the signal reader thread.
@@ -285,7 +644,16 @@ pub fn spawn_signal_reader(
 }
 
 /// Runs the client loop for the given duration.
-pub fn run(client: &mut Client, events: Receiver<SignalEvent>, duration: Duration) {
+///
+/// `on_change` is called every time a peer connects, so the state file
+/// stays up to date.
+pub fn run(
+    client: &mut Client,
+    events: Receiver<SignalEvent>,
+    relay_events: Receiver<RelayEvent>,
+    duration: Duration,
+    mut on_change: Option<Box<dyn FnMut(&Client)>>,
+) {
     let start = Instant::now();
     let mut last_offer = Instant::now() - Duration::from_secs(60);
 
@@ -333,11 +701,27 @@ pub fn run(client: &mut Client, events: Receiver<SignalEvent>, duration: Duratio
                                             }
                                         }
                                     }
+                                    // The answer to one of our checks: the
+                                    // candidate we checked works, so the peer
+                                    // is reachable at that address.
+                                    if let Some((peer, addr)) = client.ice.on_stun_response(&msg)
+                                    {
+                                        if std::env::var("TNB_DEBUG_STUN").is_ok() {
+                                            eprintln!("  check answered by {} at {}", peer, addr);
+                                        }
+                                        client.mark_connected(&peer, addr, true);
+                                    }
                                 }
                                 crate::stun::BINDING_REQUEST => {
                                     // The peer is checking us: answer it and
                                     // learn its endpoint from the source
                                     // address (peer reflexive candidate).
+                                    if std::env::var("TNB_DEBUG_STUN").is_ok() {
+                                        eprintln!(
+                                            "  check from {} (username {:?})",
+                                            from, msg.username
+                                        );
+                                    }
                                     if let Some(username) = &msg.username {
                                         if let Some((_our, their)) = username.split_once(':') {
                                             if let Some(peer) =
@@ -363,6 +747,13 @@ pub fn run(client: &mut Client, events: Receiver<SignalEvent>, duration: Duratio
                                             if let Some(peer) =
                                                 client.ice.peer_by_remote_ufrag(their)
                                             {
+                                                // The source of the check is the
+                                                // address the peer really uses
+                                                // to reach us: it is the only
+                                                // candidate that works when the
+                                                // peer hides its own addresses
+                                                // behind a NAT.
+                                                client.ice.add_reflexive(&peer, from);
                                                 client.mark_connected(&peer, from, true);
                                             }
                                         }
@@ -404,8 +795,68 @@ pub fn run(client: &mut Client, events: Receiver<SignalEvent>, duration: Duratio
             }
         }
 
+        // The datagrams that the kernel sends to the proxies of the relayed
+        // peers go to the relay server.
+        let relayed: Vec<String> = client.relay_proxies.keys().cloned().collect();
+        for peer in relayed {
+            let mut buf = [0u8; 2048];
+            let n = match client.relay_proxies.get(&peer) {
+                Some(p) => match p.take_datagram(&mut buf) {
+                    Ok(n) => n,
+                    // No datagram right now: the socket is not ready.
+                    Err(_) => continue,
+                },
+                None => continue,
+            };
+            if let Err(e) = client.relay_send(&peer, &buf[..n]) {
+                eprintln!("  relay send to {}: {}", peer, e);
+            }
+        }
+
+        // The traffic of the peers that go through the relay.
+        while let Ok(ev) = relay_events.try_recv() {
+            match ev {
+                RelayEvent::Datagram { id, data } => {
+                    let wg_port = client.wg_port;
+                    if let Some(peer) = client.peer_of_id(&id) {
+                        if let Some(proxy) = client.relay_proxies.get(&peer) {
+                            if let Err(e) = proxy.inject(wg_port, &data) {
+                                eprintln!("  relay: {}", e);
+                            }
+                        }
+                    }
+                }
+                RelayEvent::PeersOnline(ids) => {
+                    for id in ids {
+                        if let Some(peer) = client.peer_of_id(&id) {
+                            eprintln!("  relay: {} is online", peer);
+                            if let Err(e) = client.use_relay_for(&peer) {
+                                eprintln!("  relay: {}", e);
+                            }
+                        }
+                    }
+                }
+                RelayEvent::PeersWentOffline(ids) => {
+                    for id in ids {
+                        if let Some(peer) = client.peer_of_id(&id) {
+                            eprintln!("  relay: {} went offline", peer);
+                            client.leave_relay(&peer);
+                        }
+                    }
+                }
+                RelayEvent::Disconnected => {
+                    eprintln!("  relay: the connection with the server was lost");
+                }
+            }
+        }
+
         // Send the connectivity checks that are due.
         client.ice.run_checks();
+
+        // The state changes when a peer connects.
+        if let Some(cb) = on_change.as_mut() {
+            cb(client);
+        }
 
         // Re-send the offers now and then, so that peers that come up later
         // also connect to us.
@@ -552,7 +1003,118 @@ impl Client {
             p.endpoint = Some(addr);
             p.connected = true;
         }
+        // The networks the peer routes are given to it first: the allowed
+        // IPs of the kernel interface need them.
+        self.assign_routes(peer);
         self.configure_peer(peer);
+        // The peer may be the exit node: the route goes to a table of its
+        // own, so the traffic of the host does not leave through it.
+        self.install_exit_node(peer);
+    }
+
+    /// Gives the peer the networks it can route.
+    ///
+    /// The map of network announces the same network in every peer that
+    /// can route it, but only one of them can be the gateway: the kernel
+    /// picks the peer with the most specific allowed IP, so the network
+    /// has to be in a single peer. The first one that connects takes it.
+    fn assign_routes(&mut self, peer: &str) {
+        self.assign_routes_inner(peer);
+    }
+
+    fn assign_routes_inner(&mut self, peer: &str) {
+        // The networks that another connected peer already routes.
+        let mut assigned: Vec<String> = Vec::new();
+        for (network, peers) in &self.candidates {
+            for p in peers {
+                if p != peer && self.connected.contains_key(p) {
+                    assigned.push(network.clone());
+                    break;
+                }
+            }
+        }
+        for (network, peers) in &self.candidates {
+            if assigned.contains(network) || !peers.contains(&peer.to_string()) {
+                continue;
+            }
+            let entry = self.routed.entry(peer.to_string()).or_default();
+            if !entry.contains(network) {
+                entry.push(network.clone());
+            }
+            // The route to the network goes through the peer that took
+            // it. The default route is not here: it goes to the table of
+            // the exit node.
+            if network == "0.0.0.0/0" {
+                continue;
+            }
+            if let Some(gateway) = self
+                .peers
+                .iter()
+                .find(|p| &p.wg_pubkey == peer)
+                .and_then(|p| {
+                    p.allowed_ips
+                        .iter()
+                        .filter_map(|a| a.split('/').next())
+                        .find_map(|ip| ip.parse::<std::net::Ipv4Addr>().ok())
+                })
+            {
+                if let Err(e) =
+                    crate::firewall::add_route(&self.iface, network, gateway, 100)
+                {
+                    eprintln!("  route {}: {}", network, e);
+                }
+            }
+        }
+    }
+
+    /// Installs the route of the exit node, when the peer routes every
+    /// address.
+    ///
+    /// The route goes to a table of its own and the rule that reaches it
+    /// skips the traffic with the mark: the packets of the client itself
+    /// and the packets the kernel sends through the interface leave the
+    /// host directly, or the tunnel would send the traffic of the tunnel
+    /// through itself.
+    fn install_exit_node(&mut self, peer: &str) {
+        if !self.options.exit_node || self.exit_node_installed {
+            return;
+        }
+        // The peer has to route every address.
+        if !self
+            .routed
+            .get(peer)
+            .map(|v| v.iter().any(|n| n == "0.0.0.0/0"))
+            .unwrap_or(false)
+        {
+            return;
+        }
+        let gateway = match self.peers.iter().find(|p| p.wg_pubkey == peer) {
+            Some(p) => p
+                .allowed_ips
+                .iter()
+                .filter_map(|a| a.split('/').next())
+                .find_map(|ip| ip.parse::<std::net::Ipv4Addr>().ok()),
+            None => None,
+        };
+        let gateway = match gateway {
+            Some(g) => g,
+            None => return,
+        };
+        let mark = crate::firewall::FW_MARK;
+        let table = crate::firewall::ROUTE_TABLE;
+        let priority = crate::firewall::RULE_PRIORITY;
+        if let Err(e) =
+            crate::firewall::add_route_to_table(&self.iface, "0.0.0.0/0", gateway, 100, table)
+        {
+            eprintln!("  exit node: {}", e);
+            return;
+        }
+        if let Err(e) = crate::firewall::add_rule(mark, table, priority) {
+            eprintln!("  exit node rule: {}", e);
+            return;
+        }
+        self.exit_node_installed = true;
+        eprintln!("  exit node: {} via {}", peer, gateway);
     }
 
     /// Configures the endpoint of a peer in the kernel interface.
@@ -568,10 +1130,20 @@ impl Client {
                     pubkey.copy_from_slice(&bytes);
                 }
             }
-            let mut allowed: Vec<std::net::IpAddr> = p
+            let mut allowed: Vec<netlink::AllowedIp> = p
                 .allowed_ips
                 .iter()
-                .filter_map(|a| a.split('/').next().and_then(|ip| ip.parse().ok()))
+                .filter_map(|a| netlink::AllowedIp::parse(a))
+                .chain(
+                    self.routed
+                        .get(&p.wg_pubkey)
+                        .map(|v| {
+                            v.iter()
+                                .filter_map(|a| netlink::AllowedIp::parse(a))
+                                .collect::<Vec<_>>()
+                        })
+                        .unwrap_or_default(),
+                )
                 .collect();
             let endpoint = match p.endpoint {
                 Some(e) => e,
@@ -579,10 +1151,9 @@ impl Client {
             };
             // The direct connection comes from the public address of the
             // peer, so it has to be allowed as well.
-            if let std::net::IpAddr::V4(v4) = endpoint.ip() {
-                if !allowed.contains(&std::net::IpAddr::V4(v4)) {
-                    allowed.push(std::net::IpAddr::V4(v4));
-                }
+            let host = netlink::AllowedIp::host(endpoint.ip());
+            if !allowed.contains(&host) {
+                allowed.push(host);
             }
             (pubkey, allowed, endpoint, p.fqdn.clone())
         };
@@ -597,7 +1168,134 @@ impl Client {
             }],
         ) {
             eprintln!("  set_peers({}) failed: {}", fqdn, e);
+        } else if std::env::var("TNB_DEBUG_STUN").is_ok() {
+            eprintln!("  peer {} endpoint {}", fqdn, endpoint);
         }
+    }
+
+    /// The peers that answered a connectivity check.
+    pub fn connected_peers(&self) -> HashMap<String, std::net::SocketAddr> {
+        self.connected.clone()
+    }
+
+    /// Connects to the relay server, when the peer needs it.
+    ///
+    /// The relay forwards the traffic of the peers that cannot reach each
+    /// other directly, so it is only used when a peer stays unreachable.
+    pub fn connect_relay(&mut self) -> Result<(), String> {
+        if self.relay.is_some() {
+            return Ok(());
+        }
+        let url = match self.relay_urls.first() {
+            Some(u) => u.clone(),
+            None => return Err("no relay server in the network".into()),
+        };
+        if self.relay_token.is_empty() {
+            return Err("no relay token in the network".into());
+        }
+        let (handle, events) = connect_relay_to(&self.relay_urls, &self.relay_token, &self.mgmt.key())?;
+        eprintln!("relay connected: {} ({})", url, handle.address);
+        self.relay = Some(handle);
+        self.relay_events = Some(events);
+        // The state of the peers is watched, so the server tells us which
+        // ones can be reached through it.
+        let peers: Vec<String> = self.peers.iter().map(|p| p.wg_pubkey.clone()).collect();
+        if let Err(e) = self.relay_subscribe(&peers) {
+            eprintln!("  relay subscribe: {}", e);
+        }
+        Ok(())
+    }
+
+    /// Sends a packet to a peer through the relay server.
+    ///
+    /// The message goes through the channel of the reader thread, which
+    /// owns the connection with the server.
+    pub fn relay_send(&mut self, peer: &str, payload: &[u8]) -> Result<(), String> {
+        let dst = crate::relay::hash_peer_id(peer);
+        let msg = crate::relay::transport_message(&dst, payload);
+        let relay = self.relay.as_ref().ok_or("the relay is not connected")?;
+        relay
+            .tx
+            .send(msg)
+            .map_err(|_| "the relay connection is gone".to_string())
+    }
+
+    /// The public key of the peer with the given relay id.
+    ///
+    /// The relay server only knows the hash of the public key of a peer,
+    /// so the client keeps the table that translates one into the other.
+    pub fn peer_of_id(&self, id: &[u8; crate::relay::PEER_ID_SIZE]) -> Option<String> {
+        self.peers
+            .iter()
+            .find(|p| crate::relay::hash_peer_id(&p.wg_pubkey) == *id)
+            .map(|p| p.wg_pubkey.clone())
+    }
+
+    /// Subscribes to the state of the peers, so the server tells us when
+    /// they come online and forwards their traffic.
+    pub fn relay_subscribe(&mut self, peers: &[String]) -> Result<(), String> {
+        if peers.is_empty() {
+            return Ok(());
+        }
+        let ids: Vec<[u8; crate::relay::PEER_ID_SIZE]> =
+            peers.iter().map(|p| crate::relay::hash_peer_id(p)).collect();
+        let msg = crate::relay::peer_ids_message(crate::relay::msg::SUBSCRIBE_PEER_STATE, &ids);
+        let relay = self.relay.as_ref().ok_or("the relay is not connected")?;
+        relay
+            .tx
+            .send(msg)
+            .map_err(|_| "the relay connection is gone".to_string())
+    }
+
+    /// Leaves the relay: the peer goes back to the direct connection.
+    pub fn leave_relay(&mut self, peer: &str) {
+        self.relay_proxies.remove(peer);
+    }
+
+    /// Moves a peer to the relay.
+    ///
+    /// The kernel interface sends the datagrams to the endpoint of the
+    /// peer, so pointing it at a local proxy is enough to divert the
+    /// traffic to the relay server.
+    pub fn use_relay_for(&mut self, peer: &str) -> Result<(), String> {
+        if self.relay_proxies.contains_key(peer) {
+            return Ok(());
+        }
+        self.connect_relay()?;
+        let proxy = crate::relay::Proxy::bind()?;
+        let endpoint = proxy.local_addr;
+        let mut pubkey = [0u8; 32];
+        if let Some(bytes) = crate::mgmt::base64_decode(peer) {
+            if bytes.len() == 32 {
+                pubkey.copy_from_slice(&bytes);
+            }
+        }
+        // The peer keeps its allowed IPs, but its endpoint is the proxy.
+        let allowed: Vec<netlink::AllowedIp> = self
+            .peers
+            .iter()
+            .find(|p| p.wg_pubkey == peer)
+            .map(|p| {
+                p.allowed_ips
+                    .iter()
+                    .filter_map(|a| netlink::AllowedIp::parse(a))
+                    .collect()
+            })
+            .unwrap_or_default();
+        netlink::set_peers(
+            self.layout,
+            &self.iface,
+            &[netlink::Peer {
+                public_key: pubkey,
+                allowed_ips: allowed,
+                endpoint: Some(endpoint),
+                keepalive: 25,
+            }],
+        )
+        .map_err(|e| format!("relay peer {}: {}", peer, e))?;
+        self.relay_proxies.insert(peer.to_string(), proxy);
+        eprintln!("  peer {} goes through the relay", peer);
+        Ok(())
     }
 
     /// Restores the endpoints of the connected peers.

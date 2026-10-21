@@ -93,6 +93,8 @@ pub struct Layout {
     pub peer_allowed_ip: u16,
     /// The peer flags attribute, zero when the module has none.
     pub peer_flags: u16,
+    /// The fwmark attribute of the device, zero when the module has none.
+    pub fwmark: u16,
 }
 
 impl Layout {
@@ -109,6 +111,7 @@ impl Layout {
         peer_keepalive: 5,
         peer_allowed_ip: 9,
         peer_flags: 10,
+        fwmark: 7,
     };
 
     /// The layout of the old out-of-tree modules: generic netlink with the
@@ -124,6 +127,7 @@ impl Layout {
         peer_keepalive: 4,
         peer_allowed_ip: 5,
         peer_flags: 6,
+        fwmark: 4,
     };
 
     /// Every layout the client knows, in the order they are probed.
@@ -140,18 +144,21 @@ impl Layout {
                     (1, 2, 3, 5),
                 ] {
                     for flags in [10u16, 3, 6, 0] {
-                        out.push(Layout {
-                            ynl,
-                            ifname: dev.0,
-                            private_key: dev.1,
-                            listen_port: dev.2,
-                            peers: dev.3,
-                            peer_public_key: peer.0,
-                            peer_endpoint: peer.1,
-                            peer_keepalive: peer.2,
-                            peer_allowed_ip: peer.3,
-                            peer_flags: flags,
-                        });
+                        for fwmark in [7u16, 4, 5, 0] {
+                            out.push(Layout {
+                                ynl,
+                                ifname: dev.0,
+                                private_key: dev.1,
+                                listen_port: dev.2,
+                                peers: dev.3,
+                                peer_public_key: peer.0,
+                                peer_endpoint: peer.1,
+                                peer_keepalive: peer.2,
+                                peer_allowed_ip: peer.3,
+                                peer_flags: flags,
+                                fwmark,
+                            });
+                        }
                     }
                 }
             }
@@ -728,7 +735,9 @@ pub fn detect_layout(
     let probe_key = [7u8; 32];
     let probe = Peer {
         public_key: probe_key,
-        allowed_ips: vec![IpAddr::V4(std::net::Ipv4Addr::new(10, 99, 99, 99))],
+        allowed_ips: vec![AllowedIp::host(IpAddr::V4(std::net::Ipv4Addr::new(
+            10, 99, 99, 99,
+        )))],
         endpoint: Some(std::net::SocketAddr::from(([10, 99, 99, 99], 51820))),
         keepalive: 25,
     };
@@ -821,10 +830,76 @@ pub fn set_device(
     }
 }
 
+/// An address that a peer is allowed to use.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct AllowedIp {
+    /// The address of the network.
+    pub addr: IpAddr,
+    /// The length of the prefix.
+    pub prefix: u8,
+}
+
+impl AllowedIp {
+    /// Builds an allowed IP from the "address/prefix" notation.
+    pub fn parse(text: &str) -> Option<AllowedIp> {
+        let (addr, prefix) = match text.split_once('/') {
+            Some((a, p)) => (a, p.parse().ok()?),
+            None => (text, 32),
+        };
+        let addr: IpAddr = addr.parse().ok()?;
+        let prefix = match addr {
+            IpAddr::V4(_) => prefix.min(32),
+            IpAddr::V6(_) => prefix.min(128),
+        };
+        Some(AllowedIp { addr, prefix })
+    }
+
+    /// Builds a single host allowed IP.
+    pub fn host(addr: IpAddr) -> AllowedIp {
+        let prefix = match addr {
+            IpAddr::V4(_) => 32,
+            IpAddr::V6(_) => 128,
+        };
+        AllowedIp { addr, prefix }
+    }
+}
+
+/// Sets the fwmark of the interface.
+///
+/// The packets that the kernel sends through the interface carry the mark,
+/// so the rule that points to the table of the exit node does not catch
+/// them: the tunnel would send the traffic of the tunnel through itself.
+pub fn set_fwmark(layout: Layout, ifname: &str, mark: u32) -> io::Result<()> {
+    if layout.fwmark == 0 {
+        return Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "the module has no fwmark attribute",
+        ));
+    }
+    let family = wireguard_family_id()?;
+    let fd = Fd(open_netlink()?);
+
+    let mut attrs = Vec::new();
+    attrs.extend_from_slice(&nlattr(layout.ifname, &nul_str(ifname)));
+    attrs.extend_from_slice(&nlattr(layout.fwmark, &mark.to_ne_bytes()));
+
+    let seq = next_seq();
+    let msg = if layout.ynl {
+        ynl_message(NLMSG_WIREGUARD, seq, &attrs)
+    } else {
+        genl_message(family, CMD_SET_DEVICE, seq, &attrs)
+    };
+    match send_and_wait(fd.0, &msg, seq) {
+        Ok(0) => Ok(()),
+        Ok(e) => Err(io::Error::from_raw_os_error(e)),
+        Err(e) => Err(e),
+    }
+}
+
 /// A remote peer from the network map.
 pub struct Peer {
     pub public_key: [u8; 32],
-    pub allowed_ips: Vec<IpAddr>,
+    pub allowed_ips: Vec<AllowedIp>,
     pub endpoint: Option<SocketAddr>,
     pub keepalive: u16,
 }
@@ -858,16 +933,16 @@ pub fn set_peers(layout: Layout, ifname: &str, peers: &[Peer]) -> io::Result<()>
             let mut ai = Vec::new();
             for ip in &p.allowed_ips {
                 let mut one_ai = Vec::new();
-                match ip {
+                match ip.addr {
                     IpAddr::V4(v4) => {
                         one_ai.extend_from_slice(&nlattr(1, &2u16.to_le_bytes()));
                         one_ai.extend_from_slice(&nlattr(2, &v4.octets()));
-                        one_ai.extend_from_slice(&nlattr(3, &[32]));
+                        one_ai.extend_from_slice(&nlattr(3, &[ip.prefix]));
                     }
                     IpAddr::V6(v6) => {
                         one_ai.extend_from_slice(&nlattr(1, &10u16.to_le_bytes()));
                         one_ai.extend_from_slice(&nlattr(2, &v6.octets()));
-                        one_ai.extend_from_slice(&nlattr(3, &[128]));
+                        one_ai.extend_from_slice(&nlattr(3, &[ip.prefix]));
                     }
                 }
                 ai.extend_from_slice(&nlattr_nested(0, &one_ai));
@@ -953,6 +1028,102 @@ fn hex(data: &[u8]) -> String {
 /// Public IP utilities.
 pub fn parse_ip(s: &str) -> Option<IpAddr> {
     s.parse::<IpAddr>().ok()
+}
+
+// Policy rules (FIB rules): the exit node uses an inverted fwmark rule.
+// They are sent through netlink directly, because busybox `ip` (alpine,
+// openwrt) cannot express the inverted match (`not fwmark`).
+const RTM_NEWRULE: u16 = 32;
+const RTM_DELRULE: u16 = 33;
+const FRA_PRIORITY: u16 = 6;
+const FRA_FWMARK: u16 = 10;
+const FRA_TABLE: u16 = 15;
+const FRA_FWMASK: u16 = 16;
+const FR_ACT_TO_TBL: u8 = 1;
+const FIB_RULE_INVERT: u32 = 2;
+/// AF_INET of the rule and the route families.
+const AF_INET_RULE: u8 = 2;
+
+/// Builds an RTM_NEW/DELRULE message: nlmsghdr + fib_rule_hdr + attributes.
+///
+/// The action is FR_ACT_TO_TBL (route through the table). The selectors are
+/// empty, so every packet matches: the caller inverts the meaning with
+/// `FIB_RULE_INVERT` to make it "not fwmark <mark>".
+fn rule_message(
+    kind: u16,
+    flags: u16,
+    seq: u32,
+    mark: u32,
+    table: u32,
+    priority: u32,
+    invert: bool,
+) -> Vec<u8> {
+    // fib_rule_hdr: family, dst_len, src_len, tos, table, res1, res2, action.
+    let mut hdr = [0u8; 12];
+    hdr[0] = AF_INET_RULE;
+    hdr[4] = table as u8;
+    hdr[7] = FR_ACT_TO_TBL;
+    let rule_flags = if invert { FIB_RULE_INVERT } else { 0 };
+    hdr[8..12].copy_from_slice(&rule_flags.to_ne_bytes());
+
+    let mut attrs = Vec::new();
+    attrs.extend_from_slice(&nlattr(FRA_PRIORITY, &priority.to_ne_bytes()));
+    attrs.extend_from_slice(&nlattr(FRA_FWMARK, &mark.to_ne_bytes()));
+    attrs.extend_from_slice(&nlattr(FRA_FWMASK, &u32::MAX.to_ne_bytes()));
+    attrs.extend_from_slice(&nlattr(FRA_TABLE, &table.to_ne_bytes()));
+
+    let len = (16 + hdr.len() + attrs.len()) as u32;
+    let mut m = Vec::with_capacity(len as usize);
+    m.extend_from_slice(&len.to_ne_bytes());
+    m.extend_from_slice(&kind.to_ne_bytes());
+    m.extend_from_slice(&flags.to_ne_bytes());
+    m.extend_from_slice(&seq.to_ne_bytes());
+    m.extend_from_slice(&0u32.to_ne_bytes());
+    m.extend_from_slice(&hdr);
+    m.extend_from_slice(&attrs);
+    m
+}
+
+/// Installs the rule of the exit node: every packet that does not carry the
+/// mark looks the route table up (`not fwmark <mark> lookup <table>`).
+pub fn add_policy_rule(mark: u32, table: u32, priority: u32) -> io::Result<()> {
+    let fd = Fd(open_netlink_route()?);
+    let seq = next_seq();
+    let msg = rule_message(
+        RTM_NEWRULE,
+        NLM_F_REQUEST | NLM_F_ACK | NLM_F_CREATE | NLM_F_EXCL,
+        seq,
+        mark,
+        table,
+        priority,
+        true,
+    );
+    match send_and_wait(fd.0, &msg, seq) {
+        Ok(0) => Ok(()),
+        Ok(e) => Err(io::Error::from_raw_os_error(e)),
+        Err(e) => Err(e),
+    }
+}
+
+/// Removes the rule of the exit node. A missing rule is not an error: the
+/// cleanup runs even when nothing was installed.
+pub fn del_policy_rule(mark: u32, table: u32, priority: u32) -> io::Result<()> {
+    let fd = Fd(open_netlink_route()?);
+    let seq = next_seq();
+    let msg = rule_message(
+        RTM_DELRULE,
+        NLM_F_REQUEST | NLM_F_ACK,
+        seq,
+        mark,
+        table,
+        priority,
+        true,
+    );
+    match send_and_wait(fd.0, &msg, seq) {
+        Ok(0) | Ok(2) => Ok(()), // 2 = ENOENT
+        Ok(e) => Err(io::Error::from_raw_os_error(e)),
+        Err(e) => Err(e),
+    }
 }
 
 /// Placeholders to avoid warnings from unused imports in partial builds.
