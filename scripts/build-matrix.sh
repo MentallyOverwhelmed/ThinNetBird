@@ -55,12 +55,21 @@ for a in "\$@"; do
     *) args+=("\$a") ;;
   esac
 done
-exec zig cc -target $zig_target "\${args[@]}"
+# Zig is installed in /opt/zig by the CI and can be in the PATH locally.
+ZIG_BIN="zig"
+if ! command -v zig >/dev/null 2>&1 && [ -x /opt/zig/zig ]; then
+    ZIG_BIN=/opt/zig/zig
+fi
+exec "\$ZIG_BIN" cc -target $zig_target "\${args[@]}"
 EOF
     chmod +x "$WRAPDIR/cc-$zig_target"
     cat > "$WRAPDIR/ar-$zig_target" <<EOF
 #!/usr/bin/env bash
-exec zig ar "\$@"
+ZIG_BIN="zig"
+if ! command -v zig >/dev/null 2>&1 && [ -x /opt/zig/zig ]; then
+    ZIG_BIN=/opt/zig/zig
+fi
+exec "\$ZIG_BIN" ar "\$@"
 EOF
     chmod +x "$WRAPDIR/ar-$zig_target"
 }
@@ -82,7 +91,11 @@ build_one() {
     # panic=immediate-abort drops the panic formatting machinery (~180 KB).
     export RUSTFLAGS="-C force-unwind-tables=no -C relocation-model=static -Zunstable-options -Cpanic=immediate-abort -C link-self-contained=no"
 
-    local log="/tmp/opencode/build-$rust_target.log"
+    # The build log goes to a temporary directory that works both locally
+    # and in CI.
+    local logdir="${TMPDIR:-/tmp}/thinnetbird-build-$(id -u)"
+    mkdir -p "$logdir"
+    local log="$logdir/build-$rust_target.log"
     if ! ( cd "$SPIKE" && cargo +nightly build --release -Zbuild-std=std,panic_abort \
             --target "$rust_target" ) > "$log" 2>&1; then
         printf '  %-34s FALLO\n' "$rust_target"

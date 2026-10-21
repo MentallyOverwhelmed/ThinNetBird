@@ -53,7 +53,7 @@ run_target() {
 
     if [ "$mode" = "native" ]; then
         out=$($DOCKER_CMD run --rm --platform "$platform" -v "$bin:/tnb:ro" \
-            "$IMAGE" /tnb all 2>&1)
+            "$IMAGE" /tnb selftest 2>&1)
         rc=$?
     else
         local qemu
@@ -65,7 +65,7 @@ run_target() {
             return 1
         fi
         out=$($DOCKER_CMD run --rm -v "$bin:/tnb:ro" -v "$qpath:/qemu:ro" \
-            "$IMAGE" /qemu /tnb all 2>&1)
+            "$IMAGE" /qemu /tnb selftest 2>&1)
         rc=$?
     fi
 
