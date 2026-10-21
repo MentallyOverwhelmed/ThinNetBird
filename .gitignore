@@ -10,3 +10,7 @@
 /state.json
 *.log
 dist/
+
+# Release artifacts
+/release/
+/.release-test/

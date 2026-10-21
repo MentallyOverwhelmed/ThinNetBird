@@ -368,13 +368,10 @@ pub fn run(client: &mut Client, events: Receiver<SignalEvent>, duration: Duratio
                                         }
                                     }
                                 }
-                                crate::stun::BINDING_SUCCESS => {
-                                    if let Some((peer, addr)) = client.ice.on_stun_response(&msg)
-                                    {
-                                        client.mark_connected(&peer, addr, false);
-                                    }
-                                }
+                                // (binding success is handled in the
+                                // outer match above)
                                 _ => {}
+
                             }
                         }
                     } else {

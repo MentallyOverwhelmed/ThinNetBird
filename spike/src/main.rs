@@ -55,7 +55,8 @@ fn usage() {
          thinnetbird routes   [flags]   list the network routes\n  \
          thinnetbird dns      [flags]   list the DNS servers\n  \
          thinnetbird relay    [flags]   list the relay servers\n  \
-         thinnetbird version  [flags]   print the version\n\
+         thinnetbird version  [flags]   print the version\n  \
+         thinnetbird selftest            check the subsystems\n\
          \n\
          Flags:\n  \
          --management-url <url>   management server (default api.netbird.io)\n  \
@@ -77,6 +78,7 @@ fn main() {
         "down" => cmd_down(&flags),
         "status" | "debug" | "routes" | "dns" | "relay" => cmd_status(&flags, cmd),
         "version" => println!("thinnetbird {}", VERSION),
+        "selftest" => cmd_selftest(),
         "help" | "--help" | "-h" => usage(),
         _ => {
             usage();
@@ -116,7 +118,29 @@ fn flag(flags: &[(String, String)], name: &str) -> Option<String> {
         .map(|(_, v)| v.clone())
 }
 
-/// Signal round trip between two of our own clients.
+/// Self test: reports the state of every subsystem.
+///
+/// The Docker validation uses it to check that the binary runs on the
+/// target architecture.
+fn cmd_selftest() {
+    use std::io::Write;
+    let k = nacl::PeerKey::generate();
+    let mut out = std::io::stdout();
+    writeln!(out, "pubkey       {}", k.public_base64()).unwrap();
+    writeln!(out, "tls          {:?}", tls::client_config().is_ok()).unwrap();
+    let mut o = Vec::new();
+    h2::grpc_request(1, "management.ManagementService/Login", &[0u8; 16], &mut o);
+    writeln!(out, "h2/grpc      {} bytes", o.len()).unwrap();
+    writeln!(
+        out,
+        "stun         {}",
+        stun::IceCredentials::generate().ufrag.len()
+    )
+    .unwrap();
+    writeln!(out, "nacl         {}", k.public_base64().len()).unwrap();
+}
+
+/// Connects to the network and brings the tunnel up.
 fn cmd_up(flags: &[(String, String)]) {
     let host = flag(flags, "management-url").unwrap_or_else(|| "api.netbird.io".into());
     let setup_key = flag(flags, "setup-key")

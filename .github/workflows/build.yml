@@ -3,6 +3,7 @@ name: build
 on:
   push:
     branches: [main]
+    tags: ["v*"]
   pull_request:
   workflow_dispatch:
 
@@ -20,10 +21,10 @@ jobs:
             platform: linux/386
           - target: aarch64-unknown-linux-musl
             platform: linux/arm64
-          - target: arm-unknown-linux-musleabi
-            platform: linux/arm/v6
           - target: arm-unknown-linux-musleabihf
             platform: linux/arm/v7
+          - target: arm-unknown-linux-musleabi
+            platform: linux/arm/v6
           - target: mips-unknown-linux-musl
             platform: linux/mips
           - target: mipsel-unknown-linux-musl
@@ -39,7 +40,7 @@ jobs:
             x86_64-unknown-linux-musl i686-unknown-linux-musl \
             aarch64-unknown-linux-musl arm-unknown-linux-musleabi \
             arm-unknown-linux-musleabihf
-          curl -sL https://ziglang.org/download/0.14.1/zig-linux-x86_64-0.14.1.tar.xz \
+          curl -sL https://ziglang.org/download/0.16.0/zig-x86_64-linux-0.16.0.tar.xz \
             | tar xJ -C /opt --strip-components=1
           echo "/opt/zig" >> "$GITHUB_PATH"
 
@@ -62,3 +63,38 @@ jobs:
         with:
           name: thinnetbird-${{ matrix.target }}
           path: spike/target/${{ matrix.target }}/release/thinnetbird-spike
+
+  release:
+    name: release artifacts
+    needs: matrix
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install toolchain
+        run: |
+          rustup toolchain install nightly --profile minimal --component rust-src
+          rustup +nightly target add \
+            x86_64-unknown-linux-musl i686-unknown-linux-musl \
+            aarch64-unknown-linux-musl arm-unknown-linux-musleabi \
+            arm-unknown-linux-musleabihf
+          curl -sL https://ziglang.org/download/0.16.0/zig-x86_64-linux-0.16.0.tar.xz \
+            | tar xJ -C /opt --strip-components=1
+          echo "/opt/zig" >> "$GITHUB_PATH"
+
+      - name: Build every target
+        run: ./scripts/build-matrix.sh
+
+      - name: Package
+        run: ./scripts/package-release.sh ${GITHUB_REF_NAME}
+
+      - name: Validate the artifacts
+        run: ./scripts/test-release.sh --local release
+
+      - name: Publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release create "$GITHUB_REF_NAME" --title "ThinNetBird $GITHUB_REF_NAME" --notes "Automated release." release/*.tar.gz
