@@ -1,0 +1,36 @@
+[package]
+name = "thinnetbird-spike"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+# Spike de tamaño: TODAS las dependencias realistas del cliente final.
+# No se puede escribir un cliente real sin estas piezas:
+#   rustls+ring        -> TLS 1.3 contra el servidor de gestión y el de señal
+#   rustls-native-certs-> trust store del sistema (0 bytes en el binario)
+#   prost              -> protobuf (gRPC no trae codificador de payload)
+#   x25519-dalek       -> X25519 para NaCl box (identidad del peer)
+#   xsalsa20poly1305   -> XSalsa20-Poly1305 para NaCl box
+#   libc               -> netlink WireGuard, TUN, sockets
+
+[dependencies]
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12", "logging"] }
+rustls-native-certs = "0.8"
+rustls-pki-types = "1"
+prost = "0.13"
+prost-types = "0.13"
+x25519-dalek = { version = "2", default-features = false, features = ["alloc", "static_secrets"] }
+xsalsa20poly1305 = "0.9"
+ring = "0.17"
+libc = "0.2"
+
+[build-dependencies]
+prost-build = "0.13"
+
+[profile.release]
+opt-level = "z"
+lto = "fat"
+codegen-units = 1
+panic = "abort"
+strip = true
+incremental = false

@@ -1,0 +1,11 @@
+# Build
+/target/
+/spike/target/
+/.zigwrap/
+/.docker-test/
+*.o
+*.rlib
+
+# Estado local
+/state.json
+*.log

@@ -1,0 +1,64 @@
+name: build
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  matrix:
+    name: ${{ matrix.target }}
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: x86_64-unknown-linux-musl
+            platform: linux/amd64
+          - target: i686-unknown-linux-musl
+            platform: linux/386
+          - target: aarch64-unknown-linux-musl
+            platform: linux/arm64
+          - target: arm-unknown-linux-musleabi
+            platform: linux/arm/v6
+          - target: arm-unknown-linux-musleabihf
+            platform: linux/arm/v7
+          - target: mips-unknown-linux-musl
+            platform: linux/mips
+          - target: mipsel-unknown-linux-musl
+            platform: linux/mipsle
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Instalar toolchain
+        run: |
+          rustup toolchain install nightly --profile minimal --component rust-src
+          rustup +nightly target add \
+            x86_64-unknown-linux-musl i686-unknown-linux-musl \
+            aarch64-unknown-linux-musl arm-unknown-linux-musleabi \
+            arm-unknown-linux-musleabihf
+          curl -sL https://ziglang.org/download/0.14.1/zig-linux-x86_64-0.14.1.tar.xz \
+            | tar xJ -C /opt --strip-components=1
+          echo "/opt/zig" >> "$GITHUB_PATH"
+
+      - name: Compilar
+        run: ./scripts/build-matrix.sh ${{ matrix.target }}
+
+      - name: Comprobar tamaño
+        run: |
+          BIN="spike/target/${{ matrix.target }}/release/thinnetbird-spike"
+          SIZE=$(stat -c%s "$BIN")
+          echo "tamaño: $SIZE bytes"
+          if [ "$SIZE" -gt 1048576 ]; then
+            echo "::error::supera 1 MiB"; exit 1
+          fi
+
+      - name: Probar en Docker
+        run: ./scripts/test-docker.sh ${{ matrix.target }}
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: thinnetbird-${{ matrix.target }}
+          path: spike/target/${{ matrix.target }}/release/thinnetbird-spike
