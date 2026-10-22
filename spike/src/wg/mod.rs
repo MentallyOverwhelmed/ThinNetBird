@@ -1,0 +1,263 @@
+//! The tunnel of the client, in the module of the kernel or in userspace.
+//!
+//! The module of the kernel is the best: it is faster and the system
+//! takes care of the routing. The devices that do not have it (an old
+//! router, for example) need the tunnel in userspace, so the client keeps
+//! both and picks the one the device can use.
+//!
+//! In userspace the socket of the ICE is the transport of the tunnel: the
+//! traffic of the peers leaves with the same address the connectivity
+//! checks announced, which is what the peers expect behind a NAT.
+
+pub mod device;
+pub mod noise;
+pub mod tun;
+
+use std::net::{IpAddr, SocketAddr};
+
+use device::Device;
+
+/// The addresses a peer may use as the source of its packets.
+pub type AllowedIp = (IpAddr, u8);
+
+/// The tunnel of the client.
+pub enum Tunnel {
+    /// The tunnel lives in the module of the kernel.
+    Kernel {
+        /// The netlink layout of the module.
+        layout: crate::netlink::Layout,
+        /// The name of the interface.
+        iface: String,
+        /// The port the tunnel listens on.
+        port: u16,
+    },
+    /// The tunnel lives in this program.
+    Userspace {
+        /// The device of the tunnel.
+        device: Device,
+        /// The TUN device of the tunnel.
+        tun: tun::Tun,
+    },
+}
+
+impl Tunnel {
+    /// Whether the tunnel lives in the module of the kernel.
+    pub fn is_kernel(&self) -> bool {
+        matches!(self, Tunnel::Kernel { .. })
+    }
+
+    /// The port the tunnel listens on.
+    pub fn port(&self) -> u16 {
+        match self {
+            Tunnel::Kernel { port, .. } => *port,
+            Tunnel::Userspace { .. } => 0,
+        }
+    }
+
+    /// The netlink layout of the module, when the tunnel is in the kernel.
+    pub fn layout(&self) -> Option<crate::netlink::Layout> {
+        match self {
+            Tunnel::Kernel { layout, .. } => Some(*layout),
+            Tunnel::Userspace { .. } => None,
+        }
+    }
+
+    /// Configures a peer of the tunnel.
+    pub fn set_peer(
+        &mut self,
+        public: &[u8; 32],
+        allowed: &[AllowedIp],
+        endpoint: Option<SocketAddr>,
+        keepalive: u16,
+    ) -> Result<(), String> {
+        match self {
+            Tunnel::Kernel {
+                layout,
+                iface,
+                ..
+            } => {
+                let ips: Vec<crate::netlink::AllowedIp> = allowed
+                    .iter()
+                    .map(|(ip, prefix)| crate::netlink::AllowedIp {
+                        addr: *ip,
+                        prefix: *prefix,
+                    })
+                    .collect();
+                crate::netlink::set_peers(
+                    *layout,
+                    iface,
+                    &[crate::netlink::Peer {
+                        public_key: *public,
+                        allowed_ips: ips,
+                        endpoint,
+                        keepalive,
+                    }],
+                )
+                .map_err(|e| format!("set_peers: {}", e))
+            }
+            Tunnel::Userspace { device, .. } => {
+                let peer = device.add_peer(*public);
+                peer.allowed_ips = allowed.to_vec();
+                peer.endpoint = endpoint;
+                peer.keepalive = keepalive > 0;
+                Ok(())
+            }
+        }
+    }
+
+    /// Reads a datagram of a peer.
+    ///
+    /// It returns the datagram the tunnel has to send back, if any: the
+    /// answer of a handshake.
+    pub fn receive(&mut self, from: SocketAddr, data: &[u8]) -> Option<(SocketAddr, Vec<u8>)> {
+        match self {
+            // The module of the kernel owns the socket of the tunnel.
+            Tunnel::Kernel { .. } => None,
+            Tunnel::Userspace { device, tun } => {
+                if data.len() < 4 {
+                    return None;
+                }
+                match data[0] {
+                    b if b == noise::MESSAGE_INITIATION as u8 => {
+                        let (peer, response) = match device.consume_initiation(data) {
+                            Some(v) => v,
+                            None => return None,
+                        };
+                        if let Some(p) = device.peers.get_mut(&peer) {
+                            p.endpoint = Some(from);
+                        }
+                        Some((from, response))
+                    }
+                    b if b == noise::MESSAGE_RESPONSE as u8 => {
+                        let receiver =
+                            u32::from_le_bytes([data[8], data[9], data[10], data[11]]);
+                        let peer = match device.consume_response(data, receiver) {
+                            Some(p) => p,
+                            None => return None,
+                        };
+                        if let Some(p) = device.peers.get_mut(&peer) {
+                            p.endpoint = Some(from);
+                        }
+                        None
+                    }
+                    b if b == noise::MESSAGE_TRANSPORT as u8 => {
+                        let (peer, plain) = device.decrypt(data)?;
+                        // The source of the packet has to be one of the
+                        // addresses of the peer.
+                        let source = source_of(&plain)?;
+                        let allowed = device
+                            .peer(&peer)
+                            .map(|p| p.allows(&source))
+                            .unwrap_or(false);
+                        if allowed {
+                            let _ = tun.write(&plain);
+                        }
+                        None
+                    }
+                    _ => None,
+                }
+            }
+        }
+    }
+
+    /// Encrypts a packet of the network for a peer.
+    ///
+    /// It returns the datagram to send and the address of the peer. When
+    /// the session is not ready yet, the handshake is started.
+    pub fn encrypt_for(
+        &mut self,
+        peer: &[u8; 32],
+        packet: &[u8],
+    ) -> Option<(SocketAddr, Vec<u8>)> {
+        match self {
+            // The module of the kernel sends the packet itself.
+            Tunnel::Kernel { .. } => None,
+            Tunnel::Userspace { device, .. } => {
+                let endpoint = device.peer(peer).and_then(|p| p.endpoint)?;
+                if let Some(encrypted) = device.encrypt(peer, packet) {
+                    return Some((endpoint, encrypted));
+                }
+                // The session is not ready: the handshake starts again.
+                let msg = device.create_initiation(peer)?;
+                Some((endpoint, msg))
+            }
+        }
+    }
+
+    /// The peer that may use the address as the source of its packets.
+    pub fn peer_of_address(&self, addr: &IpAddr) -> Option<[u8; 32]> {
+        match self {
+            Tunnel::Kernel { .. } => None,
+            Tunnel::Userspace { device, .. } => device.peer_by_address(addr).map(|p| p.public),
+        }
+    }
+
+    /// Reads a packet of the network from the TUN device.
+    ///
+    /// It returns the packet and the address it goes to, so the client
+    /// knows which peer has to receive it.
+    pub fn read_packet(&mut self, buf: &mut [u8]) -> std::io::Result<Option<(Vec<u8>, IpAddr)>> {
+        match self {
+            Tunnel::Kernel { .. } => Ok(None),
+            Tunnel::Userspace { tun, .. } => {
+                let n = tun.read(buf)?;
+                if n == 0 {
+                    return Ok(None);
+                }
+                let packet = buf[..n].to_vec();
+                let dest = destination_of(&packet);
+                Ok(dest.map(|d| (packet, d)))
+            }
+        }
+    }
+
+    /// The peers of the tunnel, for the diagnostics.
+    pub fn peers(&self) -> Vec<([u8; 32], Option<SocketAddr>, bool)> {
+        match self {
+            Tunnel::Kernel { .. } => Vec::new(),
+            Tunnel::Userspace { device, .. } => device
+                .peers
+                .values()
+                .map(|p| (p.public, p.endpoint, p.is_up()))
+                .collect(),
+        }
+    }
+}
+
+/// The source of a packet of the network.
+fn source_of(packet: &[u8]) -> Option<IpAddr> {
+    if packet.len() < 16 {
+        return None;
+    }
+    let version = packet[0] >> 4;
+    if version == 4 {
+        let mut ip = [0u8; 4];
+        ip.copy_from_slice(&packet[12..16]);
+        Some(IpAddr::from(ip))
+    } else if version == 6 {
+        let mut ip = [0u8; 16];
+        ip.copy_from_slice(&packet[8..24]);
+        Some(IpAddr::from(ip))
+    } else {
+        None
+    }
+}
+
+/// The destination of a packet of the network.
+fn destination_of(packet: &[u8]) -> Option<IpAddr> {
+    if packet.len() < 16 {
+        return None;
+    }
+    let version = packet[0] >> 4;
+    if version == 4 {
+        let mut ip = [0u8; 4];
+        ip.copy_from_slice(&packet[16..20]);
+        Some(IpAddr::from(ip))
+    } else if version == 6 {
+        let mut ip = [0u8; 16];
+        ip.copy_from_slice(&packet[24..40]);
+        Some(IpAddr::from(ip))
+    } else {
+        None
+    }
+}

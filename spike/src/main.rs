@@ -31,6 +31,7 @@ pub mod sshd;
 pub mod state;
 pub mod stun;
 pub mod tls;
+pub mod wg;
 
 pub mod pb {
     #![allow(clippy::all)]
@@ -140,6 +141,7 @@ fn options(c: &Cli) -> client::Options {
             .and_then(|v| v.parse().ok())
             .unwrap_or(0),
         disable_dns: c.has("disable-dns"),
+        userspace: c.has("userspace"),
         disable_firewall: c.has("disable-firewall"),
         disable_ipv6: c.has("disable-ipv6"),
         disable_client_routes: c.has("disable-client-routes"),

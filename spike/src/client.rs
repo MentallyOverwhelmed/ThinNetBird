@@ -36,8 +36,8 @@ pub struct Client {
     pub ice: IceRunner,
     pub iface: String,
     pub wg_port: u16,
-    /// The netlink layout the kernel module understands.
-    pub layout: netlink::Layout,
+    /// The tunnel of the client, in the kernel module or in userspace.
+    pub tunnel: crate::wg::Tunnel,
     pub our_ip: String,
     pub our_ip6: String,
     pub dns: String,
@@ -95,6 +95,8 @@ pub struct Options {
     pub wg_port: u16,
     /// Do not configure the DNS.
     pub disable_dns: bool,
+    /// Run the tunnel in userspace, over a TUN device.
+    pub userspace: bool,
     /// Do not manage the firewall rules.
     pub disable_firewall: bool,
     /// Do not request the IPv6 overlay.
@@ -130,6 +132,7 @@ impl Default for Options {
             mtu: 0,
             wg_port: 0,
             disable_dns: false,
+        userspace: false,
             disable_firewall: false,
             disable_ipv6: false,
             disable_client_routes: false,
@@ -259,7 +262,10 @@ pub fn up(
         }
     }
 
-    // Kernel WireGuard interface.
+    // The tunnel lives in the module of the kernel when the device has it.
+    // The devices that do not have it (an old router, for example) get the
+    // tunnel in userspace, over a TUN device: the routing of the host is
+    // the same, so every feature of the client works the same way.
     //
     // The listen port has to be free: the kernel WireGuard module creates a
     // UDP socket for it and fails with EADDRINUSE if another process (for
@@ -275,11 +281,34 @@ pub fn up(
     if let Err(e) = netlink::delete_interface(iface) {
         eprintln!("delete_interface({}): {}", iface, e);
     }
-    netlink::create_interface(iface).map_err(|e| format!("create {}: {}", iface, e))?;
-    // The probe also applies the final configuration.
-    let layout = netlink::detect_layout(iface, &priv_key, wg_port)
-        .map_err(|e| format!("detect layout: {}", e))?;
-    eprintln!("wireguard netlink layout: {:?}", layout);
+    let layout = if opts.userspace {
+        None
+    } else {
+        match netlink::create_interface(iface) {
+            Ok(_) => match netlink::detect_layout(iface, &priv_key, wg_port) {
+                Ok(l) => {
+                    eprintln!("wireguard netlink layout: {:?}", l);
+                    Some(l)
+                }
+                Err(e) => {
+                    eprintln!("  the kernel module is not usable ({}), the tunnel goes to userspace", e);
+                    None
+                }
+            },
+            Err(e) => {
+                eprintln!("  the kernel module is not usable ({}), the tunnel goes to userspace", e);
+                None
+            }
+        }
+    };
+    // In userspace the interface is a TUN device of this program: it has
+    // to exist before the address and the routes are set.
+    let tun = if layout.is_none() {
+        eprintln!("wireguard: the tunnel runs in userspace");
+        Some(crate::wg::tun::Tun::open(iface)?)
+    } else {
+        None
+    };
 
     // Our overlay address, and bring the interface up so that the kernel
     // installs the routes for the peers allowed IPs.
@@ -292,8 +321,10 @@ pub fn up(
     // The packets the kernel sends through the interface carry the mark, so
     // the rule of the exit node does not send the traffic of the tunnel
     // through the tunnel.
-    if let Err(e) = netlink::set_fwmark(layout, iface, crate::firewall::FW_MARK) {
-        eprintln!("  set_fwmark failed: {}", e);
+    if let Some(l) = layout {
+        if let Err(e) = netlink::set_fwmark(l, iface, crate::firewall::FW_MARK) {
+            eprintln!("  set_fwmark failed: {}", e);
+        }
     }
     // The MTU comes from the peer configuration: it has to match the one
     // of the peers, or the big packets are dropped and the connections
@@ -330,16 +361,18 @@ pub fn up(
                 pubkey.copy_from_slice(&bytes);
             }
         }
-        let _ = netlink::set_peers(
-            layout,
-            iface,
-            &[netlink::Peer {
-                public_key: pubkey,
-                allowed_ips: allowed,
-                endpoint: None,
-                keepalive: 25,
-            }],
-        );
+        if let Some(l) = layout {
+            let _ = netlink::set_peers(
+                l,
+                iface,
+                &[netlink::Peer {
+                    public_key: pubkey,
+                    allowed_ips: allowed,
+                    endpoint: None,
+                    keepalive: 25,
+                }],
+            );
+        }
     }
 
     // The addresses of the peers go through the tunnel, one route each, so
@@ -433,6 +466,21 @@ pub fn up(
         IceRunner::new(wg_port, our_ip.parse::<std::net::Ipv4Addr>().ok(), creds.clone())
             .map_err(|e| e.to_string())?;
 
+    // The tunnel: the module of the kernel when the device has it, the
+    // TUN device of this program when it does not.
+    let tunnel = match layout {
+        Some(l) => crate::wg::Tunnel::Kernel {
+            layout: l,
+            iface: iface.to_string(),
+            port: wg_port,
+        },
+        None => {
+            let tun = tun.ok_or("the TUN device of the tunnel is not open")?;
+            let device = crate::wg::device::Device::new(priv_key);
+            crate::wg::Tunnel::Userspace { device, tun }
+        }
+    };
+
     let public_key = mgmt.key().public_base64();
     Ok(Client {
         mgmt,
@@ -440,7 +488,7 @@ pub fn up(
         ice,
         iface: iface.to_string(),
         wg_port,
-        layout,
+        tunnel,
         our_ip,
         our_ip6,
         dns,
@@ -765,6 +813,15 @@ pub fn run(
 
                             }
                         }
+                    } else if !client.tunnel.is_kernel() {
+                        // WireGuard traffic of the tunnel in userspace: the
+                        // device of the tunnel decrypts it and writes the
+                        // packet in the TUN device.
+                        if let Some((to, answer)) = client.tunnel.receive(from, &data) {
+                            if let Err(e) = client.ice.send(&answer, to) {
+                                eprintln!("  wireguard: {}", e);
+                            }
+                        }
                     } else {
                         // WireGuard traffic: forward it to the kernel interface.
                         // The kernel checks the source address of the packet
@@ -846,6 +903,34 @@ pub fn run(
                 }
                 RelayEvent::Disconnected => {
                     eprintln!("  relay: the connection with the server was lost");
+                }
+            }
+        }
+
+        // The packets of the network that the TUN device of the tunnel in
+        // userspace gives: they go to the peer that may use the
+        // destination as the source.
+        if !client.tunnel.is_kernel() {
+            let mut buf = [0u8; 2048];
+            loop {
+                match client.tunnel.read_packet(&mut buf) {
+                    Ok(Some((packet, dest))) => {
+                        if let Some(peer) = client.tunnel.peer_of_address(&dest) {
+                            if let Some((to, datagram)) =
+                                client.tunnel.encrypt_for(&peer, &packet)
+                            {
+                                if let Err(e) = client.ice.send(&datagram, to) {
+                                    eprintln!("  wireguard: {}", e);
+                                }
+                            }
+                        }
+                    }
+                    Ok(None) => break,
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => break,
+                    Err(e) => {
+                        eprintln!("  tun read: {}", e);
+                        break;
+                    }
                 }
             }
         }
@@ -1157,16 +1242,14 @@ impl Client {
             }
             (pubkey, allowed, endpoint, p.fqdn.clone())
         };
-        if let Err(e) = netlink::set_peers(
-            self.layout,
-            &self.iface,
-            &[netlink::Peer {
-                public_key: pubkey,
-                allowed_ips: allowed,
-                endpoint: Some(endpoint),
-                keepalive: 25,
-            }],
-        ) {
+        let ips: Vec<crate::wg::AllowedIp> = allowed
+            .iter()
+            .map(|a| (a.addr, a.prefix))
+            .collect();
+        if let Err(e) =
+            self.tunnel
+                .set_peer(&pubkey, &ips, Some(endpoint), 25)
+        {
             eprintln!("  set_peers({}) failed: {}", fqdn, e);
         } else if std::env::var("TNB_DEBUG_STUN").is_ok() {
             eprintln!("  peer {} endpoint {}", fqdn, endpoint);
@@ -1283,7 +1366,10 @@ impl Client {
             })
             .unwrap_or_default();
         netlink::set_peers(
-            self.layout,
+            match self.tunnel.layout() {
+                Some(l) => l,
+                None => return Ok(()),
+            },
             &self.iface,
             &[netlink::Peer {
                 public_key: pubkey,

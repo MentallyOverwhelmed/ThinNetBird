@@ -173,6 +173,8 @@ Flags:
       --disable-auto-connect                Disables the auto-connect feature
       --disable-client-routes               Disable the client routes
       --disable-dns                         Disable the DNS configuration
+      --userspace                           Run the tunnel in userspace, over a TUN device
+                                          (for the devices without the WireGuard module)
       --disable-firewall                    Disable the firewall configuration
       --disable-ipv6                        Disable the IPv6 overlay
       --disable-server-routes               Disable the server routes
