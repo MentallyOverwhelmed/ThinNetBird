@@ -12,6 +12,7 @@
 //!   thinnetbird version     [flags]   print the version
 //! ```
 
+pub mod cipher;
 pub mod cli;
 pub mod dns;
 pub mod client;
@@ -224,7 +225,7 @@ fn sync_only(host: &str, setup_key: &str, hostname: &str, state_path: &std::path
         eprintln!("login failed: {}", e);
         std::process::exit(1);
     }
-    let sync = match mgmt.sync() {
+    let (sync, _stream) = match mgmt.sync_stream() {
         Ok(s) => s,
         Err(e) => {
             eprintln!("sync failed: {}", e);
@@ -378,7 +379,7 @@ fn cmd_up(c: &Cli) {
     // that runs in another process. The private key of the peer travels
     // with it: the next up logs in again behind the same identity without
     // another setup key.
-    let key_b64 = crate::nacl::base64_encode(&c2.mgmt.key().private_bytes());
+    let key_b64 = crate::nacl::base64_encode(&c2.mgmt_key.private_bytes());
     write_state(&c2, &host, &opts, &c.state_path());
     // The key also lives in a file of its own: the state file is removed
     // when the client goes down, the key has to survive it.
@@ -390,7 +391,7 @@ fn cmd_up(c: &Cli) {
     let events = client::spawn_signal_reader(
         &c2.signal_host.clone(),
         c2.signal_port,
-        c2.mgmt.key().clone(),
+        c2.mgmt_key.clone(),
     );
 
     c2.send_offers();
@@ -556,7 +557,7 @@ fn live_state(c: &Cli) -> Option<State> {
         let meta = mgmt::MgmtClient::peer_meta(&hostname);
         mgmt.login(&setup_key, meta).ok()?;
     }
-    let sync = mgmt.sync().ok()?;
+    let (sync, _stream) = mgmt.sync_stream().ok()?;
     let pc = sync.peer_config.clone().unwrap_or_default();
     let nc = sync.netbird_config.clone().unwrap_or_default();
     let nm = sync.network_map.clone().unwrap_or_default();
@@ -847,7 +848,7 @@ fn cmd_debug(c: &Cli) {
                     std::process::exit(1);
                 }
             }
-            let sync = match mgmt.sync() {
+            let (sync, _stream) = match mgmt.sync_stream() {
                 Ok(s) => s,
                 Err(e) => {
                     eprintln!("debug relay: sync failed: {}", e);

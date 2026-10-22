@@ -248,7 +248,13 @@ fn system_roots() -> Vec<Vec<u8>> {
                 continue;
             };
             let body = &block[start + "-----BEGIN CERTIFICATE-----".len()..];
-            let body: String = body.chars().filter(|c| !c.is_whitespace()).collect();
+            // The bytes of the base64, without the spaces: the filter of
+            // the characters would bring the tables of the Unicode.
+            let body: Vec<u8> = body
+                .bytes()
+                .filter(|c| !c.is_ascii_whitespace())
+                .collect();
+            let body = String::from_utf8_lossy(&body).into_owned();
             if body.is_empty() {
                 continue;
             }

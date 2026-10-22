@@ -16,15 +16,22 @@ prost = "0.13"
 salsa20 = { version = "0.10.2", default-features = false, features = ["std"] }
 generic-array = "0.14"
 typenum = "1.17"
-poly1305 = { version = "0.8", default-features = false, features = ["std"] }
 libc = "0.2"
 sha1 = { version = "0.10", default-features = false }
 hmac = { version = "0.12", default-features = false }
-chacha20poly1305 = { version = "0.10", default-features = false, features = ["alloc", "getrandom"] }
 blake2 = { version = "0.10", default-features = false, features = ["std"] }
 
 [build-dependencies]
 prost-build = "0.13"
+
+# Solo para las pruebas: el cifrado de aqui se compara con el de la
+# biblioteca, que se quita cuando las pruebas ya han pasado.
+[dev-dependencies]
+# Solo para las pruebas: el cifrado de aqui se compara con el de la
+# biblioteca, que ya no esta en el binario.
+chacha20 = "0.9"
+poly1305 = { version = "0.8", default-features = false, features = ["std"] }
+chacha20poly1305 = { version = "0.10", default-features = false, features = ["alloc", "getrandom"] }
 
 [profile.release]
 opt-level = "z"

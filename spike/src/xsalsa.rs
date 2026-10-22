@@ -38,8 +38,7 @@ pub fn hsalsa20_key(key: &[u8; 32], input: &[u8; 16]) -> [u8; 32] {
 /// The last block, the one that is not full, is filled with zeros and
 /// not with the byte of the RFC, because that is what NaCl does.
 fn poly1305_tag(key: &[u8; 32], ciphertext: &[u8]) -> [u8; 16] {
-    use poly1305::universal_hash::KeyInit;
-    let tag = poly1305::Poly1305::new(key.into()).compute_unpadded(ciphertext);
+    let tag = crate::cipher::poly1305_nacl(key, ciphertext);
     let mut res = [0u8; 16];
     res.copy_from_slice(&tag);
     res
