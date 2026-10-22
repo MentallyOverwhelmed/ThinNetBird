@@ -102,9 +102,8 @@ fn overlay_address(iface: &str) -> String {
 
 /// Checks that a port of the tunnel is reachable from the overlay.
 pub fn port_open(addr: &str, port: u16) -> bool {
-    TcpStream::connect_timeout(
-        &format!("{}:{}", addr, port).parse().unwrap_or_else(|_| "127.0.0.1:22".parse().unwrap()),
-        std::time::Duration::from_millis(500),
-    )
-    .is_ok()
+    let addrs = crate::resolve::resolve(addr, port).unwrap_or_default();
+    addrs.iter().any(|a| {
+        TcpStream::connect_timeout(a, std::time::Duration::from_millis(500)).is_ok()
+    })
 }

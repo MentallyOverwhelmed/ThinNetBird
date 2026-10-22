@@ -60,7 +60,7 @@ impl IceRunner {
         wg_addr: Option<std::net::Ipv4Addr>,
         creds: IceCredentials,
     ) -> io::Result<(Self, Receiver<IceEvent>)> {
-        let socket = UdpSocket::bind("0.0.0.0:0")?;
+        let socket = UdpSocket::bind(std::net::SocketAddr::from(([0, 0, 0, 0], 0)))?;
         socket.set_read_timeout(Some(Duration::from_millis(200)))?;
         // The traffic of the client itself does not go through the exit
         // node: it carries the mark, so the rule of the exit node skips it.

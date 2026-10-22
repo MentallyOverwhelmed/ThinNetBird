@@ -13,8 +13,6 @@
 //! tries the exchange, it does not complete, and both ends keep the seed
 //! key, which is the same in the two.
 
-use sha2::{Digest, Sha256};
-
 /// The label that separates the ratchet of the expiry of the key.
 const RATCHET_LABEL: &[u8] = b"netbird-rosenpass-expiry-ratchet";
 
@@ -49,13 +47,10 @@ pub fn seed_key(local_key: &str, remote_key: &str) -> Option<[u8; 32]> {
 /// The renewal runs over the tunnel that the key itself opens, so the
 /// replacement has to be the same in the two ends without talking.
 pub fn ratchet_key(previous: &[u8; 32]) -> [u8; 32] {
-    let mut hasher = Sha256::new();
-    hasher.update(RATCHET_LABEL);
-    hasher.update(previous);
-    let digest = hasher.finalize();
-    let mut out = [0u8; 32];
-    out.copy_from_slice(&digest);
-    out
+    let mut data = Vec::with_capacity(RATCHET_LABEL.len() + previous.len());
+    data.extend_from_slice(RATCHET_LABEL);
+    data.extend_from_slice(previous);
+    crate::hash::sha256(&data)
 }
 
 /// A public key of Rosenpass of the client.

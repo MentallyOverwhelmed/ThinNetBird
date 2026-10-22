@@ -13,10 +13,12 @@
 //! ```
 
 pub mod cli;
+pub mod dns;
 pub mod client;
 pub mod conn;
 pub mod firewall;
 pub mod h2;
+pub mod hash;
 pub mod h2client;
 pub mod ifaddrs;
 pub mod hpack;
@@ -26,6 +28,7 @@ pub mod mgmt;
 pub mod nacl;
 pub mod netlink;
 pub mod relay;
+pub mod resolve;
 pub mod rosenpass;
 pub mod signal;
 pub mod sshd;
@@ -81,6 +84,7 @@ fn main() {
         "ssh" => cmd_ssh(&c),
         "completion" => cmd_completion(&c),
         "selftest" => cmd_selftest(),
+        "resolve" => cmd_resolve(&c),
         "version" => println!("thinnetbird {}", VERSION),
         "help" | "--help" | "-h" => cli::usage(),
         _ => {
@@ -184,6 +188,78 @@ fn cmd_selftest() {
     writeln!(out, "box          ok").unwrap();
 }
 
+/// Logs in and syncs with the management server, and goes.
+///
+/// It is what the flag `--sync` asks for: the state of the network, with
+/// no tunnel and no signal.
+fn sync_only(host: &str, setup_key: &str, hostname: &str, state_path: &std::path::Path) {
+    let key = match mgmt::MgmtClient::resolve_key() {
+        (key, restored) => {
+            if restored {
+                key
+            } else {
+                match state::load_key(state_path) {
+                    Some(saved) => match mgmt::base64_decode(&saved) {
+                        Some(bytes) if bytes.len() == 32 => {
+                            let mut b = [0u8; 32];
+                            b.copy_from_slice(&bytes);
+                            crate::nacl::PeerKey::from_bytes(b)
+                        }
+                        _ => key,
+                    },
+                    None => key,
+                }
+            }
+        }
+    };
+    let mut mgmt = match mgmt::MgmtClient::connect(host, 443, key) {
+        Ok(m) => m,
+        Err(e) => {
+            eprintln!("sync failed: {}", e);
+            std::process::exit(1);
+        }
+    };
+    let meta = mgmt::MgmtClient::peer_meta(hostname);
+    if let Err(e) = mgmt.login(setup_key, meta) {
+        eprintln!("login failed: {}", e);
+        std::process::exit(1);
+    }
+    let sync = match mgmt.sync() {
+        Ok(s) => s,
+        Err(e) => {
+            eprintln!("sync failed: {}", e);
+            std::process::exit(1);
+        }
+    };
+    let pc = sync.peer_config.clone().unwrap_or_default();
+    let nm = sync.network_map.clone().unwrap_or_default();
+    println!("synced with {}", host);
+    println!("  overlay IP: {}", pc.address);
+    println!("  FQDN      : {}", pc.fqdn);
+    println!("  peers     : {}", nm.remote_peers.len());
+    println!("  routes    : {}", nm.routes.len());
+}
+
+/// Resolves a name and prints the addresses, for the debug.
+fn cmd_resolve(c: &Cli) {
+    let host = c.args.first().cloned().unwrap_or_default();
+    if host.is_empty() {
+        eprintln!("resolve: a name is needed");
+        std::process::exit(1);
+    }
+    match resolve::resolve(&host, 0) {
+        Ok(addrs) => {
+            for addr in addrs {
+                println!("{}", addr);
+            }
+        }
+        Err(e) => {
+            eprintln!("resolve {}: {}", host, e);
+            std::process::exit(1);
+        }
+    }
+}
+
 /// The options of the connection, taken from the command line.
 fn options(c: &Cli) -> client::Options {
     let mut o = client::Options {
@@ -249,6 +325,13 @@ fn cmd_up(c: &Cli) {
         .flag("duration")
         .and_then(|d| d.parse().ok())
         .unwrap_or(3600);
+
+    // The sync and nothing more: the login and the map of the network,
+    // without the tunnel. It is what the flag --sync asks for.
+    if c.has("sync") {
+        sync_only(&host, &setup_key, &hostname, &c.state_path());
+        return;
+    }
 
     // The identity: NB_PRIVATE_KEY restores the key of a peer that is
     // already registered (the setup key is single use, a new registration

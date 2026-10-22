@@ -69,8 +69,7 @@ pub fn hash_peer_id(public_key: &str) -> [u8; PEER_ID_SIZE] {
     // The hash is SHA-256 of the public key. The client has no SHA-256
     // implementation of its own, but the TLS stack brings one: the HMAC of
     // ring computes SHA-256 as well.
-    use sha2::Digest as _;
-    let digest = sha2::Sha256::digest(public_key.as_bytes());
+    let digest = crate::hash::sha256(public_key.as_bytes());
     let mut out = [0u8; PEER_ID_SIZE];
     out[..4].copy_from_slice(b"sha-");
     out[4..].copy_from_slice(&digest);
@@ -208,7 +207,7 @@ impl Relay {
     ) -> Result<Relay, String> {
         let socket = if url.starts_with("rel://") || url.starts_with("ws://") {
             // Plain WebSocket, without TLS.
-            let sock = TcpStream::connect((host, port))
+            let sock = crate::resolve::connect(host, port)
                 .map_err(|e| format!("relay connect {}: {}", url, e))?;
             Socket::Plain(sock)
         } else {
@@ -493,7 +492,7 @@ pub struct Proxy {
 impl Proxy {
     /// Opens a proxy for a peer.
     pub fn bind() -> Result<Proxy, String> {
-        let socket = UdpSocket::bind(("127.0.0.1", 0))
+        let socket = UdpSocket::bind(std::net::SocketAddr::from(([127, 0, 0, 1], 0)))
             .map_err(|e| format!("relay proxy: {}", e))?;
         let local_addr = socket
             .local_addr()
@@ -515,7 +514,7 @@ impl Proxy {
     /// has configured for the peer.
     pub fn inject(&self, wg_port: u16, data: &[u8]) -> Result<(), String> {
         self.socket
-            .send_to(data, ("127.0.0.1", wg_port))
+            .send_to(data, std::net::SocketAddr::from(([127, 0, 0, 1], wg_port)))
             .map(|_| ())
             .map_err(|e| format!("relay proxy inject: {}", e))
     }

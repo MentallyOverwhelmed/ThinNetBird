@@ -7,7 +7,9 @@
 
 use std::collections::HashMap;
 use std::net::SocketAddr;
+use std::sync::atomic::AtomicBool;
 use std::sync::mpsc::{self, Receiver};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use crate::conn::{IceEvent, IceRunner};
@@ -82,6 +84,8 @@ pub struct Client {
     pub options: Options,
     /// The public key of this peer.
     pub public_key: String,
+    /// The resolver of the DNS, when it is running.
+    pub resolver: Option<Arc<crate::dns::Resolver>>,
     /// The state of Rosenpass, the pre-shared key of the peers.
     pub rosenpass: crate::rosenpass::Rosenpass,
     /// The peers that speak Rosenpass, by public key.
@@ -489,6 +493,49 @@ pub fn up(
         }
     };
 
+    // The resolver of the DNS for the peers: it listens in the address of
+    // the peer of the overlay and forwards the queries to the servers of
+    // the network, and the resolv.conf of the host points to it.
+    let resolver = if opts.disable_dns || dns_servers.is_empty() {
+        None
+    } else {
+        let local: std::net::Ipv4Addr = match our_ip.parse() {
+            Ok(ip) => ip,
+            Err(_) => {
+                eprintln!("  the address of the peer is not an address: {}", our_ip);
+                return Err("the address of the peer is not an address".into());
+            }
+        };
+        let upstreams: Vec<std::net::IpAddr> = dns_servers
+            .iter()
+            .filter_map(|d| d.parse::<std::net::Ipv4Addr>().ok())
+            .map(std::net::IpAddr::V4)
+            .collect();
+        if upstreams.is_empty() {
+            None
+        } else {
+            let stop = Arc::new(AtomicBool::new(false));
+            match crate::dns::Resolver::start(local, upstreams.clone(), stop) {
+                Ok(resolver) => {
+                    eprintln!("  the resolver of the DNS listens in {}", local);
+                    let _ = crate::dns::ResolvConf::setup(
+                        std::path::Path::new("/etc/resolv.conf"),
+                        local,
+                        &upstreams,
+                    );
+                    Some(resolver)
+                }
+                Err(e) => {
+                    eprintln!(
+                        "  the resolver of the DNS does not start in {}: {}",
+                        local, e
+                    );
+                    None
+                }
+            }
+        }
+    };
+
     let public_key = mgmt.key().public_base64();
     Ok(Client {
         mgmt,
@@ -525,6 +572,7 @@ pub fn up(
         pending_stun: None,
         options: opts.clone(),
         public_key,
+        resolver,
         rosenpass: crate::rosenpass::Rosenpass::generate(),
         peer_rosenpass: HashMap::new(),
     })
