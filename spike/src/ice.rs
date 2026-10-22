@@ -123,8 +123,8 @@ impl Candidate {
 
     /// Parses a candidate in the ICE format.
     pub fn parse(raw: &str) -> Option<Candidate> {
-        let raw = raw.trim().strip_prefix("candidate:").unwrap_or(raw.trim());
-        let mut parts = raw.split_whitespace();
+        let raw = raw.trim_ascii().strip_prefix("candidate:").unwrap_or(raw.trim_ascii());
+        let mut parts = raw.split_ascii_whitespace();
         let foundation = parts.next()?.to_string();
         let component: u8 = parts.next()?.parse().ok()?;
         let transport = parts.next()?.to_string();
@@ -203,7 +203,7 @@ pub fn resolve_stun(uri: &str, default_port: u16) -> io::Result<SocketAddr> {
 
 /// Splits "host:port" (or "scheme:host:port").
 pub fn split_host_port(uri: &str, default_port: u16) -> (String, u16) {
-    let mut s = uri.trim();
+    let mut s = uri.trim_ascii();
     for prefix in ["stun:", "stuns:", "turn:", "turns:", "relay://", "rel://"] {
         if let Some(rest) = s.strip_prefix(prefix) {
             s = rest;
@@ -379,14 +379,13 @@ impl IceSession {
         );
         if std::env::var("TNB_DEBUG_STUN").is_ok() {
             eprintln!(
-                "  check to {}:{} (candidate port {}) ufrag={} pwd={} controlling={} peer_controlling={:?} mirror={} hex={}",
+                "  check to {}:{} (candidate port {}) ufrag={} pwd={} controlling={} peer_controlling=none mirror={} hex={}",
                 c.address,
                 check_port,
                 c.port,
                 remote.ufrag,
                 remote.pwd,
                 controlling,
-                self.peer_controlling,
                 self.creds.ufrag,
                 msg.iter().map(|b| format!("{:02x}", b)).collect::<String>()
             );

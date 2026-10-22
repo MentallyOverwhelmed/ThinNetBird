@@ -12,6 +12,7 @@
 //!   thinnetbird version     [flags]   print the version
 //! ```
 
+pub mod blake2;
 pub mod cipher;
 pub mod cli;
 pub mod dns;
@@ -30,7 +31,10 @@ pub mod nacl;
 pub mod netlink;
 pub mod relay;
 pub mod resolve;
+pub mod proc;
+pub mod thread;
 pub mod rosenpass;
+pub mod sha1;
 pub mod signal;
 pub mod sshd;
 pub mod state;
@@ -58,6 +62,18 @@ use cli::Cli;
 use state::State;
 
 const VERSION: &str = env!("CARGO_PKG_VERSION");
+
+/// The standard library names the threads, and the function of musl that
+/// does it brings the whole machinery of the `printf` (9 KB) to the
+/// binary. The names of the threads are only for the debugger, so a
+/// function that does nothing is enough.
+#[no_mangle]
+pub extern "C" fn pthread_setname_np(
+    _thread: libc::pthread_t,
+    _name: *const libc::c_char,
+) -> libc::c_int {
+    0
+}
 
 fn main() {
     let argv: Vec<String> = std::env::args().skip(1).collect();
@@ -127,7 +143,7 @@ fn cmd_selftest() {
     let k = nacl::PeerKey::generate();
     let mut out = std::io::stdout();
     writeln!(out, "pubkey       {}", k.public_base64()).unwrap();
-    writeln!(out, "tls          {:?}", tls::native_roots_count() > 0).unwrap();
+    writeln!(out, "tls          {}", tls::native_roots_count() > 0).unwrap();
     let mut o = Vec::new();
     h2::grpc_request(1, "management.ManagementService/Login", &[0u8; 16], &mut o);
     writeln!(out, "h2/grpc      {} bytes", o.len()).unwrap();
@@ -372,7 +388,7 @@ fn cmd_up(c: &Cli) {
     println!("  DNS       : {}", c2.dns);
     println!("  MTU       : {}", c2.mtu);
     println!("  signal    : {}:{}", c2.signal_host, c2.signal_port);
-    println!("  relay     : {:?}", c2.relay_urls);
+    println!("  relay     : {}", c2.relay_urls.join(", "));
     println!("  peers     : {}", c2.peers.len());
 
     // The state file lets the other commands read the status of a client
@@ -745,9 +761,9 @@ fn cmd_networks(c: &Cli) {
             println!("deselected network {}", net);
         }
         _ => {
-            println!("{:<32} {}", "NETWORK", "PEER");
+            println!("{} {}", "NETWORK", "PEER");
             for (net, peer) in &state.routes {
-                println!("{:<32} {}", net, peer);
+                println!("{} {}", net, peer);
             }
         }
     }
@@ -783,7 +799,7 @@ fn cmd_state(c: &Cli) {
                     println!("  overlay IP: {}", s.overlay_ip);
                     println!("  fqdn      : {}", s.fqdn);
                     println!("  connected : {}", s.connected);
-                    println!("  profiles  : {:?}", s.profiles);
+                    println!("  profiles  : {}", s.profiles.join(", "));
                 }
                 None => println!("no state stored in {}", path.display()),
             }
@@ -888,7 +904,7 @@ fn cmd_debug(c: &Cli) {
                 .map(|o| o.to_string())
                 .unwrap_or_else(|| "/tmp/thinnetbird-capture.pcap".to_string());
             println!("capturing the packets of {} into {}", iface, output);
-            let _ = std::process::Command::new("tcpdump")
+            let _ = crate::proc::Command::new("tcpdump")
                 .args(["-i", &iface, "-w", &output])
                 .status();
         }
@@ -909,12 +925,12 @@ fn cmd_debug(c: &Cli) {
             let _ = std::fs::create_dir_all(&dir);
             let _ = std::fs::write(format!("{}/state.conf", dir), state.serialize());
             if c.has("system-info") {
-                let info = std::process::Command::new("uname").arg("-a").output();
+                let info = crate::proc::Command::new("uname").arg("-a").output();
                 if let Ok(o) = info {
                     let _ = std::fs::write(format!("{}/system.txt", dir), o.stdout);
                 }
             }
-            let _ = std::process::Command::new("tar")
+            let _ = crate::proc::Command::new("tar")
                 .args(["-czf", path, "-C", "/tmp", "thinnetbird-debug-bundle"])
                 .status();
             println!("debug bundle written to {}", path);
@@ -985,17 +1001,17 @@ fn cmd_profile(c: &Cli) {
     let mut state = State::load(&path).unwrap_or_default();
     match c.subcommand.as_str() {
         "list" => {
-            println!("{:<24} {}", "PROFILE", "STATE");
+            println!("{} {}", "PROFILE", "STATE");
             let current = state.profiles.first().cloned().unwrap_or_default();
             for p in &state.profiles {
                 println!(
-                    "{:<24} {}",
+                    "{} {}",
                     p,
                     if p == &current { "current" } else { "-" }
                 );
             }
             if state.profiles.is_empty() {
-                println!("{:<24} {}", "default", "current");
+                println!("{} {}", "default", "current");
             }
         }
         "add" => {
@@ -1080,19 +1096,19 @@ fn cmd_service(c: &Cli) {
     let name = c.flag_or("service", "netbird");
     match c.subcommand.as_str() {
         "status" => {
-            let out = std::process::Command::new("systemctl")
+            let out = crate::proc::Command::new("systemctl")
                 .args(["is-active", &name])
                 .output();
             match out {
                 Ok(o) => {
-                    let s = String::from_utf8_lossy(&o.stdout).trim().to_string();
+                    let s = String::from_utf8_lossy(&o.stdout).trim_ascii().to_string();
                     println!("service {}: {}", name, s);
                 }
                 Err(e) => println!("could not query the service: {}", e),
             }
         }
         "start" | "stop" | "restart" => {
-            let out = std::process::Command::new("systemctl")
+            let out = crate::proc::Command::new("systemctl")
                 .args([&c.subcommand, &name])
                 .status();
             match out {
@@ -1128,10 +1144,10 @@ fn cmd_service(c: &Cli) {
             let path = format!("/etc/systemd/system/{}.service", name);
             match std::fs::write(&path, unit) {
                 Ok(()) => {
-                    let _ = std::process::Command::new("systemctl")
+                    let _ = crate::proc::Command::new("systemctl")
                         .args(["daemon-reload"])
                         .status();
-                    let _ = std::process::Command::new("systemctl")
+                    let _ = crate::proc::Command::new("systemctl")
                         .args(["enable", &name])
                         .status();
                     println!("service {} installed", name);
@@ -1155,7 +1171,7 @@ fn cmd_service(c: &Cli) {
             st.service_enable_capture = c.has("enable-capture");
             st.service_json_socket = c.flag_or("json-socket", "");
             let _ = st.save(&path);
-            let _ = std::process::Command::new("systemctl")
+            let _ = crate::proc::Command::new("systemctl")
                 .args(["restart", &name])
                 .status();
             println!("service {} reconfigured", name);
@@ -1173,11 +1189,11 @@ fn cmd_service(c: &Cli) {
             println!("service parameters reset");
         }
         "uninstall" => {
-            let _ = std::process::Command::new("systemctl")
+            let _ = crate::proc::Command::new("systemctl")
                 .args(["disable", "--now", &name])
                 .status();
             let _ = std::fs::remove_file(format!("/etc/systemd/system/{}.service", name));
-            let _ = std::process::Command::new("systemctl")
+            let _ = crate::proc::Command::new("systemctl")
                 .args(["daemon-reload"])
                 .status();
             println!("service {} uninstalled", name);
@@ -1216,7 +1232,7 @@ fn cmd_ssh(c: &Cli) {
         std::process::exit(1);
     }
     let port = c.flag("port").unwrap_or("22");
-    let mut cmd = std::process::Command::new("ssh");
+    let mut cmd = crate::proc::Command::new("ssh");
     cmd.arg("-p").arg(port);
     if let Some(id) = c.flag("identity") {
         cmd.arg("-i").arg(id);

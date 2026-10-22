@@ -45,6 +45,17 @@ if [ ! -d "$CACHE/$VERSION" ]; then
         }
     fi
     tar -xjf "$CACHE/$TARBALL" -C "$CACHE" || exit 1
+    # El cliente solo verifica la firma del certificado: no firma ni
+    # descifra con RSA. Quitar esas dos funciones libera 4 KB en el
+    # binario, y mbed TLS acepta punteros NULL en la tabla.
+    python3 - "$CACHE/$VERSION/library/pk_wrap.c" <<'PY'
+import sys
+p = sys.argv[1]
+s = open(p).read()
+s = s.replace("    .sign_func = rsa_sign_wrap,", "    .sign_func = NULL,")
+s = s.replace("    .decrypt_func = rsa_decrypt_wrap,", "    .decrypt_func = NULL,")
+open(p, "w").write(s)
+PY
 fi
 
 OUT="$ROOT/dist/.mbedtls/$TARGET"

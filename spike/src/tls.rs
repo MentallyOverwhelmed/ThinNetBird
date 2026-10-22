@@ -130,10 +130,8 @@ impl TlsStream {
                 libc::close(raw);
                 ffi::tnb_tls_free(state);
             }
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                format!("the handshake of TLS with {} failed: {}", host, detail),
-            ));
+            eprintln!("the handshake of TLS with {} failed: {}", host, detail);
+            return Err(io::Error::new(io::ErrorKind::InvalidData, "the handshake of TLS failed"));
         }
         Ok(TlsStream {
             state: State(state),
@@ -173,7 +171,8 @@ impl Read for TlsStream {
             if err == "no error" {
                 return Ok(0);
             }
-            return Err(io::Error::new(io::ErrorKind::Other, format!("tls: {}", err)));
+            eprintln!("tls: {}", err);
+            return Err(io::Error::new(io::ErrorKind::Other, "tls error"));
         }
         Ok(n as usize)
     }
@@ -194,7 +193,8 @@ impl Write for TlsStream {
                     "the socket of TLS is not ready",
                 ));
             }
-            return Err(io::Error::new(io::ErrorKind::Other, format!("tls: {}", err)));
+            eprintln!("tls: {}", err);
+            return Err(io::Error::new(io::ErrorKind::Other, "tls error"));
         }
         Ok(n as usize)
     }

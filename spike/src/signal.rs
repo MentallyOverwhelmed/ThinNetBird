@@ -52,7 +52,7 @@ impl SignalClient {
         let send_host = host.to_string();
         let send_port = port;
         let send_key = key.clone();
-        std::thread::spawn(move || {
+        crate::thread::spawn(move || {
             let mut conn = match open_conn(&send_host, send_port) {
                 Ok(c) => c,
                 Err(e) => {
@@ -137,7 +137,7 @@ impl SignalClient {
         let send_key = key.clone();
         let send_host = host.to_string();
         let send_port = port;
-        std::thread::spawn(move || {
+        crate::thread::spawn(move || {
             let mut conn = match open_conn(&send_host, send_port) {
                 Ok(c) => c,
                 Err(e) => {

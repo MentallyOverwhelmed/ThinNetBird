@@ -378,26 +378,16 @@ message NetworkMap {
   // DNS config to be applied
   DNSConfig DNSConfig = 6;
 
-  // RemotePeerConfig represents a list of remote peers that the receiver can connect to
-  repeated RemotePeerConfig offlinePeers = 7;
-
-  // FirewallRule represents a list of firewall rules to be applied to peer
-  repeated FirewallRule FirewallRules = 8;
-
-  // firewallRulesIsEmpty indicates whether FirewallRule array is empty or not to bypass protobuf null and empty array equality.
-  bool firewallRulesIsEmpty = 9;
-
-  // RoutesFirewallRules represents a list of routes firewall rules to be applied to peer
-  repeated RouteFirewallRule routesFirewallRules = 10;
-
-  // RoutesFirewallRulesIsEmpty indicates whether RouteFirewallRule array is empty or not to bypass protobuf null and empty array equality.
-  bool routesFirewallRulesIsEmpty = 11;
-
-  // Unused; the ingress port-forwarding feature was discontinued.
-  repeated ForwardingRule forwardingRules = 12 [deprecated = true];
-
-  // SSHAuth represents SSH authorization configuration
-  SSHAuth sshAuth = 13;
+  // Los campos que el cliente no lee, con su numero para poder volver a
+  // ponerlos:
+  //   7: repeated RemotePeerConfig offlinePeers
+  //   8: repeated FirewallRule FirewallRules
+  //   9: bool firewallRulesIsEmpty
+  //  10: repeated RouteFirewallRule routesFirewallRules
+  //  11: bool routesFirewallRulesIsEmpty
+  //  12: repeated ForwardingRule forwardingRules (el reenvio de puertos
+  //       dejo de existir)
+  //  13: SSHAuth sshAuth
 }
 
 message NetworkMapComponentsDelta {
@@ -962,8 +952,7 @@ message SyncResponse {
 
   NetworkMap NetworkMap = 5;
 
-  // Posture checks to be evaluated by client
-  repeated Checks Checks = 6;
+  // Las comprobaciones de postura (el campo 6) no las evalua el cliente.
 
   // 3-state session deadline. Carried on every Sync snapshot so admin-side
   // changes propagate live without a client reconnect.
@@ -974,11 +963,9 @@ message SyncResponse {
   //   set, valid timestamp     → new absolute UTC deadline
 
 
-  // NetworkMapEnvelope carries the component-based wire format for peers that
-  // advertise PeerCapabilityComponentNetworkMap. When set, NetworkMap (field 5)
-  // is left empty: management ships components and the client runs Calculate()
-  // locally instead of receiving an expanded NetworkMap.
-  NetworkMapEnvelope NetworkMapEnvelope = 8;
+  // El sobre con los componentes del mapa (el campo 8) no se usa: el
+  // cliente no anuncia la capacidad de recibirlos y el servidor manda el
+  // mapa expandido (el campo 5).
 
   int32 Version = 9;
 }

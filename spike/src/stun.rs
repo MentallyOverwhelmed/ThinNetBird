@@ -20,10 +20,10 @@
 //! * A response is authenticated with **our** password and mirrors the
 //!   USERNAME of the request.
 
-use hmac::{Mac, SimpleHmac};
+
 
 /// The HMAC of SHA-1, the one of the short credentials of ICE.
-type HmacSha1 = SimpleHmac<sha1::Sha1>;
+
 
 pub const MAGIC_COOKIE: u32 = 0x2112A442;
 
@@ -180,10 +180,8 @@ impl StunMessage {
 
     /// Verifies the MESSAGE-INTEGRITY of the message with the given password.
     pub fn verify_integrity(&self, data: &[u8], password: &str) -> bool {
-        let mut mac = <HmacSha1 as Mac>::new_from_slice(password.as_bytes())
-            .expect("the key of the hash is valid");
-        mac.update(&strip_integrity(data));
-        mac.verify_slice(&expected_tag(data)).is_ok()
+        let tag = crate::sha1::hmac_sha1(password.as_bytes(), &strip_integrity(data));
+        crate::sha1::equal(&tag, &expected_tag(data))
     }
 }
 
@@ -380,13 +378,7 @@ fn strip_integrity(data: &[u8]) -> Vec<u8> {
 
 /// Computes the MESSAGE-INTEGRITY tag over the message.
 fn compute_tag(data: &[u8], password: &str) -> [u8; 20] {
-    let mut mac = <HmacSha1 as Mac>::new_from_slice(password.as_bytes())
-        .expect("the key of the hash is valid");
-    mac.update(data);
-    let tag = mac.finalize().into_bytes().to_vec();
-    let mut out = [0u8; 20];
-    out.copy_from_slice(tag.as_ref());
-    out
+    crate::sha1::hmac_sha1(password.as_bytes(), data)
 }
 
 /// Patches the length field of a STUN message.

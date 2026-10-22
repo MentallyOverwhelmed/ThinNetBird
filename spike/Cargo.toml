@@ -1,3 +1,7 @@
+# The panic that aborts right away, without the unwinding: the client
+# does not catch the panics, it dies.
+cargo-features = ["panic-immediate-abort"]
+
 [package]
 name = "thinnetbird-spike"
 version = "0.5.0"
@@ -17,9 +21,6 @@ salsa20 = { version = "0.10.2", default-features = false, features = ["std"] }
 generic-array = "0.14"
 typenum = "1.17"
 libc = "0.2"
-sha1 = { version = "0.10", default-features = false }
-hmac = { version = "0.12", default-features = false }
-blake2 = { version = "0.10", default-features = false, features = ["std"] }
 
 [build-dependencies]
 prost-build = "0.13"
@@ -37,6 +38,6 @@ chacha20poly1305 = { version = "0.10", default-features = false, features = ["al
 opt-level = "z"
 lto = "fat"
 codegen-units = 1
-panic = "abort"
+panic = "immediate-abort"
 strip = true
 incremental = false

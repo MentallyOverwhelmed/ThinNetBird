@@ -264,7 +264,7 @@ pub fn up(
     let mgmt_key = mgmt.key().clone();
     let priv_key = mgmt_key.private_bytes();
     let (sync_tx, sync_rx) = std::sync::mpsc::channel::<pb::SyncResponse>();
-    std::thread::spawn(move || {
+    crate::thread::spawn(move || {
         let mut mgmt = mgmt;
         loop {
             match mgmt.sync_next(sync_stream) {
@@ -332,12 +332,31 @@ pub fn up(
     }
     let routed: HashMap<String, Vec<String>> = HashMap::new();
     let mut dns_servers: Vec<String> = Vec::new();
+    // The groups of name servers with the domains whose queries go to them:
+    // the names of the peers are in the domain of the network, and the
+    // server of the network is the one that knows them.
+    let mut dns_groups: Vec<crate::dns::Group> = Vec::new();
     if !opts.disable_dns {
         if let Some(dc) = &nm.dns_config {
             for g in &dc.name_server_groups {
+                let servers: Vec<std::net::SocketAddr> = g
+                    .name_servers
+                    .iter()
+                    .filter_map(|ns| ns.ip.parse::<std::net::Ipv4Addr>().ok())
+                    .map(|ip| {
+                        std::net::SocketAddr::new(std::net::IpAddr::V4(ip), 53)
+                    })
+                    .collect();
+                if servers.is_empty() {
+                    continue;
+                }
                 for ns in &g.name_servers {
                     dns_servers.push(ns.ip.clone());
                 }
+                dns_groups.push(crate::dns::Group {
+                    domains: g.domains.clone(),
+                    servers,
+                });
             }
         }
     }
@@ -367,7 +386,7 @@ pub fn up(
         match netlink::create_interface(iface) {
             Ok(_) => match netlink::detect_layout(iface, &priv_key, wg_port) {
                 Ok(l) => {
-                    eprintln!("wireguard netlink layout: {:?}", l);
+                    eprintln!("wireguard netlink layout: ok");
                     Some(l)
                 }
                 Err(e) => {
@@ -545,7 +564,7 @@ pub fn up(
     let creds = IceCredentials::generate();
     let (mut ice, events) =
         IceRunner::new(wg_port, our_ip.parse::<std::net::Ipv4Addr>().ok(), creds.clone())
-            .map_err(|e| e.to_string())?;
+            .map_err(|_| "ice runner failed".to_string())?;
 
     // The tunnel: the module of the kernel when the device has it, the
     // TUN device of this program when it does not.
@@ -575,22 +594,32 @@ pub fn up(
                 return Err("the address of the peer is not an address".into());
             }
         };
-        let upstreams: Vec<std::net::IpAddr> = dns_servers
+        let upstreams: Vec<std::net::SocketAddr> = dns_servers
             .iter()
             .filter_map(|d| d.parse::<std::net::Ipv4Addr>().ok())
-            .map(std::net::IpAddr::V4)
+            .map(|ip| std::net::SocketAddr::new(std::net::IpAddr::V4(ip), 53))
             .collect();
         if upstreams.is_empty() {
             None
         } else {
             let stop = Arc::new(AtomicBool::new(false));
-            match crate::dns::Resolver::start(local, upstreams.clone(), stop) {
+            let groups = dns_groups.clone();
+            match crate::dns::Resolver::start_with_groups(
+                local,
+                53,
+                groups,
+                upstreams.clone(),
+                stop,
+            ) {
                 Ok(resolver) => {
                     eprintln!("  the resolver of the DNS listens in {}", local);
                     let _ = crate::dns::ResolvConf::setup(
                         std::path::Path::new("/etc/resolv.conf"),
                         local,
-                        &upstreams,
+                        &upstreams
+                            .iter()
+                            .map(|a| a.ip())
+                            .collect::<Vec<std::net::IpAddr>>(),
                     );
                     Some(resolver)
                 }
@@ -726,7 +755,7 @@ pub fn spawn_relay_reader(
     outgoing: Receiver<Vec<u8>>,
 ) -> Receiver<RelayEvent> {
     let (tx, rx) = mpsc::channel();
-    std::thread::spawn(move || {
+    crate::thread::spawn(move || {
         let mut relay = relay;
         loop {
             // The messages that the client sends go first, so the peers do
@@ -790,7 +819,7 @@ pub fn spawn_signal_reader(
 ) -> Receiver<SignalEvent> {
     let (tx, rx) = mpsc::channel();
     let host = host.to_string();
-    std::thread::spawn(move || {
+    crate::thread::spawn(move || {
         let mut sig = match SignalClient::connect_receiver(&host, port, key) {
             Ok(s) => s,
             Err(e) => {
@@ -900,8 +929,8 @@ pub fn run(
                                     // address (peer reflexive candidate).
                                     if std::env::var("TNB_DEBUG_STUN").is_ok() {
                                         eprintln!(
-                                            "  check from {} (username {:?})",
-                                            from, msg.username
+                                            "  check from {} (username {})",
+                                            from, msg.username.as_deref().unwrap_or("<none>")
                                         );
                                     }
                                     if let Some(username) = &msg.username {
@@ -1723,8 +1752,8 @@ fn speaks_rosenpass(body: &sigpb::Body) -> bool {
 fn handle_signal_message(client: &mut Client, from: &str, body: &sigpb::Body) {
     let r#type = body.r#type;
     eprintln!(
-        "signal message from {}: type={} payload={:?} port={} session={:?}",
-        from, r#type, body.payload, body.wg_listen_port, body.session_id
+        "signal message from {}: type={} payload={} port={} session=none",
+        from, r#type, body.payload, body.wg_listen_port
     );
     match r#type {
         t if t == sigpb::body::Type::Offer as i32 => {
