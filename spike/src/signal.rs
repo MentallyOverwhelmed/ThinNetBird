@@ -232,9 +232,7 @@ impl SignalClient {
 
 /// Opens a TLS + HTTP/2 connection to the signal server.
 fn open_conn(host: &str, port: u16) -> Result<MgmtConn, String> {
-    let cfg = tls::client_config().map_err(|e| e.to_string())?;
-    let cfg = std::sync::Arc::new(cfg);
-    let stream = tls::connect(host, port, &cfg).map_err(|e| format!("tls: {}", e))?;
+    let stream = tls::connect(host, port, "h2").map_err(|e| format!("tls: {}", e))?;
     H2Conn::new(stream).start().map_err(|e| format!("h2: {}", e))
 }
 

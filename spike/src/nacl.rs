@@ -26,11 +26,8 @@
 //! The peer's identity IS its WireGuard key (X25519), so the same keys are
 //! used for encryption and for the tunnel.
 
-use crypto_secretbox::aead::{AeadInPlace, KeyInit};
-use crypto_secretbox::{Kdf, Key, Nonce, XSalsa20Poly1305};
-use generic_array::typenum::U16;
-use generic_array::GenericArray;
-use x25519_dalek::{PublicKey, StaticSecret};
+use crate::x25519;
+use crate::xsalsa;
 
 pub const NONCE_SIZE: usize = 24;
 pub const KEY_SIZE: usize = 32;
@@ -38,7 +35,7 @@ pub const TAG_SIZE: usize = 16;
 
 /// The peer's WireGuard/X25519 private key.
 #[derive(Clone)]
-pub struct PeerKey(StaticSecret);
+pub struct PeerKey([u8; KEY_SIZE]);
 
 impl PeerKey {
     /// Generates a new key pair (equivalent to `wg genkey`).
@@ -48,36 +45,32 @@ impl PeerKey {
         unsafe {
             libc::getrandom(bytes.as_mut_ptr() as *mut libc::c_void, KEY_SIZE, 0);
         }
-        Self(StaticSecret::from(bytes))
+        Self(bytes)
     }
 
     pub fn from_bytes(b: [u8; KEY_SIZE]) -> Self {
-        Self(StaticSecret::from(b))
+        Self(b)
     }
 
     /// Public key in base64 (WireGuard format: 32 bytes, standard base64).
     pub fn public_base64(&self) -> String {
-        base64_encode(PublicKey::from(&self.0).as_bytes())
+        base64_encode(&self.public_bytes())
     }
 
     pub fn public_bytes(&self) -> [u8; KEY_SIZE] {
-        PublicKey::from(&self.0).to_bytes()
+        x25519::public_key(&self.0).unwrap_or([0u8; KEY_SIZE])
     }
 
     /// The private key, as WireGuard expects it.
     pub fn private_bytes(&self) -> [u8; KEY_SIZE] {
-        self.0.to_bytes()
+        self.0
     }
 
     /// The secretbox key, derived exactly like Go's `box.Precompute`.
     fn secretbox_key(&self, remote_pub: &[u8; KEY_SIZE]) -> [u8; KEY_SIZE] {
-        let x25519 = self
-            .0
-            .diffie_hellman(&PublicKey::from(*remote_pub))
-            .to_bytes();
+        let x25519 = x25519::shared_secret(&self.0, remote_pub).unwrap_or([0u8; KEY_SIZE]);
         // k1 = HSalsa20(zeros16, x25519)
-        let zeros: GenericArray<u8, U16> = Default::default();
-        XSalsa20Poly1305::kdf(&Key::from(x25519), &zeros).into()
+        xsalsa::hsalsa20_key(&x25519, &[0u8; 16])
     }
 
     /// Encrypts a message for the remote peer.
@@ -99,16 +92,9 @@ impl PeerKey {
         nonce: &[u8; NONCE_SIZE],
     ) -> Vec<u8> {
         let key = self.secretbox_key(remote_pub);
-        let cipher = XSalsa20Poly1305::new(&Key::from(key));
-        let mut ct = msg.to_vec();
-        let tag = cipher
-            .encrypt_in_place_detached(Nonce::from_slice(nonce), &[], &mut ct)
-            .expect("seal");
-        let mut out = Vec::with_capacity(NONCE_SIZE + TAG_SIZE + ct.len());
-        out.extend_from_slice(nonce);
-        out.extend_from_slice(&tag);
-        out.extend_from_slice(&ct);
-        out
+        // The order of the pieces is the one of Go: the nonce, the tag
+        // and the text.
+        xsalsa::seal(&key, nonce, msg)
     }
 
     /// Decrypts a message received from the remote peer.
@@ -116,20 +102,9 @@ impl PeerKey {
         if sealed.len() < NONCE_SIZE + TAG_SIZE {
             return None;
         }
-        let (nonce, rest) = sealed.split_at(NONCE_SIZE);
-        let (tag, ct) = rest.split_at(TAG_SIZE);
         let key = self.secretbox_key(remote_pub);
-        let cipher = XSalsa20Poly1305::new(&Key::from(key));
-        let mut buf = ct.to_vec();
-        cipher
-            .decrypt_in_place_detached(
-                Nonce::from_slice(nonce),
-                &[],
-                &mut buf,
-                &GenericArray::clone_from_slice(tag),
-            )
-            .ok()?;
-        Some(buf)
+        // The order of the pieces: the nonce, the tag and the text.
+        xsalsa::open(&key, sealed)
     }
 }
 
@@ -204,3 +179,4 @@ mod tests {
         assert_eq!(plain, msg);
     }
 }
+

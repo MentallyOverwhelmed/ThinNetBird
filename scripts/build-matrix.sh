@@ -60,7 +60,7 @@ ZIG_BIN="zig"
 if ! command -v zig >/dev/null 2>&1 && [ -x /opt/zig/zig ]; then
     ZIG_BIN=/opt/zig/zig
 fi
-exec "\$ZIG_BIN" cc -target $zig_target "\${args[@]}"
+exec "\$ZIG_BIN" cc -mcpu=baseline -target $zig_target "\${args[@]}"
 EOF
     chmod +x "$WRAPDIR/cc-$zig_target"
     cat > "$WRAPDIR/ar-$zig_target" <<EOF
@@ -87,12 +87,37 @@ build_one() {
     export "RANLIB_${under}=$WRAPDIR/ar-$zig_target"
     export "CARGO_TARGET_${up}_LINKER=$WRAPDIR/cc-$zig_target"
     # No unwind tables in the C code (ring): ~95 KB.
-    export "CFLAGS_${under}=-fno-asynchronous-unwind-tables"
+    # The baseline of the architecture: the code of ring has variants with
+    # AVX or with ADX, and a router with an old processor can not run them.
+    export "CFLAGS_${under}=-fno-asynchronous-unwind-tables -mcpu=baseline"
     # panic=immediate-abort drops the panic formatting machinery (~180 KB).
-    export RUSTFLAGS="-C force-unwind-tables=no -C relocation-model=static -Zunstable-options -Cpanic=immediate-abort -C link-self-contained=no"
+    # The code is built for the baseline of the architecture: a router
+    # with an old processor has to run the client, and the instructions of
+    # AVX or of ADX would stop it.
+    case "$rust_target" in
+        x86_64-*) target_cpu="x86-64" ;;
+        # The ABI of the 32 bits needs the SSE2: the target already
+        # enables it, and naming the processor would remove it.
+        i686-*) target_cpu="" ;;
+        aarch64-*) target_cpu="generic" ;;
+        arm-*) target_cpu="generic" ;;
+        mips*-*) target_cpu="mips32r2" ;;
+        *) target_cpu="generic" ;;
+    esac
+    if [ -n "$target_cpu" ]; then
+        export RUSTFLAGS="-C force-unwind-tables=no -C relocation-model=static -Zunstable-options -Cpanic=immediate-abort -C link-self-contained=no -C target-cpu=$target_cpu"
+    else
+        export RUSTFLAGS="-C force-unwind-tables=no -C relocation-model=static -Zunstable-options -Cpanic=immediate-abort -C link-self-contained=no"
+    fi
 
     # The build log goes to a temporary directory that works both locally
     # and in CI.
+    # The TLS stack is a library in C: it is built for the target first.
+    if ! "$ROOT/scripts/build-mbedtls.sh" "$rust_target" > /dev/null 2>&1; then
+        printf '  %-34s FALLO (el stack de TLS)\n' "$rust_target"
+        return 1
+    fi
+
     local logdir="${TMPDIR:-/tmp}/thinnetbird-build-$(id -u)"
     mkdir -p "$logdir"
     local log="$logdir/build-$rust_target.log"

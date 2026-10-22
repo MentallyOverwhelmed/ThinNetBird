@@ -1,231 +1,268 @@
-//! TLS 1.3 against the management server.
+//! The TLS of the client.
 //!
-//! Replica of the behavior of `client/grpc/dialer.go` from upstream:
-//! uses the SYSTEM trust store (x509.SystemCertPool) and only falls back to
-//! embedded roots if none are available. In Rust that is
-//! `rustls-native-certs`, which reads /etc/ssl/certs at runtime → 0 bytes of
-//! binary (vs ~250 KB of embedded `webpki-roots`).
+//! The stack is the library of mbed TLS, in C, wrapped by
+//! `csrc/tls_shim.c`: the client only needs the handshake and the reads
+//! and the writes, so the wrapper keeps the structures of the library out
+//! of the Rust code. The library is smaller than the one of Rustls with
+//! its provider of cryptography, and it does not use instructions that a
+//! router with an old processor can not run.
 
-use std::io;
-use std::io::Write;
+use std::io::{self, Read, Write};
 use std::net::TcpStream;
-use std::sync::Arc;
+use std::os::fd::AsRawFd;
+use std::os::fd::IntoRawFd;
 
-use rustls::client::danger::ServerCertVerifier;
-use rustls::pki_types::{CertificateDer, ServerName, UnixTime};
-use rustls::{ClientConfig, ClientConnection, RootCertStore, StreamOwned};
-
-/// Builds the client TLS configuration using the system roots.
-pub fn client_config() -> Result<ClientConfig, io::Error> {
-    let mut roots = RootCertStore::empty();
-    let mut count = 0usize;
-    for cert in rustls_native_certs::load_native_certs().certs {
-        if roots.add(cert).is_ok() {
-            count += 1;
-        }
+mod ffi {
+    extern "C" {
+        pub fn tnb_tls_new() -> *mut core::ffi::c_void;
+        pub fn tnb_tls_handshake(
+            tls: *mut core::ffi::c_void,
+            fd: i32,
+            host: *const std::os::raw::c_char,
+            alpn: *const std::os::raw::c_char,
+            verify: i32,
+        ) -> i32;
+        pub fn tnb_tls_read(
+            tls: *mut core::ffi::c_void,
+            buf: *mut u8,
+            len: usize,
+        ) -> core::ffi::c_long;
+        pub fn tnb_tls_write(
+            tls: *mut core::ffi::c_void,
+            buf: *const u8,
+            len: usize,
+        ) -> core::ffi::c_long;
+        pub fn tnb_tls_error(tls: *mut core::ffi::c_void) -> *const std::os::raw::c_char;
+        pub fn tnb_tls_free(tls: *mut core::ffi::c_void);
+        pub fn tnb_tls_add_root(
+            tls: *mut core::ffi::c_void,
+            der: *const u8,
+            len: usize,
+        ) -> i32;
     }
-    if count == 0 {
-        return Err(io::Error::new(
-            io::ErrorKind::NotFound,
-            "no system trust store",
-        ));
-    }
-    // The provider carries the algorithms of the verification of the
-    // signatures, so the verifier of the certificates uses them.
-    let cfg = ClientConfig::builder_with_provider(provider())
-        .with_safe_default_protocol_versions()
-        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?
-        .with_root_certificates(roots)
-        .with_no_client_auth();
-
-
-    let mut cfg = cfg;
-    // ALPN: only HTTP/2 (gRPC).
-    cfg.alpn_protocols = vec![b"h2".to_vec()];
-    Ok(cfg)
 }
 
-/// The provider of the cryptography.
+/// The state of the connection in the library.
 ///
-/// The server presents a certificate with RSA, so the verification with
-/// ECDSA is left out: the table of the pre-computed points of P-256 of
-/// ring is 148 KB of the binary, and nothing needs it.
-fn provider() -> Arc<rustls::crypto::CryptoProvider> {
-    let ring = rustls::crypto::ring::default_provider();
-    let algorithms = ring.signature_verification_algorithms;
+/// The pointer is sent to another thread, so it is wrapped: the library
+/// does not use it from two threads at the same time.
+#[derive(Clone, Copy)]
+struct State(*mut core::ffi::c_void);
 
-    // The schemes with ECDSA go out, and with them the table of the
-    // pre-computed points of the curve.
-    let mut kept_all: Vec<&'static dyn rustls_pki_types::SignatureVerificationAlgorithm> = Vec::new();
-    for algorithm in algorithms.all.iter() {
-        if !is_ecdsa(algorithm) {
-            kept_all.push(*algorithm);
-        }
+// The pointer of the library is only used by the thread that owns the
+// connection.
+unsafe impl Send for State {}
+
+/// A connection with TLS.
+pub struct TlsStream {
+    /// The state of the connection in the library.
+    state: State,
+    /// The socket, kept open while the connection lives.
+    socket: TcpStream,
+}
+
+impl TlsStream {
+    /// Connects to a server and does the handshake of TLS.
+    ///
+    /// The `alpn` is the protocol of the application layer: "h2" for the
+    /// management and the signal servers, "http/1.1" for the relay.
+    pub fn connect(host: &str, port: u16, alpn: &str) -> io::Result<TlsStream> {
+        Self::connect_with(host, port, alpn, true)
     }
-    let all = kept_all;
-    let all: &'static [&'static dyn rustls_pki_types::SignatureVerificationAlgorithm] =
-        Box::leak(all.into_boxed_slice());
-    let mut kept_mapping: Vec<(
-        rustls::SignatureScheme,
-        &'static [&'static dyn rustls_pki_types::SignatureVerificationAlgorithm],
-    )> = Vec::new();
-    for (scheme, list) in algorithms.mapping.iter() {
-        if matches!(
-            scheme,
-            rustls::SignatureScheme::ECDSA_NISTP256_SHA256
-                | rustls::SignatureScheme::ECDSA_NISTP384_SHA384
-                | rustls::SignatureScheme::ECDSA_NISTP521_SHA512
-        ) {
-            continue;
+
+    /// Connects to a server, with the choice of verifying the certificate.
+    pub fn connect_with(host: &str, port: u16, alpn: &str, verify: bool) -> io::Result<TlsStream> {
+        let socket = TcpStream::connect((host, port))?;
+        // The traffic of the client does not go through the exit node: it
+        // carries the mark, so the rule of the exit node skips it.
+        crate::conn::set_stream_mark(&socket, crate::firewall::FW_MARK);
+        let raw = socket.into_raw_fd();
+
+        let mut state: *mut core::ffi::c_void = unsafe { ffi::tnb_tls_new() };
+        if state.is_null() {
+            unsafe {
+                libc::close(raw);
+            }
+            return Err(io::Error::new(
+                io::ErrorKind::Other,
+                "the state of the connection could not be created",
+            ));
         }
-        let mut kept: Vec<&'static dyn rustls_pki_types::SignatureVerificationAlgorithm> = Vec::new();
-        for algorithm in list.iter() {
-            if !is_ecdsa(algorithm) {
-                kept.push(*algorithm);
+        let host_c =
+            std::ffi::CString::new(host).map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
+        let alpn_c =
+            std::ffi::CString::new(alpn).map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
+
+        // The certificates of the trust store of the system.
+        if verify {
+            let roots = system_roots();
+            let mut added = 0;
+            for der in &roots {
+                let rc = unsafe { ffi::tnb_tls_add_root(state, der.as_ptr(), der.len()) };
+                if rc == 0 {
+                    added += 1;
+                }
+            }
+            if std::env::var("TNB_DEBUG_TLS").is_ok() {
+                eprintln!("tls: {} roots, {} added", roots.len(), added);
             }
         }
-        kept_mapping.push((*scheme, Box::leak(kept.into_boxed_slice())));
-    }
-    let mapping = kept_mapping;
-    let mapping: &'static [(
-        rustls::SignatureScheme,
-        &'static [&'static dyn rustls_pki_types::SignatureVerificationAlgorithm],
-    )] = Box::leak(mapping.into_boxed_slice());
 
-    Arc::new(rustls::crypto::CryptoProvider {
-        cipher_suites: ring.cipher_suites.clone(),
-        kx_groups: ring.kx_groups.clone(),
-        signature_verification_algorithms: rustls::crypto::WebPkiSupportedAlgorithms { all, mapping },
-        secure_random: ring.secure_random.clone(),
-        // The client does not present a certificate, so the module of the
-        // signatures of ring is not needed: with it goes the table of the
-        // pre-computed points of P-256, 148 KB of the binary.
-        key_provider: &NoKeys,
-    })
+        let rc = unsafe {
+            ffi::tnb_tls_handshake(
+                state,
+                raw,
+                host_c.as_ptr(),
+                alpn_c.as_ptr(),
+                if verify { 1 } else { 0 },
+            )
+        };
+        if rc != 0 {
+            let detail = unsafe {
+                let msg = ffi::tnb_tls_error(state);
+                if msg.is_null() {
+                    String::new()
+                } else {
+                    std::ffi::CStr::from_ptr(msg).to_string_lossy().to_string()
+                }
+            };
+            unsafe {
+                libc::close(raw);
+                ffi::tnb_tls_free(state);
+            }
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("the handshake of TLS with {} failed: {}", host, detail),
+            ));
+        }
+        Ok(TlsStream {
+            state: State(state),
+            // The socket belongs to the library now, but the struct keeps
+            // it alive.
+            socket: unsafe { std::os::fd::FromRawFd::from_raw_fd(raw) },
+        })
+    }
+
+    /// Sets the time the reads wait for the server.
+    pub fn set_read_timeout(&self, timeout: Option<std::time::Duration>) -> io::Result<()> {
+        self.socket.set_read_timeout(timeout)
+    }
+
+    /// The last error of the connection.
+    pub fn error(&self) -> String {
+        unsafe {
+            let msg = ffi::tnb_tls_error(self.state.0);
+            if msg.is_null() {
+                return "no error".to_string();
+            }
+            std::ffi::CStr::from_ptr(msg).to_string_lossy().to_string()
+        }
+    }
 }
 
-/// The provider of the private keys of the client: the client does not
-/// use them.
-#[derive(Debug)]
-struct NoKeys;
-
-impl rustls::crypto::KeyProvider for NoKeys {
-    fn load_private_key(
-        &self,
-        _key_der: rustls::pki_types::PrivateKeyDer<'_>,
-    ) -> Result<std::sync::Arc<dyn rustls::sign::SigningKey>, rustls::Error> {
-        Err(rustls::Error::General("the client has no private key".into()))
+impl Read for TlsStream {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        if buf.is_empty() {
+            return Ok(0);
+        }
+        let n = unsafe { ffi::tnb_tls_read(self.state.0, buf.as_mut_ptr(), buf.len()) };
+        if n < 0 {
+            // The library waits for the socket with its own way: the
+            // error is only real when the connection is gone.
+            let err = self.error();
+            if err == "no error" {
+                return Ok(0);
+            }
+            return Err(io::Error::new(io::ErrorKind::Other, format!("tls: {}", err)));
+        }
+        Ok(n as usize)
     }
 }
 
-/// Whether the algorithm verifies a signature with ECDSA.
-///
-/// The algorithms of the provider of ring are the ones of RSA, of ECDSA
-/// and of Ed25519: the ones of ECDSA are left out.
-fn is_ecdsa(
-    algorithm: &&dyn rustls_pki_types::SignatureVerificationAlgorithm,
-) -> bool {
-    use rustls_pki_types::alg_id;
-    let id = algorithm.signature_alg_id();
-    id == alg_id::ECDSA_SHA256
-        || id == alg_id::ECDSA_SHA384
-        || id == alg_id::ECDSA_SHA512
-        || id == alg_id::ECDSA_P256
-        || id == alg_id::ECDSA_P384
-        || id == alg_id::ECDSA_P521
+impl Write for TlsStream {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        if buf.is_empty() {
+            return Ok(0);
+        }
+        let n = unsafe { ffi::tnb_tls_write(self.state.0, buf.as_ptr(), buf.len()) };
+        if n < 0 {
+            let err = self.error();
+            if err == "no error" {
+                // The socket was not ready: the caller has to wait.
+                return Err(io::Error::new(
+                    io::ErrorKind::WouldBlock,
+                    "the socket of TLS is not ready",
+                ));
+            }
+            return Err(io::Error::new(io::ErrorKind::Other, format!("tls: {}", err)));
+        }
+        Ok(n as usize)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+impl Drop for TlsStream {
+    fn drop(&mut self) {
+        unsafe {
+            ffi::tnb_tls_free(self.state.0);
+        }
+    }
+}
+
+/// Connects to a server and does the handshake of TLS.
+pub fn connect(host: &str, port: u16, alpn: &str) -> io::Result<TlsStream> {
+    TlsStream::connect(host, port, alpn)
 }
 
 /// Number of roots available in the system trust store.
 pub fn native_roots_count() -> usize {
-    rustls_native_certs::load_native_certs().certs.len()
+    system_roots().len()
 }
 
-/// TLS connection ready to speak HTTP/2.
-pub fn connect(
-    host: &str,
-    port: u16,
-    cfg: &Arc<ClientConfig>,
-) -> Result<StreamOwned<ClientConnection, TcpStream>, io::Error> {
-    let sock = TcpStream::connect((host, port))?;
-    crate::conn::set_stream_mark(&sock, crate::firewall::FW_MARK);
-    let name = ServerName::try_from(host.to_string())
-        .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
-    let conn = ClientConnection::new(cfg.clone(), name)
-        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
-    let mut stream = StreamOwned::new(conn, sock);
-    // Handshake.
-    while stream.conn.is_handshaking() {
-        stream.conn.complete_io(&mut stream.sock)?;
+/// The paths of the trust store of the system.
+const ROOT_PATHS: [&str; 5] = [
+    "/etc/ssl/certs/ca-certificates.crt",
+    "/etc/pki/tls/certs/ca-bundle.crt",
+    "/etc/ssl/ca-bundle.pem",
+    "/etc/pki/tls/cacert.pem",
+    "/etc/ssl/cert.pem",
+];
+
+/// The certificates of the trust store of the system, in DER.
+///
+/// The bundle is read here and not by the stack of TLS: the parser of
+/// the PEM of mbed TLS needs the cryptography of PSA, which is a lot of
+/// code for a client that only reads certificates.
+fn system_roots() -> Vec<Vec<u8>> {
+    let mut out = Vec::new();
+    for path in ROOT_PATHS {
+        let text = match std::fs::read_to_string(path) {
+            Ok(t) => t,
+            Err(_) => continue,
+        };
+        for block in text.split("-----END CERTIFICATE-----") {
+            let Some(start) = block.find("-----BEGIN CERTIFICATE-----") else {
+                continue;
+            };
+            let body = &block[start + "-----BEGIN CERTIFICATE-----".len()..];
+            let body: String = body.chars().filter(|c| !c.is_whitespace()).collect();
+            if body.is_empty() {
+                continue;
+            }
+            if let Some(der) = crate::mgmt::base64_decode(&body) {
+                out.push(der);
+            }
+        }
     }
-    stream.sock.flush()?;
-    Ok(stream)
+    out
 }
 
-/// TLS connection ready to speak HTTP/1.1 (the relay uses WebSocket).
-pub fn connect_http1(
-    host: &str,
-    port: u16,
-    cfg: &Arc<ClientConfig>,
-) -> Result<StreamOwned<ClientConnection, TcpStream>, io::Error> {
-    let sock = TcpStream::connect((host, port))?;
-    crate::conn::set_stream_mark(&sock, crate::firewall::FW_MARK);
-    let name = ServerName::try_from(host.to_string())
-        .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
-    let conn = ClientConnection::new(cfg.clone(), name)
-        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
-    let mut stream = StreamOwned::new(conn, sock);
-    while stream.conn.is_handshaking() {
-        stream.conn.complete_io(&mut stream.sock)?;
-    }
-    stream.sock.flush()?;
-    Ok(stream)
-}
-
-/// TLS configuration for the HTTP/1.1 connections (the relay).
-pub fn client_config_http1() -> Result<ClientConfig, io::Error> {
-    let mut cfg = client_config()?;
-    // The relay speaks WebSocket over HTTP/1.1.
-    cfg.alpn_protocols = vec![b"http/1.1".to_vec()];
-    Ok(cfg)
-}
-
-/// Dummy verifier: only for the "no trust store" variant (self-signed).
-#[derive(Debug)]
-pub struct NoVerification;
-
-impl ServerCertVerifier for NoVerification {
-    fn verify_server_cert(
-        &self,
-        _end_entity: &CertificateDer<'_>,
-        _intermediates: &[CertificateDer<'_>],
-        _server_name: &ServerName<'_>,
-        _ocsp: &[u8],
-        _now: UnixTime,
-    ) -> Result<rustls::client::danger::ServerCertVerified, rustls::Error> {
-        Ok(rustls::client::danger::ServerCertVerified::assertion())
-    }
-
-    fn verify_tls12_signature(
-        &self,
-        _message: &[u8],
-        _cert: &CertificateDer<'_>,
-        _dss: &rustls::DigitallySignedStruct,
-    ) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
-        Ok(rustls::client::danger::HandshakeSignatureValid::assertion())
-    }
-
-    fn verify_tls13_signature(
-        &self,
-        _message: &[u8],
-        _cert: &CertificateDer<'_>,
-        _dss: &rustls::DigitallySignedStruct,
-    ) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
-        Ok(rustls::client::danger::HandshakeSignatureValid::assertion())
-    }
-
-    fn supported_verify_schemes(&self) -> Vec<rustls::SignatureScheme> {
-        rustls::crypto::ring::default_provider()
-            .signature_verification_algorithms
-            .supported_schemes()
+/// The socket of the connection, for the tests.
+impl AsRawFd for TlsStream {
+    fn as_raw_fd(&self) -> i32 {
+        self.socket.as_raw_fd()
     }
 }

@@ -26,12 +26,15 @@ pub mod mgmt;
 pub mod nacl;
 pub mod netlink;
 pub mod relay;
+pub mod rosenpass;
 pub mod signal;
 pub mod sshd;
 pub mod state;
 pub mod stun;
 pub mod tls;
 pub mod wg;
+pub mod x25519;
+pub mod xsalsa;
 
 pub mod pb {
     #![allow(clippy::all)]
@@ -112,13 +115,14 @@ fn print_help(c: &Cli) {
 /// Self test: reports the state of every subsystem.
 ///
 /// The Docker validation uses it to check that the binary runs on the
-/// target architecture.
+/// target architecture. It also checks the cryptography, so a build
+/// that is wrong for an architecture is caught here.
 fn cmd_selftest() {
     use std::io::Write;
     let k = nacl::PeerKey::generate();
     let mut out = std::io::stdout();
     writeln!(out, "pubkey       {}", k.public_base64()).unwrap();
-    writeln!(out, "tls          {:?}", tls::client_config().is_ok()).unwrap();
+    writeln!(out, "tls          {:?}", tls::native_roots_count() > 0).unwrap();
     let mut o = Vec::new();
     h2::grpc_request(1, "management.ManagementService/Login", &[0u8; 16], &mut o);
     writeln!(out, "h2/grpc      {} bytes", o.len()).unwrap();
@@ -129,6 +133,55 @@ fn cmd_selftest() {
     )
     .unwrap();
     writeln!(out, "nacl         {}", k.public_base64().len()).unwrap();
+
+    // The curve of the key exchange, with the vector of the RFC 7748.
+    let scalar = [
+        0xa5u8, 0x46, 0xe3, 0x6b, 0xf0, 0x52, 0x7c, 0x9d, 0x3b, 0x16, 0x15, 0x4b, 0x82, 0x46,
+        0x5e, 0xdd, 0x62, 0x14, 0x4c, 0x0a, 0xc1, 0xfc, 0x5a, 0x18, 0x50, 0x6a, 0x22, 0x44,
+        0xba, 0x44, 0x9a, 0xc4,
+    ];
+    let other = [
+        0xe6u8, 0xdb, 0x68, 0x67, 0x58, 0x30, 0x30, 0xdb, 0x35, 0x94, 0xc1, 0xa4, 0x24, 0xb1,
+        0x5f, 0x7c, 0x72, 0x66, 0x24, 0xec, 0x26, 0xb3, 0x35, 0x3b, 0x10, 0xa9, 0x03, 0xa6,
+        0xd0, 0xab, 0x1c, 0x4c,
+    ];
+    let secret = [
+        0xc3u8, 0xda, 0x55, 0x37, 0x9d, 0xe9, 0xc6, 0x90, 0x8e, 0x94, 0xea, 0x4d, 0xf2, 0x8d,
+        0x08, 0x4f, 0x32, 0xec, 0xcf, 0x03, 0x49, 0x1c, 0x71, 0xf7, 0x54, 0xb4, 0x07, 0x55,
+        0x77, 0xa2, 0x85, 0x52,
+    ];
+    if x25519::shared_secret(&scalar, &other) != Some(secret) {
+        eprintln!("selftest: the curve of the key exchange is wrong");
+        std::process::exit(1);
+    }
+    writeln!(out, "x25519       ok").unwrap();
+
+    // The box of the management server, with the vector of Go.
+    let mut priv_key = [0u8; 32];
+    let mut pub_key = [0u8; 32];
+    for i in 0..32 {
+        priv_key[i] = (i + 1) as u8;
+        pub_key[i] = (32 - i) as u8;
+    }
+    let mut nonce = [0u8; 24];
+    for i in 0..24 {
+        nonce[i] = (0x11 + i) as u8;
+    }
+    let key = nacl::PeerKey::from_bytes(priv_key);
+    let sealed = key.seal_with_nonce(&pub_key, b"hola netbird thin", &nonce);
+    let hex: String = sealed.iter().map(|b| format!("{:02x}", b)).collect();
+    let expected = "1112131415161718191a1b1c1d1e1f202122232425262728\
+                    9e6dace0cb2d3260623392c806771ba7\
+                    5531d0f6c5578bf634ce3af53122d3a04a";
+    if hex != expected {
+        eprintln!("selftest: the box of the management server is wrong");
+        std::process::exit(1);
+    }
+    if key.open(&pub_key, &sealed).as_deref() != Some(&b"hola netbird thin"[..]) {
+        eprintln!("selftest: the box does not open");
+        std::process::exit(1);
+    }
+    writeln!(out, "box          ok").unwrap();
 }
 
 /// The options of the connection, taken from the command line.

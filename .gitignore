@@ -3,8 +3,10 @@
 /spike/target/
 /.zigwrap/
 /.docker-test/
+/.cache/
 *.o
 *.rlib
+null.o
 
 # Estado local
 /state.json
