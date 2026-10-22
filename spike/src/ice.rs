@@ -194,8 +194,9 @@ pub fn srflx_request(tx_id: &[u8; 12]) -> Vec<u8> {
 /// Resolves a STUN server address (the URI may carry a hostname).
 pub fn resolve_stun(uri: &str, default_port: u16) -> io::Result<SocketAddr> {
     let (host, port) = split_host_port(uri, default_port);
-    std::net::ToSocketAddrs::to_socket_addrs(&format!("{}:{}", host, port))
+    crate::resolve::resolve(&host, port)
         .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "invalid stun server"))?
+        .into_iter()
         .next()
         .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "invalid stun server"))
 }

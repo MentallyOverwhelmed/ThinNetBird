@@ -20,6 +20,7 @@
 #include "mbedtls/error.h"
 #include "mbedtls/net_sockets.h"
 #include "mbedtls/pk.h"
+#include "mbedtls/sha256.h"
 #include "mbedtls/ssl.h"
 #include "mbedtls/x509_crt.h"
 
@@ -448,4 +449,20 @@ void tnb_tls_free(tnb_tls *tls) {
     mbedtls_ctr_drbg_free(&tls->random);
     mbedtls_entropy_free(&tls->entropy);
     free(tls);
+}
+
+/**
+ * \brief The SHA-256 of the data.
+ *
+ * The hash of the library of Rust costs 9 KB of the binary, and the one of
+ * the stack of TLS is already there.
+ */
+void tnb_sha256(const unsigned char *data, size_t len, unsigned char out[32]) {
+    mbedtls_sha256_context ctx;
+
+    mbedtls_sha256_init(&ctx);
+    mbedtls_sha256_starts(&ctx, 0);
+    mbedtls_sha256_update(&ctx, data, len);
+    mbedtls_sha256_finish(&ctx, out);
+    mbedtls_sha256_free(&ctx);
 }

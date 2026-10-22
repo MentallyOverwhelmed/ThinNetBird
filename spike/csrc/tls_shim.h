@@ -18,6 +18,18 @@ extern "C" {
 #endif
 
 /**
+ * \brief The SHA-256 of the data.
+ *
+ * The hash of the library of Rust costs 9 KB of the binary, and the one of
+ * the stack of TLS is already there.
+ *
+ * \param data  The data of the hash.
+ * \param len   The size of the data.
+ * \param out   The hash, of 32 bytes.
+ */
+void tnb_sha256(const unsigned char *data, size_t len, unsigned char out[32]);
+
+/**
  * \brief The state of a TLS connection.
  *
  * The pointer is opaque for the caller: it holds the configuration, the

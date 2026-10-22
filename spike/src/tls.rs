@@ -72,7 +72,7 @@ impl TlsStream {
 
     /// Connects to a server, with the choice of verifying the certificate.
     pub fn connect_with(host: &str, port: u16, alpn: &str, verify: bool) -> io::Result<TlsStream> {
-        let socket = TcpStream::connect((host, port))?;
+        let socket = crate::resolve::connect(host, port)?;
         // The traffic of the client does not go through the exit node: it
         // carries the mark, so the rule of the exit node skips it.
         crate::conn::set_stream_mark(&socket, crate::firewall::FW_MARK);
