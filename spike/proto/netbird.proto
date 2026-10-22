@@ -388,6 +388,12 @@ message NetworkMap {
   //  12: repeated ForwardingRule forwardingRules (el reenvio de puertos
   //       dejo de existir)
   //  13: SSHAuth sshAuth
+
+  // Las reglas del cortafuegos por par (campo 8).
+  repeated FirewallRule FirewallRules = 8;
+  bool firewallRulesIsEmpty = 9;
+  //  10: repeated RouteFirewallRule routesFirewallRules (no leido)
+  //  11: bool routesFirewallRulesIsEmpty (no leido)
 }
 
 message NetworkMapComponentsDelta {

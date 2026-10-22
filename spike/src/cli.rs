@@ -77,6 +77,7 @@ impl Cli {
                     "n" => "hostname",
                     "l" => "log-level",
                     "s" => "service",
+                    "L" => "local-port-forwarding",
                     _ => k.as_str(),
                 };
                 flags.insert(name.to_string(), v);
