@@ -533,9 +533,33 @@ pub fn up(
         }
     }
 
-    // The firewall of the peers, unless it is disabled.
+    // The firewall of the peers, unless it is disabled. The rules come
+    // from the map of the network.
     if !opts.disable_firewall {
-        let rules: Vec<crate::firewall::FirewallRule> = Vec::new();
+        let mut rules: Vec<crate::firewall::FirewallRule> = Vec::new();
+        for r in &nm.firewall_rules {
+            let direction = if r.direction == pb::RuleDirection::In as i32 {
+                "in".to_string()
+            } else {
+                "out".to_string()
+            };
+            let protocol = match r.protocol {
+                x if x == pb::RuleProtocol::Tcp as i32 => "tcp",
+                x if x == pb::RuleProtocol::Udp as i32 => "udp",
+                _ => "any",
+            };
+            let action = if r.action == pb::RuleAction::Drop as i32 {
+                "drop"
+            } else {
+                "accept"
+            };
+            rules.push(crate::firewall::FirewallRule {
+                direction,
+                protocol: protocol.to_string(),
+                port: r.port.clone(),
+                action: action.to_string(),
+            });
+        }
         if let Err(e) = crate::firewall::apply_firewall(&rules) {
             eprintln!("  firewall: {}", e);
         }
@@ -1321,6 +1345,36 @@ impl Client {
                     let _ = crate::firewall::add_host_route(&self.iface, addr);
                 }
             }
+        }
+
+        // The firewall rules of the network: the management server sends
+        // them with the map, and the client applies them with nftables.
+        if !self.options.disable_firewall {
+            let mut rules: Vec<crate::firewall::FirewallRule> = Vec::new();
+            for r in &nm.firewall_rules {
+                let direction = if r.direction == pb::RuleDirection::In as i32 {
+                    "in".to_string()
+                } else {
+                    "out".to_string()
+                };
+                let protocol = match r.protocol {
+                    x if x == pb::RuleProtocol::Tcp as i32 => "tcp",
+                    x if x == pb::RuleProtocol::Udp as i32 => "udp",
+                    _ => "any",
+                };
+                let action = if r.action == pb::RuleAction::Drop as i32 {
+                    "drop"
+                } else {
+                    "accept"
+                };
+                rules.push(crate::firewall::FirewallRule {
+                    direction,
+                    protocol: protocol.to_string(),
+                    port: r.port.clone(),
+                    action: action.to_string(),
+                });
+            }
+            let _ = crate::firewall::apply_firewall(&rules);
         }
 
         // The peers that go.

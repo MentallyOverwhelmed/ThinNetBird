@@ -28,6 +28,7 @@ pub mod hpack_tables;
 pub mod ice;
 pub mod mgmt;
 pub mod nacl;
+pub mod portfwd;
 pub mod netlink;
 pub mod relay;
 pub mod resolve;
@@ -418,6 +419,21 @@ fn cmd_up(c: &Cli) {
         .relay_events
         .take()
         .unwrap_or_else(|| mpsc::channel().1);
+
+    // Port forwarding: a local port is forwarded to a remote address
+    // through the tunnel. The specification has the form
+    // `local_port:remote_host:remote_port`.
+    if let Some(spec) = c.flag("local-port-forwarding") {
+        for s in spec.split(',') {
+            let s = s.trim();
+            if s.is_empty() {
+                continue;
+            }
+            if let Err(e) = crate::portfwd::start(s) {
+                eprintln!("  {}", e);
+            }
+        }
+    }
 
     // The state file is refreshed while the client runs, so the status of
     // the peers stays up to date.
@@ -1205,6 +1221,11 @@ fn cmd_service(c: &Cli) {
 }
 
 /// Exposes a local port through the reverse proxy.
+///
+/// The service listens on the overlay address of the tunnel, so the other
+/// peers of the network can reach it. The management server of NetBird
+/// assigns a public name to it; here the proxy is the part that stays in
+/// the client.
 fn cmd_expose(c: &Cli) {
     if c.has("help") {
         cli::usage_expose();
@@ -1216,8 +1237,22 @@ fn cmd_expose(c: &Cli) {
         std::process::exit(1);
     }
     let protocol = c.flag_or("protocol", "http");
-    println!("exposing port {} over {}", port, protocol);
-    println!("the reverse proxy needs a public address, which this build does not resolve");
+    let external = c.flag_or("with-external-port", &port);
+    // The proxy listens on the external port and forwards to the local one.
+    let spec = format!("{}:127.0.0.1:{}", external, port);
+    match crate::portfwd::start(&spec) {
+        Ok(()) => {
+            println!("exposing port {} over {} on {}", port, protocol, external);
+        }
+        Err(e) => {
+            eprintln!("expose: {}", e);
+            std::process::exit(1);
+        }
+    }
+    // Keep the process alive: the proxy runs in its own thread.
+    loop {
+        std::thread::sleep(std::time::Duration::from_secs(3600));
+    }
 }
 
 /// Connects to a peer over SSH.
