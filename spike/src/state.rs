@@ -113,7 +113,7 @@ impl State {
     pub fn parse(text: &str) -> State {
         let mut map: BTreeMap<String, String> = BTreeMap::new();
         for line in text.lines() {
-            let line = line.trim();
+            let line = line.trim_ascii();
             if line.is_empty() || line.starts_with('#') {
                 continue;
             }
@@ -311,7 +311,7 @@ pub fn save_key(state_path: &Path, key: &str) -> std::io::Result<()> {
 pub fn load_key(state_path: &Path) -> Option<String> {
     std::fs::read_to_string(key_path(state_path))
         .ok()
-        .map(|t| t.trim().to_string())
+        .map(|t| t.trim_ascii().to_string())
         .filter(|t| !t.is_empty())
 }
 

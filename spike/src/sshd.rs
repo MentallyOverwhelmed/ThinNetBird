@@ -7,7 +7,7 @@
 
 use std::io::Write;
 use std::net::TcpStream;
-use std::process::{Command, Stdio};
+use crate::proc::{Command, Stdio};
 
 /// Starts the SSH server on the tunnel interface.
 ///
@@ -39,22 +39,22 @@ pub fn start(iface: &str, disable_auth: bool) -> Result<(), String> {
     if !std::path::Path::new("/etc/ssh/ssh_host_ed25519_key").exists() {
         let _ = Command::new("ssh-keygen")
             .args(["-q", "-t", "ed25519", "-N", "", "-f", "/etc/ssh/ssh_host_ed25519_key"])
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
+            .stdout(Stdio::Null)
+            .stderr(Stdio::Null)
             .status();
     }
 
     let out = Command::new("/usr/sbin/sshd")
         .arg("-f")
         .arg(path)
-        .stdout(Stdio::null())
-        .stderr(Stdio::piped())
+        .stdout(Stdio::Null)
+        .stderr(Stdio::Piped)
         .output()
         .map_err(|e| format!("sshd: {}", e))?;
     if !out.status.success() {
         return Err(format!(
             "sshd did not start: {}",
-            String::from_utf8_lossy(&out.stderr).trim()
+            String::from_utf8_lossy(&out.stderr).trim_ascii()
         ));
     }
     Ok(())
@@ -67,8 +67,8 @@ pub fn stop() {
         .arg("/run/thinnetbird-sshd.conf")
         .arg("-o")
         .arg("PidFile=none")
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
+        .stdout(Stdio::Null)
+        .stderr(Stdio::Null)
         .status();
     let _ = std::fs::remove_file("/run/thinnetbird-sshd.conf");
 }
@@ -83,7 +83,7 @@ fn overlay_address(iface: &str) -> String {
         .output()
     {
         let text = String::from_utf8_lossy(&out.stdout).to_string();
-        for token in text.split_whitespace() {
+        for token in text.split_ascii_whitespace() {
             if token.contains('/')
                 && token
                     .split('/')

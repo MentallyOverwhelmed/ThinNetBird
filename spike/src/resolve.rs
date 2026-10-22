@@ -54,10 +54,8 @@ pub fn resolve(host: &str, port: u16) -> io::Result<Vec<SocketAddr>> {
         }
     }
     if out.is_empty() {
-        return Err(io::Error::new(
-            io::ErrorKind::NotFound,
-            format!("the name {} does not resolve", host),
-        ));
+        eprintln!("the name {} does not resolve", host);
+        return Err(io::Error::new(io::ErrorKind::NotFound, "name does not resolve"));
     }
     Ok(out)
 }
@@ -71,7 +69,7 @@ fn from_hosts(host: &str) -> Vec<IpAddr> {
     let mut out = Vec::new();
     for line in text.lines() {
         let line = line.split('#').next().unwrap_or("");
-        let mut parts = line.split_whitespace();
+        let mut parts = line.split_ascii_whitespace();
         let ip = match parts.next().and_then(|a| a.parse::<IpAddr>().ok()) {
             Some(ip) => ip,
             None => continue,
@@ -100,8 +98,8 @@ impl ResolvConfig {
         let mut search = Vec::new();
         if let Ok(text) = std::fs::read_to_string("/etc/resolv.conf") {
             for line in text.lines() {
-                let line = line.split('#').next().unwrap_or("").trim();
-                let mut parts = line.split_whitespace();
+                let line = line.split('#').next().unwrap_or("").trim_ascii();
+                let mut parts = line.split_ascii_whitespace();
                 match parts.next() {
                     Some("nameserver") => {
                         if let Some(ip) = parts.next().and_then(|a| a.parse::<IpAddr>().ok()) {
@@ -336,9 +334,7 @@ pub fn connect(host: &str, port: u16) -> io::Result<std::net::TcpStream> {
         }
     }
     Err(last.unwrap_or_else(|| {
-        io::Error::new(
-            io::ErrorKind::NotFound,
-            format!("the name {} does not resolve", host),
-        )
+        { eprintln!("the name {} does not resolve", host);
+          io::Error::new(io::ErrorKind::NotFound, "name does not resolve") }
     }))
 }

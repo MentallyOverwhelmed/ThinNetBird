@@ -437,7 +437,7 @@ impl<S: Read + Write> H2Conn<S> {
             }
         }
         if std::env::var("TNB_DEBUG_H2").is_ok() {
-            eprintln!("h2 status: {:?}", resp_headers_debug(&headers, &trailers));
+            eprintln!("h2 status: {}", resp_headers_debug(&headers, &trailers).join(", "));
             eprintln!(
                 "h2 body ({} bytes): {}",
                 body.len(),

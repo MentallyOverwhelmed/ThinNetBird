@@ -6,7 +6,7 @@
 
 use std::io::Write;
 use std::net::Ipv4Addr;
-use std::process::{Command, Stdio};
+use crate::proc::{Command, Stdio};
 
 /// The routes of the network map: the network and the peer that routes it.
 pub type Routes = Vec<(String, String)>;
@@ -84,8 +84,8 @@ pub fn add_route(
             &gateway.to_string(),
         ])
         .args(["metric", &metric.to_string()])
-        .stdout(Stdio::null())
-        .stderr(Stdio::piped())
+        .stdout(Stdio::Null)
+        .stderr(Stdio::Piped)
         .output()
         .map_err(|e| format!("route: {}", e))?;
     if !out.status.success() {
@@ -93,7 +93,7 @@ pub fn add_route(
             "route {} via {}: {}",
             network,
             gateway,
-            String::from_utf8_lossy(&out.stderr).trim()
+            String::from_utf8_lossy(&out.stderr).trim_ascii()
         ));
     }
     Ok(())
@@ -117,15 +117,15 @@ pub fn add_host_route(iface: &str, addr: Ipv4Addr) -> Result<(), String> {
             "scope",
             "link",
         ])
-        .stdout(Stdio::null())
-        .stderr(Stdio::piped())
+        .stdout(Stdio::Null)
+        .stderr(Stdio::Piped)
         .output()
         .map_err(|e| format!("route: {}", e))?;
     if !out.status.success() {
         return Err(format!(
             "route {}: {}",
             addr,
-            String::from_utf8_lossy(&out.stderr).trim()
+            String::from_utf8_lossy(&out.stderr).trim_ascii()
         ));
     }
     Ok(())
@@ -153,8 +153,8 @@ pub fn add_route_to_table(
             "table",
             &table.to_string(),
         ])
-        .stdout(Stdio::null())
-        .stderr(Stdio::piped())
+        .stdout(Stdio::Null)
+        .stderr(Stdio::Piped)
         .output()
         .map_err(|e| format!("route: {}", e))?;
     if !out.status.success() {
@@ -162,7 +162,7 @@ pub fn add_route_to_table(
             "route {} table {}: {}",
             network,
             table,
-            String::from_utf8_lossy(&out.stderr).trim()
+            String::from_utf8_lossy(&out.stderr).trim_ascii()
         ));
     }
     Ok(())
@@ -186,8 +186,8 @@ pub fn remove_rule(mark: u32, table: u32, priority: u32) {
 pub fn flush_table(table: u32) {
     let _ = Command::new("ip")
         .args(["route", "flush", "table", &table.to_string()])
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
+        .stdout(Stdio::Null)
+        .stderr(Stdio::Null)
         .status();
 }
 
@@ -195,8 +195,8 @@ pub fn flush_table(table: u32) {
 pub fn flush_routes(iface: &str) {
     let _ = Command::new("ip")
         .args(["route", "flush", "dev", iface])
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
+        .stdout(Stdio::Null)
+        .stderr(Stdio::Null)
         .status();
 }
 
@@ -244,9 +244,9 @@ pub fn apply_firewall(rules: &[FirewallRule]) -> Result<(), String> {
 
     let mut child = Command::new("nft")
         .args(["-f", "-"])
-        .stdin(Stdio::piped())
-        .stdout(Stdio::null())
-        .stderr(Stdio::piped())
+        .stdin(Stdio::Piped)
+        .stdout(Stdio::Null)
+        .stderr(Stdio::Piped)
         .spawn()
         .map_err(|e| format!("firewall: {}", e))?;
     if let Some(stdin) = child.stdin.as_mut() {
@@ -258,7 +258,7 @@ pub fn apply_firewall(rules: &[FirewallRule]) -> Result<(), String> {
     if !out.status.success() {
         return Err(format!(
             "firewall: {}",
-            String::from_utf8_lossy(&out.stderr).trim()
+            String::from_utf8_lossy(&out.stderr).trim_ascii()
         ));
     }
     Ok(())
@@ -268,7 +268,7 @@ pub fn apply_firewall(rules: &[FirewallRule]) -> Result<(), String> {
 pub fn flush_firewall() {
     let _ = Command::new("nft")
         .args(["delete", "table", "inet", "thinnetbird"])
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
+        .stdout(Stdio::Null)
+        .stderr(Stdio::Null)
         .status();
 }

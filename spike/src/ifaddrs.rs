@@ -60,10 +60,8 @@ pub fn if_index(ifname: &str) -> io::Result<u32> {
     }
     let idx = i32::from_ne_bytes([ifr[16], ifr[17], ifr[18], ifr[19]]);
     if idx <= 0 {
-        return Err(io::Error::new(
-            io::ErrorKind::NotFound,
-            format!("interface {} not found", ifname),
-        ));
+        eprintln!("interface {} not found", ifname);
+        return Err(io::Error::new(io::ErrorKind::NotFound, "interface not found"));
     }
     Ok(idx as u32)
 }
@@ -130,7 +128,7 @@ pub fn set_link_up(ifname: &str, up: bool) -> io::Result<()> {
     if rc < 0 {
         let e = io::Error::last_os_error();
         if std::env::var("TNB_DEBUG_NETLINK").is_ok() {
-            eprintln!("SIOCSIFFLAGS({}) failed: {} (flags=0x{:x})", ifname, e, flags);
+            eprintln!("SIOCSIFFLAGS({}) failed: {} (flags=0x{:02x})", ifname, e, flags);
         }
         return Err(e);
     }

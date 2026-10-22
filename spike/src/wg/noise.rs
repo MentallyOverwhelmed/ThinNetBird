@@ -5,8 +5,6 @@
 //! handshake in userspace, so it is implemented here: the same messages
 //! the module of the kernel sends, with the same derivation of keys.
 
-use blake2::digest::consts::{U16, U32};
-use blake2::digest::{Digest, KeyInit, Mac};
 
 /// The name of the protocol: the first thing the hash is computed with.
 const CONSTRUCTION: &[u8] = b"Noise_IKpsk2_25519_ChaChaPoly_BLAKE2s";
@@ -52,25 +50,14 @@ pub fn initial_chain_key() -> [u8; HASH_SIZE] {
 
 /// The hash of the protocol with the data mixed in.
 pub fn blake2s(data: &[u8]) -> [u8; HASH_SIZE] {
-    let mut h = <blake2::Blake2s<U32> as Digest>::new();
-    blake2::digest::Update::update(&mut h, data);
-    let out = h.finalize();
-    let mut res = [0u8; HASH_SIZE];
-    res.copy_from_slice(&out);
-    res
+    crate::blake2::blake2s256(data)
 }
 
 /// The hash of the protocol with a key, with a size of 128 bits.
 pub fn blake2s128(key: &[u8], data: &[u8]) -> [u8; MAC_SIZE] {
     // The message authentication codes of the protocol are a keyed hash
     // with 128 bits, not a keyed hash of the block.
-    let mut h = <blake2::Blake2sMac<U16> as KeyInit>::new_from_slice(key)
-        .expect("the key of the hash is valid");
-    blake2::digest::Update::update(&mut h, data);
-    let out = h.finalize().into_bytes();
-    let mut res = [0u8; MAC_SIZE];
-    res.copy_from_slice(&out[..MAC_SIZE]);
-    res
+    crate::blake2::blake2s128_mac(key, data)
 }
 
 /// The keyed hash of the protocol, the base of the key derivation.

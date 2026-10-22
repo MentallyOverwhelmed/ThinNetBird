@@ -79,7 +79,7 @@ impl IceRunner {
 
         let read_socket = socket.try_clone()?;
         let events = tx.clone();
-        std::thread::spawn(move || {
+        crate::thread::spawn(move || {
             let mut buf = [0u8; 2048];
             loop {
                 match read_socket.recv_from(&mut buf) {
@@ -279,7 +279,7 @@ impl IceRunner {
         let resp = stun::binding_success(&msg.tx_id, from, &mirror, &self.creds.pwd);
         if std::env::var("TNB_DEBUG_STUN").is_ok() {
             eprintln!(
-                "  answering check: username={:?} our_pwd={} remote_pwd={} resp={}",
+                "  answering check: username={} our_pwd={} remote_pwd={} resp={}",
                 username,
                 self.creds.pwd,
                 self.sessions

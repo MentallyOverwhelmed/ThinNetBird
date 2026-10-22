@@ -236,7 +236,19 @@ impl MgmtClient {
             .key
             .open(&self.server_key, &env.body)
             .ok_or("could not decrypt the SyncResponse")?;
-        pb::SyncResponse::decode(plain.as_slice()).map_err(|e| e.to_string())
+        let resp = pb::SyncResponse::decode(plain.as_slice()).map_err(|e| e.to_string())?;
+        if std::env::var("TNB_DEBUG_SYNC").is_ok() {
+            eprintln!(
+                "la respuesta del sync: el mapa {} con {} peers, el sobre {}",
+                resp.network_map.is_some(),
+                resp.network_map
+                    .as_ref()
+                    .map(|m| m.remote_peers.len())
+                    .unwrap_or(0),
+                false,
+            );
+        }
+        Ok(resp)
     }
 
     /// Extra headers (session token).
@@ -268,7 +280,7 @@ impl MgmtClient {
             let text = std::fs::read_to_string(&name)
                 .ok()
                 .unwrap_or_else(|| name.clone());
-            let text = text.trim().to_string();
+            let text = text.trim_ascii().to_string();
             if !text.is_empty() {
                 if let Some(bytes) = base64_decode(&text) {
                     if bytes.len() == 32 {
@@ -292,7 +304,7 @@ impl MgmtClient {
 /// Kernel version string (best effort).
 fn kernel_version() -> String {
     std::fs::read_to_string("/proc/sys/kernel/osrelease")
-        .map(|s| s.trim().to_string())
+        .map(|s| s.trim_ascii().to_string())
         .unwrap_or_default()
 }
 

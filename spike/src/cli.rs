@@ -510,13 +510,13 @@ pub fn print_status(state: &State, detail: bool) {
     }
 
     println!(
-        "{:<24} {:<40} {:<12} {:<12}",
+        "{} {} {} {}",
         "Peer Name", "IP(s)", "Connection", "Status"
     );
     for p in &state.peers {
         let ips = p.ips.join(", ");
         println!(
-            "{:<24} {:<40} {:<12} {:<12}",
+            "{} {} {} {}",
             p.name,
             ips,
             if p.connection.is_empty() { "N/A" } else { &p.connection },
@@ -612,12 +612,12 @@ pub fn print_status_yaml(state: &State) {
 /// Prints the peers of the state as a table.
 pub fn print_peers(state: &State) {
     println!(
-        "{:<24} {:<40} {:<12} {:<10}",
+        "{} {} {} {}",
         "Peer Name", "IP(s)", "Connection", "Status"
     );
     for p in &state.peers {
         println!(
-            "{:<24} {:<40} {:<12} {:<10}",
+            "{} {} {} {}",
             p.name,
             p.ips.join(", "),
             if p.connection.is_empty() { "N/A" } else { &p.connection },

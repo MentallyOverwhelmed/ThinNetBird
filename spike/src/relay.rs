@@ -262,7 +262,7 @@ impl Relay {
         let auth = auth_message(&peer_id, token);
         if std::env::var("TNB_DEBUG_RELAY").is_ok() {
             eprintln!(
-                "  relay auth: version {} type {} peer_id {} token_len {} payload {:?}",
+                "  relay auth: version {} type {} peer_id {} token_len {} payload {}",
                 PROTOCOL_VERSION,
                 msg::AUTH,
                 String::from_utf8_lossy(&peer_id[..8]),

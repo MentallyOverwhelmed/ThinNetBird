@@ -21,11 +21,27 @@ const DNS_PORT: u16 = 53;
 /// The time that a query waits for the answer of the server.
 const TIMEOUT: Duration = Duration::from_secs(5);
 
+/// A group of name servers, with the domains whose queries go to them.
+///
+/// The network tells which names are in its own domain (the ones of the
+/// peers) and which servers answer them: the queries of those names do
+/// not go to the resolver of the internet.
+#[derive(Clone)]
+pub struct Group {
+    /// The domains, with the dot at the front (".netbird.selfhosted").
+    pub domains: Vec<String>,
+    /// The servers of the group.
+    pub servers: Vec<SocketAddr>,
+}
+
 /// The resolver of the DNS.
 pub struct Resolver {
     /// The socket that listens in the address of the peer of the overlay.
     socket: UdpSocket,
-    /// The servers of the network, to where the queries go.
+    /// The groups of servers of the network, with their domains.
+    groups: Vec<Group>,
+    /// The servers of the network, to where the queries that do not match
+    /// any domain go.
     upstreams: Vec<SocketAddr>,
     /// The transactions that are waiting, by the id of the query.
     pending: Arc<Mutex<HashMap<[u8; 2], Vec<u8>>>>,
@@ -67,16 +83,28 @@ impl Resolver {
         upstreams: Vec<SocketAddr>,
         stop: Arc<AtomicBool>,
     ) -> io::Result<Arc<Resolver>> {
+        Self::start_with_groups(local, port, Vec::new(), upstreams, stop)
+    }
+
+    /// The same, with the groups of servers and their domains.
+    pub fn start_with_groups(
+        local: Ipv4Addr,
+        port: u16,
+        groups: Vec<Group>,
+        upstreams: Vec<SocketAddr>,
+        stop: Arc<AtomicBool>,
+    ) -> io::Result<Arc<Resolver>> {
         let socket = UdpSocket::bind(SocketAddr::new(IpAddr::V4(local), port))?;
         socket.set_read_timeout(Some(Duration::from_millis(500)))?;
         let resolver = Arc::new(Resolver {
             socket,
+            groups,
             upstreams,
             pending: Arc::new(Mutex::new(HashMap::new())),
             stop,
         });
         let worker = Arc::clone(&resolver);
-        std::thread::spawn(move || worker.run());
+        crate::thread::spawn(move || worker.run());
         Ok(resolver)
     }
 
@@ -101,9 +129,9 @@ impl Resolver {
             }
             let query = buf[..n].to_vec();
             let id: [u8; 2] = [query[0], query[1]];
-            // The query goes to the servers of the network, and the answer
-            // comes back to the one that asked.
-            let upstreams = self.upstreams.clone();
+            // The query goes to the servers of the group of its domain,
+            // and the answer comes back to the one that asked.
+            let upstreams = self.servers_for(&query);
             let pending = Arc::clone(&self.pending);
             let socket = match self.socket.try_clone() {
                 Ok(s) => s,
@@ -111,13 +139,67 @@ impl Resolver {
             };
             let client = from;
             pending.lock().unwrap().insert(id, vec![]);
-            std::thread::spawn(move || {
+            crate::thread::spawn(move || {
                 if let Some(answer) = forward(&socket, &query, &upstreams, client, id) {
                     let _ = socket.send_to(&answer, client);
                 }
                 pending.lock().unwrap().remove(&id);
             });
         }
+    }
+}
+
+/// The servers that answer the query.
+///
+/// The names of the domain of the network (the ones of the peers) go to
+/// the servers of their group; the rest go to the servers of the network.
+impl Resolver {
+    fn servers_for(&self, query: &[u8]) -> Vec<SocketAddr> {
+        if let Some(name) = qname(query) {
+            for g in &self.groups {
+                if g.servers.is_empty() {
+                    continue;
+                }
+                for d in &g.domains {
+                    let d = d.trim_start_matches('.');
+                    if name == d || name.ends_with(&format!(".{}", d)) {
+                        return g.servers.clone();
+                    }
+                }
+            }
+        }
+        self.upstreams.clone()
+    }
+}
+
+/// The name that the query asks for.
+///
+/// The name is in the message of the DNS, starting in the byte 12, with
+/// the labels separated by dots and the end in a zero.
+fn qname(query: &[u8]) -> Option<String> {
+    if query.len() < 13 {
+        return None;
+    }
+    let mut name = String::new();
+    let mut i = 12;
+    while i < query.len() {
+        let len = query[i] as usize;
+        if len == 0 {
+            break;
+        }
+        if len > 63 || i + 1 + len > query.len() {
+            return None;
+        }
+        if !name.is_empty() {
+            name.push('.');
+        }
+        name.push_str(&String::from_utf8_lossy(&query[i + 1..i + 1 + len]));
+        i += 1 + len;
+    }
+    if name.is_empty() {
+        None
+    } else {
+        Some(name)
     }
 }
 
@@ -177,7 +259,7 @@ mod tests {
         // The server of the network: it answers with a fixed message.
         let upstream = UdpSocket::bind(std::net::SocketAddr::from(([127, 0, 0, 1], 0))).unwrap();
         let upstream_addr = upstream.local_addr().unwrap();
-        std::thread::spawn(move || {
+        crate::thread::spawn(move || {
             let mut buf = [0u8; 1024];
             if let Ok((n, from)) = upstream.recv_from(&mut buf) {
                 let mut answer = buf[..n].to_vec();
@@ -214,6 +296,47 @@ mod tests {
         assert_eq!(&answer[..2], &[0x12, 0x34]);
         assert!(n >= 12);
     }
+    /// Las consultas del dominio de la red van a los servidores de su
+    /// grupo, y las demas a los del grupo principal.
+    #[test]
+    fn the_queries_of_the_domain_go_to_their_group() {
+            // La consulta de "peer.netbird.selfhosted".
+            let mut query = vec![0xab, 0xcd, 0x01, 0x00, 0, 1, 0, 0, 0, 0, 0, 0];
+            for label in ["peer", "netbird", "selfhosted"] {
+                query.push(label.len() as u8);
+                query.extend_from_slice(label.as_bytes());
+            }
+            query.push(0);
+            query.extend_from_slice(&[0, 1, 0, 1]);
+
+            let group_server: SocketAddr = "127.0.0.2:53".parse().unwrap();
+            let main_server: SocketAddr = "127.0.0.3:53".parse().unwrap();
+            let resolver = Resolver {
+                socket: UdpSocket::bind("127.0.0.1:0").unwrap(),
+                groups: vec![Group {
+                    domains: vec![".netbird.selfhosted".to_string()],
+                    servers: vec![group_server],
+                }],
+                upstreams: vec![main_server],
+                pending: Arc::new(Mutex::new(HashMap::new())),
+                stop: Arc::new(AtomicBool::new(false)),
+            };
+
+            // La consulta del dominio de la red va a su grupo.
+            assert_eq!(
+                resolver.servers_for(&query),
+                vec![group_server],
+                "the query of the domain goes to its group"
+            );
+
+            // La de otro nombre va al grupo principal.
+            let mut other = vec![0xab, 0xcd, 0x01, 0x00, 0, 1, 0, 0, 0, 0, 0, 0];
+            other.push(7);
+            other.extend_from_slice(b"example");
+            other.push(0);
+            other.extend_from_slice(&[0, 1, 0, 1]);
+            assert_eq!(resolver.servers_for(&other), vec![main_server]);
+        }
 }
 
 /// The `resolv.conf` of the host, with the resolver of the client.
