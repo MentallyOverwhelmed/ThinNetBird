@@ -79,7 +79,7 @@ pub fn set_mtu(ifname: &str, mtu: u16) -> io::Result<()> {
     let rc = unsafe {
         libc::ioctl(
             sock,
-            SIOCSIFMTU,
+            SIOCSIFMTU as _,
             ifr.as_ptr() as *const c_void,
         )
     };

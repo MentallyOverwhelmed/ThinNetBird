@@ -1,6 +1,6 @@
 [package]
 name = "thinnetbird-spike"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2021"
 publish = false
 
@@ -23,6 +23,8 @@ x25519-dalek = { version = "2", default-features = false, features = ["alloc", "
 libc = "0.2"
 ring = "0.17"
 generic-array = "0.14"
+chacha20poly1305 = { version = "0.10", default-features = false }
+blake2 = { version = "0.10", default-features = false }
 
 [build-dependencies]
 prost-build = "0.13"
