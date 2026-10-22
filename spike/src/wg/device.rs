@@ -52,6 +52,8 @@ pub struct Peer {
     pub keepalive: bool,
     /// The index of the message of this side.
     pub index: u32,
+    /// The pre-shared key of the peer, the one of Rosenpass.
+    pub preshared_key: Option<[u8; 32]>,
 }
 
 impl Peer {
@@ -72,7 +74,13 @@ impl Peer {
             last_used: Instant::now(),
             keepalive: false,
             index: 0,
+            preshared_key: None,
         }
+    }
+
+    /// Sets the pre-shared key of the peer, the one of Rosenpass.
+    pub fn set_preshared_key(&mut self, key: Option<[u8; 32]>) {
+        self.preshared_key = key;
     }
 
     /// Whether the tunnel of the peer is ready.
@@ -349,8 +357,14 @@ impl Device {
         let ss = noise::shared_secret(&ephemeral_private, &peer_public)?;
         let _ = hs.mix_key(&ss);
 
-        // The key of the pre-shared key, which is empty.
-        let (chain_key, tau, key) = noise::kdf3(&hs.chain_key, &[0u8; 32]);
+        // The pre-shared key of Rosenpass: the peer that answers mixes it
+        // in the handshake, and the one that starts does not.
+        let psk = self
+            .peers
+            .get(&peer_public)
+            .and_then(|p| p.preshared_key)
+            .unwrap_or([0u8; 32]);
+        let (chain_key, tau, key) = noise::kdf3(&hs.chain_key, &psk);
         hs.chain_key = chain_key;
         hs.mix_hash(&tau);
 

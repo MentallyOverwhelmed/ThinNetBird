@@ -63,13 +63,23 @@ impl Cli {
                     Some((k, v)) => (k.to_string(), v.to_string()),
                     None => (short.to_string(), String::new()),
                 };
+                let mut v = v;
                 if v.is_empty() && i + 1 < argv.len() && !argv[i + 1].starts_with('-') {
-                    flags.insert(k, argv[i + 1].clone());
+                    v = argv[i + 1].clone();
                     i += 2;
-                    continue;
+                } else {
+                    i += 1;
                 }
-                flags.insert(k, v);
-                i += 1;
+                // The short names are the ones of the official client.
+                let name = match k.as_str() {
+                    "m" => "management-url",
+                    "k" => "setup-key",
+                    "n" => "hostname",
+                    "l" => "log-level",
+                    "s" => "service",
+                    _ => k.as_str(),
+                };
+                flags.insert(name.to_string(), v);
                 continue;
             }
             positional.push(a.clone());

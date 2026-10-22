@@ -22,7 +22,6 @@
 use std::io::{Read, Write};
 use std::net::{TcpStream, UdpSocket};
 use std::sync::mpsc::Sender;
-use std::sync::Arc;
 use std::time::Duration;
 
 use crate::nacl::PeerKey;
@@ -70,10 +69,11 @@ pub fn hash_peer_id(public_key: &str) -> [u8; PEER_ID_SIZE] {
     // The hash is SHA-256 of the public key. The client has no SHA-256
     // implementation of its own, but the TLS stack brings one: the HMAC of
     // ring computes SHA-256 as well.
-    let digest = ring::digest::digest(&ring::digest::SHA256, public_key.as_bytes());
+    use sha2::Digest as _;
+    let digest = sha2::Sha256::digest(public_key.as_bytes());
     let mut out = [0u8; PEER_ID_SIZE];
     out[..4].copy_from_slice(b"sha-");
-    out[4..].copy_from_slice(digest.as_ref());
+    out[4..].copy_from_slice(&digest);
     out
 }
 
@@ -122,7 +122,7 @@ pub enum Socket {
     /// Plain WebSocket, without TLS.
     Plain(TcpStream),
     /// WebSocket over TLS.
-    Tls(Box<rustls::StreamOwned<rustls::ClientConnection, TcpStream>>),
+    Tls(Box<crate::tls::TlsStream>),
 }
 
 impl Socket {
@@ -130,7 +130,7 @@ impl Socket {
     fn set_read_timeout(&mut self, timeout: Option<Duration>) -> std::io::Result<()> {
         match self {
             Socket::Plain(s) => s.set_read_timeout(timeout),
-            Socket::Tls(s) => s.sock.set_read_timeout(timeout),
+            Socket::Tls(s) => s.set_read_timeout(timeout),
         }
     }
 
@@ -213,9 +213,7 @@ impl Relay {
             Socket::Plain(sock)
         } else {
             // TLS: the "rels://" scheme.
-            let cfg = crate::tls::client_config_http1()
-                .map_err(|e| format!("relay tls config: {}", e))?;
-            let tls = crate::tls::connect_http1(host, port, &Arc::new(cfg))
+            let tls = crate::tls::connect(host, port, "http/1.1")
                 .map_err(|e| format!("relay tls {}: {}", url, e))?;
             Socket::Tls(Box::new(tls))
         };

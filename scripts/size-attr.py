@@ -13,27 +13,24 @@ from collections import defaultdict
 # that appears in the name of the symbol is the owner of the symbol.
 CRATES = [
     ("thinnetbird_spike", "thinnetbird"),
-    ("rustls", "rustls"),
-    ("webpki", "rustls-webpki"),
-    ("ring_core", "ring"),
     ("curve25519_dalek", "curve25519-dalek"),
-    ("salsa20", "crypto_secretbox"),
-    ("crypto_secretbox", "crypto_secretbox"),
-    ("poly1305", "crypto_secretbox"),
+    ("x25519_dalek", "x25519-dalek"),
+    ("salsa20", "salsa20"),
+    ("poly1305", "poly1305"),
+    ("chacha20poly1305", "chacha20poly1305"),
+    ("blake2", "blake2"),
+    ("sha1", "sha1"),
+    ("sha2", "sha2"),
+    ("hmac", "hmac"),
+    ("hkdf", "hkdf"),
     ("prost_types", "prost"),
     ("prost", "prost"),
-    ("rustls_pki_types", "rustls-pki-types"),
-    ("rustls_native_certs", "rustls-native-certs"),
-    ("x25519_dalek", "x25519-dalek"),
     ("generic_array", "generic-array"),
     ("libc", "libc"),
 ]
 
 # The symbols of the C libraries and of the runtime.
 RUNTIME = [
-    (re.compile(r"^ring_core"), "ring"),
-    (re.compile(r"^sha256|^sha512|^chacha|^poly1305|^x25519|^hkdf|^aes|^ghash"),
-     "ring-crypto"),
     (re.compile(r"^mbedtls_|^mbedtls"), "mbedtls"),
     (re.compile(r"^__|^_ITM|^_init|^_fini|^_start|^_GLOBAL"), "runtime"),
     (re.compile(r"^_ZN4core|^_RNv.*3core"), "core"),

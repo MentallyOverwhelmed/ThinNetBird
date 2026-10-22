@@ -12,7 +12,6 @@
 
 use std::collections::HashMap;
 use std::io::{self, Read, Write};
-use std::net::TcpStream;
 
 use crate::hpack::Decoder;
 
@@ -574,4 +573,4 @@ pub fn first_message(body: &[u8]) -> Option<&[u8]> {
 }
 
 /// TLS + HTTP/2 connection to the management server.
-pub type MgmtConn = H2Conn<rustls::StreamOwned<rustls::ClientConnection, TcpStream>>;
+pub type MgmtConn = H2Conn<crate::tls::TlsStream>;

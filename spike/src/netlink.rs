@@ -91,6 +91,8 @@ pub struct Layout {
     pub peer_endpoint: u16,
     pub peer_keepalive: u16,
     pub peer_allowed_ip: u16,
+    /// The pre-shared key of the peer, the same number in every module.
+    pub peer_preshared_key: u16,
     /// The peer flags attribute, zero when the module has none.
     pub peer_flags: u16,
     /// The fwmark attribute of the device, zero when the module has none.
@@ -110,6 +112,7 @@ impl Layout {
         peer_endpoint: 4,
         peer_keepalive: 5,
         peer_allowed_ip: 9,
+        peer_preshared_key: 2,
         peer_flags: 10,
         fwmark: 7,
     };
@@ -126,6 +129,7 @@ impl Layout {
         peer_endpoint: 3,
         peer_keepalive: 4,
         peer_allowed_ip: 5,
+        peer_preshared_key: 2,
         peer_flags: 6,
         fwmark: 4,
     };
@@ -155,6 +159,7 @@ impl Layout {
                                 peer_endpoint: peer.1,
                                 peer_keepalive: peer.2,
                                 peer_allowed_ip: peer.3,
+                                peer_preshared_key: 2,
                                 peer_flags: flags,
                                 fwmark,
                             });
@@ -734,6 +739,7 @@ pub fn detect_layout(
 ) -> io::Result<Layout> {
     let probe_key = [7u8; 32];
     let probe = Peer {
+        preshared_key: None,
         public_key: probe_key,
         allowed_ips: vec![AllowedIp::host(IpAddr::V4(std::net::Ipv4Addr::new(
             10, 99, 99, 99,
@@ -791,6 +797,7 @@ pub fn detect_layout(
             layout,
             ifname,
             &[Peer {
+                preshared_key: None,
                 public_key: probe_key,
                 allowed_ips: Vec::new(),
                 endpoint: None,
@@ -902,6 +909,8 @@ pub struct Peer {
     pub allowed_ips: Vec<AllowedIp>,
     pub endpoint: Option<SocketAddr>,
     pub keepalive: u16,
+    /// The pre-shared key of the peer, the one of Rosenpass.
+    pub preshared_key: Option<[u8; 32]>,
 }
 
 /// Configures the peers of the interface.
@@ -924,6 +933,11 @@ pub fn set_peers(layout: Layout, ifname: &str, peers: &[Peer]) -> io::Result<()>
                     layout.peer_keepalive,
                     &p.keepalive.to_le_bytes(),
                 ));
+            }
+            // The pre-shared key of Rosenpass: without it the handshake of
+            // the kernel does not match the one of the peer.
+            if let Some(psk) = p.preshared_key {
+                one.extend_from_slice(&nlattr(layout.peer_preshared_key, &psk));
             }
             if layout.peer_flags != 0 {
                 // FLAGS: REPLACE_ALLOWEDIPS

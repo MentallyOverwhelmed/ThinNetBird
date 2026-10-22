@@ -34,9 +34,7 @@ impl MgmtClient {
     /// needs its original key, because the setup key is single use and the
     /// management server refuses to add the same key twice.
     pub fn connect(host: &str, port: u16, key: PeerKey) -> Result<Self, String> {
-        let cfg = tls::client_config().map_err(|e| e.to_string())?;
-        let cfg = std::sync::Arc::new(cfg);
-        let stream = tls::connect(host, port, &cfg).map_err(|e| format!("tls: {}", e))?;
+        let stream = tls::connect(host, port, "h2").map_err(|e| format!("tls: {}", e))?;
         let conn = H2Conn::new(stream).start().map_err(|e| format!("h2: {}", e))?;
 
         let mut me = Self {

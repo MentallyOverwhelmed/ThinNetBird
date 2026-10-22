@@ -276,28 +276,13 @@ pub fn open(
 
 /// The public key of a private one, with the clamping of the curve.
 pub fn public_key(private: &[u8; 32]) -> [u8; 32] {
-    let mut clamped = *private;
-    clamped[0] &= 248;
-    clamped[31] = (clamped[31] & 127) | 64;
-    let secret = x25519_dalek::StaticSecret::from(clamped);
-    let public = x25519_dalek::PublicKey::from(&secret);
-    public.to_bytes()
+    // The clamping of RFC 7748 is inside the library of C.
+    crate::x25519::public_key(private).unwrap_or([0u8; 32])
 }
 
 /// The shared secret of a private key and a public one.
 pub fn shared_secret(private: &[u8; 32], public: &[u8; 32]) -> Option<[u8; 32]> {
-    let mut clamped = *private;
-    clamped[0] &= 248;
-    clamped[31] = (clamped[31] & 127) | 64;
-    let secret = x25519_dalek::StaticSecret::from(clamped);
-    let public = x25519_dalek::PublicKey::from(*public);
-    let shared = secret.diffie_hellman(&public);
-    let bytes = shared.as_bytes();
-    if bytes.iter().all(|b| *b == 0) {
-        // The point is not on the curve.
-        return None;
-    }
-    Some(*bytes)
+    crate::x25519::shared_secret(private, public)
 }
 
 /// The size of the public key.

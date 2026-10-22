@@ -82,6 +82,13 @@ pub struct Client {
     pub options: Options,
     /// The public key of this peer.
     pub public_key: String,
+    /// The state of Rosenpass, the pre-shared key of the peers.
+    pub rosenpass: crate::rosenpass::Rosenpass,
+    /// The peers that speak Rosenpass, by public key.
+    ///
+    /// A peer that does not speak it has no pre-shared key, and the
+    /// handshake of WireGuard does not use one in any of the two ends.
+    pub peer_rosenpass: HashMap<String, bool>,
 }
 
 /// Options of the connection, taken from the command line.
@@ -370,6 +377,7 @@ pub fn up(
                     allowed_ips: allowed,
                     endpoint: None,
                     keepalive: 25,
+                    preshared_key: None,
                 }],
             );
         }
@@ -517,6 +525,8 @@ pub fn up(
         pending_stun: None,
         options: opts.clone(),
         public_key,
+        rosenpass: crate::rosenpass::Rosenpass::generate(),
+        peer_rosenpass: HashMap::new(),
     })
 }
 
@@ -987,7 +997,7 @@ impl Client {
                 net_bird_version: "0.81.2".to_string(),
                 mode: Some(sigpb::Mode { direct: Some(true) }),
                 features_supported: vec![],
-                rosenpass_config: None,
+                rosenpass_config: Some(self.rosenpass_config()),
                 relay_server_address: self.relay_urls.first().cloned(),
                 relay_server_ip: self.public_ip(),
             };
@@ -1202,6 +1212,29 @@ impl Client {
         eprintln!("  exit node: {} via {}", peer, gateway);
     }
 
+    /// The config of Rosenpass of this client, for the signal server.
+    ///
+    /// The address is empty: the exchange of Rosenpass is not here, and
+    /// the peer falls back to the key of seed, which is the same in the
+    /// two ends.
+    fn rosenpass_config(&self) -> sigpb::RosenpassConfig {
+        sigpb::RosenpassConfig {
+            rosenpass_pub_key: self.rosenpass.public_key.to_vec(),
+            rosenpass_server_addr: String::new(),
+        }
+    }
+
+    /// The pre-shared key of a peer, the one of Rosenpass.
+    fn peer_preshared_key(&self, peer: &str) -> Option<[u8; 32]> {
+        let remote = self
+            .peer_rosenpass
+            .get(peer)
+            .copied()
+            .unwrap_or(false);
+        self.rosenpass
+            .preshared_key(&self.public_key, peer, remote)
+    }
+
     /// Configures the endpoint of a peer in the kernel interface.
     fn configure_peer(&mut self, peer: &str) {
         let (pubkey, allowed, endpoint, fqdn) = {
@@ -1246,9 +1279,10 @@ impl Client {
             .iter()
             .map(|a| (a.addr, a.prefix))
             .collect();
+        let psk = self.peer_preshared_key(peer);
         if let Err(e) =
             self.tunnel
-                .set_peer(&pubkey, &ips, Some(endpoint), 25)
+                .set_peer(&pubkey, &ips, Some(endpoint), 25, psk)
         {
             eprintln!("  set_peers({}) failed: {}", fqdn, e);
         } else if std::env::var("TNB_DEBUG_STUN").is_ok() {
@@ -1376,6 +1410,7 @@ impl Client {
                 allowed_ips: allowed,
                 endpoint: Some(endpoint),
                 keepalive: 25,
+                preshared_key: None,
             }],
         )
         .map_err(|e| format!("relay peer {}: {}", peer, e))?;
@@ -1458,6 +1493,18 @@ fn free_udp_port() -> Result<u16, String> {
     Err("no free UDP port found".into())
 }
 
+/// Whether a message of the signal server comes from a peer that speaks
+/// Rosenpass.
+///
+/// A peer that does not speak it has no pre-shared key, and the handshake
+/// of WireGuard does not use one in any of the two ends.
+fn speaks_rosenpass(body: &sigpb::Body) -> bool {
+    match &body.rosenpass_config {
+        Some(cfg) => !cfg.rosenpass_pub_key.is_empty(),
+        None => false,
+    }
+}
+
 /// Handles an incoming signal message.
 fn handle_signal_message(client: &mut Client, from: &str, body: &sigpb::Body) {
     let r#type = body.r#type;
@@ -1476,6 +1523,9 @@ fn handle_signal_message(client: &mut Client, from: &str, body: &sigpb::Body) {
                     client.session_id = sid.clone();
                 }
                 client
+                    .peer_rosenpass
+                    .insert(from.to_string(), speaks_rosenpass(body));
+                client
                     .ice
                     .add_session(from, creds, body.session_id.clone(), body.wg_listen_port as u16);
                 // Answer with our credentials.
@@ -1488,7 +1538,7 @@ fn handle_signal_message(client: &mut Client, from: &str, body: &sigpb::Body) {
                     net_bird_version: "0.81.2".to_string(),
                     mode: Some(sigpb::Mode { direct: Some(true) }),
                     features_supported: vec![],
-                    rosenpass_config: None,
+                    rosenpass_config: Some(client.rosenpass_config()),
                     relay_server_address: client.relay_urls.first().cloned(),
                     relay_server_ip: client.public_ip(),
                 };
@@ -1508,6 +1558,9 @@ fn handle_signal_message(client: &mut Client, from: &str, body: &sigpb::Body) {
                 if let Some(sid) = &body.session_id {
                     client.session_id = sid.clone();
                 }
+                client
+                    .peer_rosenpass
+                    .insert(from.to_string(), speaks_rosenpass(body));
                 client
                     .ice
                     .add_session(from, creds, body.session_id.clone(), body.wg_listen_port as u16);

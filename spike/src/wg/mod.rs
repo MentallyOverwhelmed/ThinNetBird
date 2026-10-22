@@ -69,6 +69,7 @@ impl Tunnel {
         allowed: &[AllowedIp],
         endpoint: Option<SocketAddr>,
         keepalive: u16,
+        preshared_key: Option<[u8; 32]>,
     ) -> Result<(), String> {
         match self {
             Tunnel::Kernel {
@@ -91,6 +92,7 @@ impl Tunnel {
                         allowed_ips: ips,
                         endpoint,
                         keepalive,
+                        preshared_key,
                     }],
                 )
                 .map_err(|e| format!("set_peers: {}", e))
@@ -100,6 +102,7 @@ impl Tunnel {
                 peer.allowed_ips = allowed.to_vec();
                 peer.endpoint = endpoint;
                 peer.keepalive = keepalive > 0;
+                peer.preshared_key = preshared_key;
                 Ok(())
             }
         }
