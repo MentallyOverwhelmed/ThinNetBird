@@ -15,6 +15,7 @@ use std::time::{Duration, Instant};
 use crate::conn::{IceEvent, IceRunner};
 use crate::ice::{self, Candidate, CandidateType};
 use crate::mgmt::MgmtClient;
+use crate::pb;
 use crate::netlink;
 use crate::signal::SignalClient;
 use crate::sigpb;
@@ -33,7 +34,11 @@ pub struct PeerInfo {
 
 /// The client state.
 pub struct Client {
-    pub mgmt: MgmtClient,
+    /// The key of the peer: the connection with the management server
+    /// lives in the thread that reads the updates of the network map.
+    pub mgmt_key: crate::nacl::PeerKey,
+    /// The updates of the network map that the management server sends.
+    pub sync_events: Receiver<pb::SyncResponse>,
     pub signal: SignalClient,
     pub ice: IceRunner,
     pub iface: String,
@@ -93,6 +98,37 @@ pub struct Client {
     /// A peer that does not speak it has no pre-shared key, and the
     /// handshake of WireGuard does not use one in any of the two ends.
     pub peer_rosenpass: HashMap<String, bool>,
+}
+
+/// Tells which peers of the map are new and which ones are gone.
+///
+/// The state of the peers that stay (the address, the last handshake) is
+/// kept: only the list of the allowed IPs and the name are updated.
+pub fn merge_peers(old: &mut Vec<PeerInfo>, fresh: &[PeerInfo]) -> (Vec<String>, Vec<String>) {
+    let mut added = Vec::new();
+    for p in fresh {
+        match old.iter_mut().find(|k| k.wg_pubkey == p.wg_pubkey) {
+            Some(k) => {
+                k.allowed_ips = p.allowed_ips.clone();
+                k.fqdn = p.fqdn.clone();
+            }
+            None => {
+                added.push(p.wg_pubkey.clone());
+                let mut k = p.clone();
+                k.endpoint = None;
+                k.connected = false;
+                k.last_handshake = None;
+                old.push(k);
+            }
+        }
+    }
+    let gone: Vec<String> = old
+        .iter()
+        .filter(|k| !fresh.iter().any(|n| n.wg_pubkey == k.wg_pubkey))
+        .map(|k| k.wg_pubkey.clone())
+        .collect();
+    old.retain(|k| fresh.iter().any(|n| n.wg_pubkey == k.wg_pubkey));
+    (added, gone)
 }
 
 /// Options of the connection, taken from the command line.
@@ -218,8 +254,41 @@ pub fn up(
         algo
     };
 
-    let sync = mgmt.sync()?;
+    let (sync, sync_stream) = mgmt.sync_stream()?;
     let nm = sync.network_map.clone().unwrap_or_default();
+
+    // The stream of the management server stays open: it sends the
+    // updates of the map of the network, that is, the peers that come
+    // and the peers that go. A thread reads them and the main loop
+    // applies them.
+    let mgmt_key = mgmt.key().clone();
+    let priv_key = mgmt_key.private_bytes();
+    let (sync_tx, sync_rx) = std::sync::mpsc::channel::<pb::SyncResponse>();
+    std::thread::spawn(move || {
+        let mut mgmt = mgmt;
+        loop {
+            match mgmt.sync_next(sync_stream) {
+                Ok(Some(resp)) => {
+                    if std::env::var("TNB_DEBUG_SYNC").is_ok() {
+                        let n = resp
+                            .network_map
+                            .as_ref()
+                            .map(|m| m.remote_peers.len())
+                            .unwrap_or(0);
+                        eprintln!("the map of the network was updated: {} peers", n);
+                    }
+                    if sync_tx.send(resp).is_err() {
+                        break;
+                    }
+                }
+                Ok(None) => break,
+                Err(e) => {
+                    eprintln!("the stream of the management server ended: {}", e);
+                    break;
+                }
+            }
+        }
+    });
 
     let mut peers: Vec<PeerInfo> = nm
         .remote_peers
@@ -288,7 +357,7 @@ pub fn up(
     };
     // The netlink layout depends on the kernel module: the current ones use
     // YNL and the old ones generic netlink with the legacy attributes.
-    let priv_key = mgmt.key().private_bytes();
+    let priv_key = priv_key;
     if let Err(e) = netlink::delete_interface(iface) {
         eprintln!("delete_interface({}): {}", iface, e);
     }
@@ -456,7 +525,7 @@ pub fn up(
     // The relay server is used when the peers cannot reach each other
     // directly, so the connection is only opened when it is needed.
     let (relay, relay_events) = if opts.relay {
-        match connect_relay_to(&relay_urls, &relay_token, &mgmt.key()) {
+        match connect_relay_to(&relay_urls, &relay_token, &mgmt_key) {
             Ok(h) => (Some(h.0), Some(h.1)),
             Err(e) => {
                 eprintln!("  relay: {}", e);
@@ -470,7 +539,7 @@ pub fn up(
     // Signal channel (sending) with the same identity as the management one.
     // The receiving side uses a separate connection: the signal server refuses
     // a second registration of the same peer id.
-    let signal = SignalClient::connect_sender(&signal_host, signal_port, mgmt.key().clone())?;
+    let signal = SignalClient::connect_sender(&signal_host, signal_port, mgmt_key.clone())?;
 
     // ICE runner: the socket is shared with the WireGuard traffic.
     let creds = IceCredentials::generate();
@@ -536,9 +605,10 @@ pub fn up(
         }
     };
 
-    let public_key = mgmt.key().public_base64();
+    let public_key = mgmt_key.public_base64();
     Ok(Client {
-        mgmt,
+        mgmt_key,
+        sync_events: sync_rx,
         signal,
         ice,
         iface: iface.to_string(),
@@ -774,6 +844,12 @@ pub fn run(
                     eprintln!("signal error: {}", e);
                 }
             }
+        }
+
+        // The updates of the map of the network: the peers that come and
+        // the peers that go.
+        while let Ok(resp) = client.sync_events.try_recv() {
+            client.apply_map_update(resp);
         }
 
         // Process the ICE socket events.
@@ -1155,6 +1231,96 @@ impl Client {
         self.install_exit_node(peer);
     }
 
+    /// Applies an update of the map of the network.
+    ///
+    /// The management server sends in the stream of the sync the peers
+    /// that come and the peers that go. The new ones are added to the
+    /// tunnel, their addresses go through it, and the ones that go are
+    /// removed.
+    pub fn apply_map_update(&mut self, resp: pb::SyncResponse) {
+        let nm = match resp.network_map {
+            Some(nm) => nm,
+            None => return,
+        };
+
+        // The peers of the map.
+        let mut fresh: Vec<PeerInfo> = Vec::new();
+        for p in &nm.remote_peers {
+            fresh.push(PeerInfo {
+                wg_pubkey: p.wg_pub_key.clone(),
+                allowed_ips: p.allowed_ips.clone(),
+                fqdn: p.fqdn.clone(),
+                endpoint: None,
+                connected: false,
+                last_handshake: None,
+            });
+        }
+
+        // The peers that come and the ones that go.
+        let (added, gone) = merge_peers(&mut self.peers, &fresh);
+        for p in self.peers.clone().iter() {
+            if !added.contains(&p.wg_pubkey) {
+                continue;
+            }
+            eprintln!("new peer: {} ({})", p.fqdn, p.wg_pubkey);
+            let mut pubkey = [0u8; 32];
+            if let Some(bytes) = crate::mgmt::base64_decode(&p.wg_pubkey) {
+                if bytes.len() == 32 {
+                    pubkey.copy_from_slice(&bytes);
+                }
+            }
+            // The tunnel needs the allowed IPs of the peer, or the kernel
+            // does not send it any packet.
+            let allowed: Vec<netlink::AllowedIp> = p
+                .allowed_ips
+                .iter()
+                .filter_map(|a| netlink::AllowedIp::parse(a))
+                .collect();
+            if !allowed.is_empty() {
+                let ips: Vec<crate::wg::AllowedIp> =
+                    allowed.iter().map(|a| (a.addr, a.prefix)).collect();
+                let _ = self.tunnel.set_peer(&pubkey, &ips, None, 25, None);
+            }
+            // The address of the peer goes through the tunnel, one route
+            // each, so it is not taken by another client of the network.
+            for a in &p.allowed_ips {
+                if let Some(addr) = a
+                    .split('/')
+                    .next()
+                    .and_then(|ip| ip.parse::<std::net::Ipv4Addr>().ok())
+                {
+                    let _ = crate::firewall::add_host_route(&self.iface, addr);
+                }
+            }
+        }
+
+        // The peers that go.
+        for peer in gone {
+            eprintln!("peer gone: {}", peer);
+            self.connected.remove(&peer);
+        }
+
+        // The networks of the map may have changed: the exit node can
+        // have come, and the routes are assigned when the peers connect.
+        if !self.options.disable_client_routes {
+            self.routes.clear();
+            for r in &nm.routes {
+                self.routes.push((r.network.clone(), r.peer.clone()));
+            }
+            self.candidates.clear();
+            for (network, peer) in self.routes.clone() {
+                let entry = self.candidates.entry(network).or_default();
+                if !entry.contains(&peer) {
+                    entry.push(peer);
+                }
+            }
+        }
+
+        // The peers are told about our offer and our candidates, so they
+        // start the negotiation with us.
+        self.send_offers();
+    }
+
     /// Gives the peer the networks it can route.
     ///
     /// The map of network announces the same network in every peer that
@@ -1358,7 +1524,7 @@ impl Client {
         if self.relay_token.is_empty() {
             return Err("no relay token in the network".into());
         }
-        let (handle, events) = connect_relay_to(&self.relay_urls, &self.relay_token, &self.mgmt.key())?;
+        let (handle, events) = connect_relay_to(&self.relay_urls, &self.relay_token, &self.mgmt_key)?;
         eprintln!("relay connected: {} ({})", url, handle.address);
         self.relay = Some(handle);
         self.relay_events = Some(events);
@@ -1634,5 +1800,42 @@ fn handle_signal_message(client: &mut Client, from: &str, body: &sigpb::Body) {
             }
         }
         _ => {}
+    }
+}
+
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn peer(key: &str, ips: &[&str]) -> PeerInfo {
+        PeerInfo {
+            wg_pubkey: key.to_string(),
+            allowed_ips: ips.iter().map(|s| s.to_string()).collect(),
+            fqdn: format!("{}.netbird.selfhosted", key),
+            endpoint: None,
+            connected: false,
+            last_handshake: None,
+        }
+    }
+
+    /// The peers of the map: the new ones are added and the ones that go
+    /// are removed, and the state of the others is kept.
+    #[test]
+    fn the_peers_of_the_map_are_merged() {
+        let mut old = vec![peer("aaa", &["100.126.0.1/16"]), peer("bbb", &["100.126.0.2/16"])];
+        old[0].connected = true;
+
+        let fresh = vec![
+            peer("aaa", &["100.126.0.1/16"]),
+            peer("ccc", &["100.126.0.3/16"]),
+        ];
+        let (added, gone) = merge_peers(&mut old, &fresh);
+        assert_eq!(added, vec!["ccc".to_string()]);
+        assert_eq!(gone, vec!["bbb".to_string()]);
+        assert_eq!(old.len(), 2);
+        // The state of the peer that stays is kept.
+        assert!(old[0].connected);
+        assert_eq!(old[0].wg_pubkey, "aaa");
     }
 }

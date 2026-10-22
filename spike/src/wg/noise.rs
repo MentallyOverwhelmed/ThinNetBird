@@ -7,8 +7,6 @@
 
 use blake2::digest::consts::{U16, U32};
 use blake2::digest::{Digest, KeyInit, Mac};
-use chacha20poly1305::aead::{Aead, KeyInit as AeadKeyInit, Payload};
-use chacha20poly1305::{ChaCha20Poly1305, Key, Nonce};
 
 /// The name of the protocol: the first thing the hash is computed with.
 const CONSTRUCTION: &[u8] = b"Noise_IKpsk2_25519_ChaChaPoly_BLAKE2s";
@@ -230,11 +228,6 @@ pub fn timestamp() -> [u8; TIMESTAMP_SIZE] {
     out
 }
 
-/// The cipher with the key of the symmetric session.
-pub fn cipher(key: &[u8; KEY_SIZE]) -> ChaCha20Poly1305 {
-    ChaCha20Poly1305::new(Key::from_slice(key))
-}
-
 /// The nonce of the handshake messages: all zeroes.
 const ZERO_NONCE: [u8; 12] = [0u8; 12];
 
@@ -244,16 +237,7 @@ pub fn seal(
     hash: &[u8; HASH_SIZE],
     data: &[u8],
 ) -> Vec<u8> {
-    let c = cipher(key);
-    let nonce = Nonce::from_slice(&ZERO_NONCE);
-    c.encrypt(
-        nonce,
-        Payload {
-            msg: data,
-            aad: hash,
-        },
-    )
-    .unwrap_or_default()
+    crate::cipher::seal(key, &ZERO_NONCE, hash, data)
 }
 
 /// Decrypts the data with the key and the hash of the transcript.
@@ -262,16 +246,7 @@ pub fn open(
     hash: &[u8; HASH_SIZE],
     data: &[u8],
 ) -> Option<Vec<u8>> {
-    let c = cipher(key);
-    let nonce = Nonce::from_slice(&ZERO_NONCE);
-    c.decrypt(
-        nonce,
-        Payload {
-            msg: data,
-            aad: hash,
-        },
-    )
-    .ok()
+    crate::cipher::open(key, &ZERO_NONCE, hash, data)
 }
 
 /// The public key of a private one, with the clamping of the curve.

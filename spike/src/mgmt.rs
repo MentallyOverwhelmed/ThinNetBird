@@ -177,8 +177,12 @@ impl MgmtClient {
 
     /// `Sync(EncryptedMessage) returns (stream EncryptedMessage)`.
     ///
-    /// Opens the stream and returns the first `SyncResponse` (the network map).
-    pub fn sync(&mut self) -> Result<pb::SyncResponse, String> {
+    /// Opens the stream and returns the first `SyncResponse` (the network
+    /// map) and the id of the stream.
+    ///
+    /// The stream stays open: the server sends in it the updates of the
+    /// map, that is, the peers that come and the peers that go.
+    pub fn sync_stream(&mut self) -> Result<(pb::SyncResponse, u32), String> {
         let req = pb::SyncRequest { meta: None };
         let body = prost::Message::encode_to_vec(&req);
         let sealed = self.key.seal(&self.server_key, &body);
@@ -199,12 +203,35 @@ impl MgmtClient {
             )
             .map_err(|e| e.to_string())?;
 
+        let first = self.read_sync(stream_id)?;
+        Ok((first, stream_id))
+    }
+
+    /// The next update of the network map.
+    ///
+    /// It is `None` when the server closed the stream.
+    pub fn sync_next(&mut self, stream_id: u32) -> Result<Option<pb::SyncResponse>, String> {
+        let msg = match self.conn.recv_message(stream_id).map_err(|e| e.to_string())? {
+            Some(m) => m,
+            None => return Ok(None),
+        };
+        let resp = self.read_sync_message(&msg)?;
+        Ok(Some(resp))
+    }
+
+    /// Reads the first message of the stream of sync.
+    fn read_sync(&mut self, stream_id: u32) -> Result<pb::SyncResponse, String> {
         let msg = self
             .conn
             .recv_message(stream_id)
             .map_err(|e| e.to_string())?
             .ok_or("stream closed without sending data")?;
-        let env = pb::EncryptedMessage::decode(msg.as_slice()).map_err(|e| e.to_string())?;
+        self.read_sync_message(&msg)
+    }
+
+    /// Decrypts and decodes a message of the stream of sync.
+    fn read_sync_message(&self, msg: &[u8]) -> Result<pb::SyncResponse, String> {
+        let env = pb::EncryptedMessage::decode(msg).map_err(|e| e.to_string())?;
         let plain = self
             .key
             .open(&self.server_key, &env.body)

@@ -6,7 +6,6 @@
 //! handshake, and moves the packets between the TUN device and the
 //! network.
 
-use chacha20poly1305::aead::Aead;
 use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::time::{Duration, Instant};
@@ -476,13 +475,7 @@ impl Device {
 
         let mut nonce = [0u8; 12];
         nonce[4..].copy_from_slice(&counter.to_le_bytes());
-        let c = noise::cipher(&key);
-        let enc = c
-            .encrypt(
-                chacha20poly1305::Nonce::from_slice(&nonce),
-                chacha20poly1305::aead::Payload { msg: &plain, aad: &[] },
-            )
-            .ok()?;
+        let enc = crate::cipher::seal(&key, &nonce, &[], &plain);
 
         let mut out = Vec::with_capacity(TRANSPORT_HEADER + enc.len());
         out.extend_from_slice(&MESSAGE_TRANSPORT.to_le_bytes());
@@ -519,16 +512,7 @@ impl Device {
 
         let mut nonce = [0u8; 12];
         nonce[4..].copy_from_slice(&counter.to_le_bytes());
-        let c = noise::cipher(&enc_key);
-        let plain = c
-            .decrypt(
-                chacha20poly1305::Nonce::from_slice(&nonce),
-                chacha20poly1305::aead::Payload {
-                    msg: &msg[TRANSPORT_HEADER..],
-                    aad: &[],
-                },
-            )
-            .ok()?;
+        let plain = crate::cipher::open(&enc_key, &nonce, &[], &msg[TRANSPORT_HEADER..])?;
         peer.last_used = Instant::now();
         Some((key, plain))
     }

@@ -509,6 +509,7 @@ name = "thinnetbird-spike"
 version = "0.5.0"
 dependencies = [
  "blake2",
+ "chacha20",
  "chacha20poly1305",
  "generic-array",
  "hmac",

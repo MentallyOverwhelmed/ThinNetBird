@@ -13,6 +13,9 @@ null.o
 *.log
 dist/
 
+# The virtual machines of the tests
+/.vm/
+
 # Release artifacts
 /release/
 /.release-test/
