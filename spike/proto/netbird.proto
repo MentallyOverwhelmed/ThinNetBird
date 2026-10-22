@@ -110,10 +110,7 @@ message CustomZone {
 }
 
 message DNSConfig {
-  bool ServiceEnable = 1;
   repeated NameServerGroup NameServerGroups = 2;
-  repeated CustomZone CustomZones = 3;
-  int64 ForwarderPort = 4 [deprecated = true];
 }
 
 message DNSSettingsCompact {
@@ -162,23 +159,10 @@ message File {
 }
 
 message FirewallRule {
-  // Use sourcePrefixes instead.
-  string PeerIP = 1 [deprecated = true];
   RuleDirection Direction = 2;
   RuleAction Action = 3;
   RuleProtocol Protocol = 4;
   string Port = 5;
-  PortInfo PortInfo = 6;
-
-  // PolicyID is the ID of the policy that this rule belongs to
-  bytes PolicyID = 7;
-
-  // CustomProtocol is a custom protocol ID when Protocol is CUSTOM.
-  uint32 customProtocol = 8;
-
-  // Compact source IP prefixes for this rule, supersedes PeerIP.
-  // Each entry is 5 bytes (v4) or 17 bytes (v6): [IP bytes][1 byte prefix_len].
-  repeated bytes sourcePrefixes = 9;
 }
 
 message Flags {
@@ -293,14 +277,6 @@ message LoginResponse {
   NetbirdConfig netbirdConfig = 1;
   // Peer local config
   PeerConfig peerConfig = 2;
-  // Posture checks to be evaluated by client
-  repeated Checks Checks = 3;
-
-  // 3-state session deadline; same encoding as SyncResponse.sessionExpiresAt.
-  //   field unset (nil)        → no info; client keeps any deadline it had
-  //   set, seconds=0 nanos=0   → explicit "expiry disabled" / non-SSO peer
-  //   set, valid timestamp     → new absolute UTC deadline
-
 }
 
 message MachineUserIndexes {
@@ -313,15 +289,11 @@ message MetricsConfig {
 
 message NameServer {
   string IP = 1;
-  int64  NSType = 2;
-  int64  Port = 3;
 }
 
 message NameServerGroup {
   repeated NameServer NameServers = 1;
-  bool Primary = 2;
   repeated string Domains = 3;
-  bool SearchDomainsEnabled = 4;
 }
 
 message NameServerGroupRaw {
@@ -394,6 +366,7 @@ message NetworkMap {
   bool firewallRulesIsEmpty = 9;
   //  10: repeated RouteFirewallRule routesFirewallRules (no leido)
   //  11: bool routesFirewallRulesIsEmpty (no leido)
+  //  22: map<string, PeerIndexSet> posture_failed_peers (no leido)
 }
 
 message NetworkMapComponentsDelta {
@@ -620,22 +593,10 @@ message PeerConfig {
   // Netbird DNS server (a Wireguard DNS config)
   string dns = 2;
 
-  // SSHConfig of the peer.
-  SSHConfig sshConfig = 3;
   // Peer fully qualified domain name
   string fqdn = 4;
 
-  bool RoutingPeerDnsResolutionEnabled = 5;
-
-  bool LazyConnectionEnabled = 6;
-
   int32 mtu = 7;
-
-  // Auto-update config
-  AutoUpdateSettings autoUpdate = 8;
-
-  // IPv6 overlay address as compact bytes: 16 bytes IP + 1 byte prefix length.
-  bytes address_v6 = 9;
 }
 
 message PeerIndexSet {
@@ -796,19 +757,8 @@ message RemotePeerConfig {
   // WireGuard allowed IPs of a remote peer e.g. [10.30.30.1/32]
   repeated string allowedIps = 2;
 
-  // SSHConfig is a SSH config of the remote peer. SSHConfig.sshPubKey should be ignored because peer knows it's SSH key.
-  SSHConfig sshConfig = 3;
-
   // Peer fully qualified domain name
   string fqdn = 4;
-
-  string agentVersion = 5;
-
-  // lazyState is the management per-peer override for lazy (on-demand)
-  // connections to this remote peer. LazyStateDefault follows the account-wide
-  // flag; LazyStateLazy forces lazy; LazyStateEager forces an always-active
-  // connection. A local NB_LAZY_CONN/MDM override still wins over this.
-  LazyState lazyState = 6;
 }
 
 message ResourceCompact {
@@ -820,16 +770,8 @@ message ResourceCompact {
 }
 
 message Route {
-  string ID = 1;
   string Network = 2;
-  int64  NetworkType = 3;
   string Peer = 4;
-  int64  Metric = 5;
-  bool   Masquerade = 6;
-  string NetID = 7;
-  repeated string Domains = 8;
-  bool keepRoute = 9;
-  bool skipAutoApply = 10;
 }
 
 message RouteFirewallRule {
@@ -945,16 +887,6 @@ message SyncResponse {
 
   // Global config
   NetbirdConfig netbirdConfig = 1;
-
-  // Deprecated. Use NetworkMap.PeerConfig
-  PeerConfig peerConfig = 2;
-
-  // Deprecated. Use NetworkMap.RemotePeerConfig
-  repeated RemotePeerConfig remotePeers = 3;
-
-  // Indicates whether remotePeers array is empty or not to bypass protobuf null and empty array equality.
-  // Deprecated. Use NetworkMap.remotePeersIsEmpty
-  bool remotePeersIsEmpty = 4;
 
   NetworkMap NetworkMap = 5;
 

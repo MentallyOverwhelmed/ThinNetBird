@@ -739,7 +739,6 @@ pub fn detect_layout(
 ) -> io::Result<Layout> {
     let probe_key = [7u8; 32];
     let probe = Peer {
-        preshared_key: None,
         public_key: probe_key,
         allowed_ips: vec![AllowedIp::host(IpAddr::V4(std::net::Ipv4Addr::new(
             10, 99, 99, 99,
@@ -797,7 +796,6 @@ pub fn detect_layout(
             layout,
             ifname,
             &[Peer {
-                preshared_key: None,
                 public_key: probe_key,
                 allowed_ips: Vec::new(),
                 endpoint: None,
@@ -909,8 +907,6 @@ pub struct Peer {
     pub allowed_ips: Vec<AllowedIp>,
     pub endpoint: Option<SocketAddr>,
     pub keepalive: u16,
-    /// The pre-shared key of the peer, the one of Rosenpass.
-    pub preshared_key: Option<[u8; 32]>,
 }
 
 /// Configures the peers of the interface.
@@ -933,11 +929,6 @@ pub fn set_peers(layout: Layout, ifname: &str, peers: &[Peer]) -> io::Result<()>
                     layout.peer_keepalive,
                     &p.keepalive.to_le_bytes(),
                 ));
-            }
-            // The pre-shared key of Rosenpass: without it the handshake of
-            // the kernel does not match the one of the peer.
-            if let Some(psk) = p.preshared_key {
-                one.extend_from_slice(&nlattr(layout.peer_preshared_key, &psk));
             }
             if layout.peer_flags != 0 {
                 // FLAGS: REPLACE_ALLOWEDIPS
