@@ -597,6 +597,9 @@ message PeerConfig {
   string fqdn = 4;
 
   int32 mtu = 7;
+
+  // IPv6 overlay address as compact bytes: 16 bytes IP + 1 byte prefix length.
+  bytes address_v6 = 9;
 }
 
 message PeerIndexSet {

@@ -198,3 +198,65 @@ pub fn set_address(ifname: &str, ip: std::net::Ipv4Addr, prefix: u8) -> io::Resu
     }
     Ok(())
 }
+
+/// Assigns an IPv6 address to an interface (RTM_NEWADDR).
+pub fn set_address6(ifname: &str, ip: std::net::Ipv6Addr, prefix: u8) -> io::Result<()> {
+    const RTM_NEWADDR: u16 = 20;
+    const IFA_LOCAL: u16 = 2;
+    const IFA_ADDRESS: u16 = 3;
+
+    let ifindex = if_index(ifname)?;
+    let fd = crate::netlink::Fd(crate::netlink::open_netlink_route()?);
+
+    let mut payload = Vec::new();
+    payload.push(libc::AF_INET6 as u8);
+    payload.push(prefix);
+    payload.push(0); // flags
+    payload.push(0); // scope: universe
+    payload.extend_from_slice(&ifindex.to_ne_bytes());
+    payload.extend_from_slice(&crate::netlink::nlattr(IFA_LOCAL, &ip.octets()));
+    payload.extend_from_slice(&crate::netlink::nlattr(IFA_ADDRESS, &ip.octets()));
+
+    let seq = crate::netlink::next_seq();
+    let mut msg = Vec::new();
+    msg.extend_from_slice(&((16 + payload.len()) as u32).to_ne_bytes());
+    msg.extend_from_slice(&RTM_NEWADDR.to_ne_bytes());
+    msg.extend_from_slice(
+        &(crate::netlink::NLM_F_REQUEST
+            | crate::netlink::NLM_F_ACK
+            | crate::netlink::NLM_F_CREATE
+            | crate::netlink::NLM_F_EXCL)
+            .to_ne_bytes(),
+    );
+    msg.extend_from_slice(&seq.to_ne_bytes());
+    msg.extend_from_slice(&0u32.to_ne_bytes());
+    msg.extend_from_slice(&payload);
+
+    let mut addr: libc::sockaddr_nl = unsafe { std::mem::zeroed() };
+    addr.nl_family = libc::AF_NETLINK as u16;
+    let sent = unsafe {
+        libc::sendto(
+            fd.0,
+            msg.as_ptr() as *const c_void,
+            msg.len(),
+            0,
+            &addr as *const libc::sockaddr_nl as *const libc::sockaddr,
+            std::mem::size_of::<libc::sockaddr_nl>() as u32,
+        )
+    };
+    if sent < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    let mut rbuf = [0u8; 1024];
+    let n = crate::netlink::recv_timeout(fd.0, &mut rbuf, 2)?;
+    if n >= 20 {
+        let mtype = u16::from_ne_bytes([rbuf[4], rbuf[5]]);
+        if mtype == 2 {
+            let errno = i32::from_ne_bytes([rbuf[16], rbuf[17], rbuf[18], rbuf[19]]);
+            if errno != 0 {
+                return Err(io::Error::from_raw_os_error(-errno));
+            }
+        }
+    }
+    Ok(())
+}
