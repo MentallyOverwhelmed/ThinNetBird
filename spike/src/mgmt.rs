@@ -239,7 +239,7 @@ impl MgmtClient {
         let resp = pb::SyncResponse::decode(plain.as_slice()).map_err(|e| e.to_string())?;
         if std::env::var("TNB_DEBUG_SYNC").is_ok() {
             eprintln!(
-                "la respuesta del sync: el mapa {} con {} peers, el sobre {}",
+                "the response of the sync: the map {} with {} peers, the envelope {}",
                 resp.network_map.is_some(),
                 resp.network_map
                     .as_ref()

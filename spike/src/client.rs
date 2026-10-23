@@ -166,6 +166,10 @@ pub struct Options {
     pub port_forwarding: bool,
     /// Connect to the peers only when there is traffic.
     pub lazy_connection: bool,
+    /// Descriptor of the TUN interface, when the caller already owns it.
+    /// On Android the VpnService provides it, so the client does not open
+    /// `/dev/net/tun` itself.
+    pub tun_fd: Option<i32>,
 }
 
 impl Default for Options {
@@ -190,6 +194,7 @@ impl Default for Options {
             relay: false,
             port_forwarding: false,
             lazy_connection: false,
+            tun_fd: None,
         }
     }
 }
@@ -381,12 +386,15 @@ pub fn up(
     // The netlink layout depends on the kernel module: the current ones use
     // YNL and the old ones generic netlink with the legacy attributes.
     let priv_key = priv_key;
-    if let Err(e) = netlink::delete_interface(iface) {
-        eprintln!("delete_interface({}): {}", iface, e);
-    }
+    #[cfg(target_os = "android")]
+    let layout: Option<netlink::Layout> = None;
+    #[cfg(not(target_os = "android"))]
     let layout = if opts.userspace {
         None
     } else {
+        if let Err(e) = netlink::delete_interface(iface) {
+            eprintln!("delete_interface({}): {}", iface, e);
+        }
         match netlink::create_interface(iface) {
             Ok(_) => match netlink::detect_layout(iface, &priv_key, wg_port) {
                 Ok(l) => {
@@ -408,43 +416,48 @@ pub fn up(
     // to exist before the address and the routes are set.
     let tun = if layout.is_none() {
         eprintln!("wireguard: the tunnel runs in userspace");
-        Some(crate::wg::tun::Tun::open(iface)?)
+        #[cfg(target_os = "android")]
+        {
+            let fd = opts.tun_fd.ok_or("the TUN descriptor of the VpnService is missing")?;
+            Some(crate::wg::tun::Tun::from_fd(fd)?)
+        }
+        #[cfg(not(target_os = "android"))]
+        {
+            Some(crate::wg::tun::Tun::open(iface)?)
+        }
     } else {
         None
     };
 
     // Our overlay address, and bring the interface up so that the kernel
     // installs the routes for the peers allowed IPs.
-    if let Ok(ip) = our_ip.parse::<std::net::Ipv4Addr>() {
-        if let Err(e) = crate::ifaddrs::set_address(iface, ip, 16) {
-            eprintln!("  set_address({}, {}) failed: {}", iface, ip, e);
+    #[cfg(not(target_os = "android"))]
+    {
+        if let Ok(ip) = our_ip.parse::<std::net::Ipv4Addr>() {
+            if let Err(e) = crate::ifaddrs::set_address(iface, ip, 16) {
+                eprintln!("  set_address({}, {}) failed: {}", iface, ip, e);
+            }
+        }
+        if peer_config.address_v6.len() >= 17 {
+            let mut oct = [0u8; 16];
+            oct.copy_from_slice(&peer_config.address_v6[..16]);
+            let prefix = peer_config.address_v6[16];
+            let ip = std::net::Ipv6Addr::from(oct);
+            if let Err(e) = crate::ifaddrs::set_address6(iface, ip, prefix) {
+                eprintln!("  set_address6({}, {}) failed: {}", iface, ip, e);
+            }
+        }
+        crate::ifaddrs::set_link_up(iface, true).map_err(|e| format!("link up: {}", e))?;
+        if let Some(l) = layout {
+            if let Err(e) = netlink::set_fwmark(l, iface, crate::firewall::FW_MARK) {
+                eprintln!("  set_fwmark failed: {}", e);
+            }
+        }
+        if let Err(e) = crate::ifaddrs::set_mtu(iface, mtu) {
+            eprintln!("  set_mtu({}) failed: {}", iface, e);
         }
     }
-    // The IPv6 overlay address, if the network has one.
-    if peer_config.address_v6.len() >= 17 {
-        let mut oct = [0u8; 16];
-        oct.copy_from_slice(&peer_config.address_v6[..16]);
-        let prefix = peer_config.address_v6[16];
-        let ip = std::net::Ipv6Addr::from(oct);
-        if let Err(e) = crate::ifaddrs::set_address6(iface, ip, prefix) {
-            eprintln!("  set_address6({}, {}) failed: {}", iface, ip, e);
-        }
-    }
-    crate::ifaddrs::set_link_up(iface, true).map_err(|e| format!("link up: {}", e))?;
-    // The packets the kernel sends through the interface carry the mark, so
-    // the rule of the exit node does not send the traffic of the tunnel
-    // through the tunnel.
-    if let Some(l) = layout {
-        if let Err(e) = netlink::set_fwmark(l, iface, crate::firewall::FW_MARK) {
-            eprintln!("  set_fwmark failed: {}", e);
-        }
-    }
-    // The MTU comes from the peer configuration: it has to match the one
-    // of the peers, or the big packets are dropped and the connections
-    // stall.
-    if let Err(e) = crate::ifaddrs::set_mtu(iface, mtu) {
-        eprintln!("  set_mtu({}) failed: {}", iface, e);
-    }
+    let _ = (iface, mtu);
 
     // Peers without endpoint yet: the allowed IPs create the routes.
     for p in &peers {
@@ -643,6 +656,9 @@ pub fn up(
     // The resolver of the DNS for the peers: it listens in the address of
     // the peer of the overlay and forwards the queries to the servers of
     // the network, and the resolv.conf of the host points to it.
+    #[cfg(target_os = "android")]
+    let resolver: Option<std::sync::Arc<crate::dns::Resolver>> = None;
+    #[cfg(not(target_os = "android"))]
     let resolver = if opts.disable_dns || dns_servers.is_empty() {
         None
     } else {
@@ -914,13 +930,13 @@ pub fn run(
     client: &mut Client,
     events: Receiver<SignalEvent>,
     relay_events: Receiver<RelayEvent>,
-    duration: Duration,
+    duration: Option<Duration>,
     mut on_change: Option<Box<dyn FnMut(&Client)>>,
 ) {
     let start = Instant::now();
     let mut last_offer = Instant::now() - Duration::from_secs(60);
 
-    while start.elapsed() < duration {
+    while duration.map(|d| start.elapsed() < d).unwrap_or(true) && !crate::ANDROID_STOP.load(std::sync::atomic::Ordering::Relaxed) {
         // Process the signal events (non blocking).
         while let Ok(ev) = events.try_recv() {
             match ev {

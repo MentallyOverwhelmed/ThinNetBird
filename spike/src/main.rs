@@ -242,6 +242,7 @@ fn sync_only(host: &str, setup_key: &str, hostname: &str, state_path: &std::path
 /// Resolves a name and prints the addresses, for the debug.
 fn options(c: &Cli) -> client::Options {
     let mut o = client::Options {
+        tun_fd: None,
         interface: c.flag_or("interface-name", "thinwg0"),
         mtu: c.flag("mtu").and_then(|v| v.parse().ok()).unwrap_or(0),
         wg_port: c
@@ -428,7 +429,7 @@ fn cmd_up(c: &Cli) {
             &mut c2,
             events,
             relay_events,
-            Duration::from_secs(duration),
+            Some(Duration::from_secs(duration)),
             Some(Box::new(move |c: &client::Client| {
                 write_state(c, &host, &opts, &state_path_for_closure);
             })),
@@ -703,3 +704,6 @@ fn cmd_expose(c: &Cli) {
     }
 }
 
+
+#[allow(dead_code)]
+pub static ANDROID_STOP: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);

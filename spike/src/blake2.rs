@@ -196,7 +196,7 @@ pub fn blake2s128_mac(key: &[u8], data: &[u8]) -> [u8; 16] {
 mod tests {
     use super::*;
 
-    /// El vector de la RFC 7693, el del hash vacio y el de "abc".
+    /// The vector of RFC 7693, the empty hash and the one of "abc".
     #[test]
     fn the_vector_of_the_rfc() {
         let empty: Vec<u8> = (0..32)
@@ -216,8 +216,8 @@ mod tests {
         assert_eq!(blake2s256(b"abc").to_vec(), abc);
     }
 
-    /// El hash con clave: la clave de 32 bytes (el maximo de BLAKE2s), la
-    /// entrada "abc" y la salida de 32 bytes.
+    /// The keyed hash: the key of 32 bytes (the maximum of BLAKE2s), the
+    /// input "abc" and the output of 32 bytes.
     #[test]
     fn the_keyed_hash() {
         let key: Vec<u8> = (0u8..32).collect();
@@ -232,7 +232,7 @@ mod tests {
             .collect();
         assert_eq!(out, expected);
 
-        // Y el codigo de autenticacion de 128 bits.
+        // And the authentication code of 128 bits.
         let mac: Vec<u8> = (0..16)
             .map(|i| {
                 let h = "61ba5f165c194692e09d12520cc4c74a";

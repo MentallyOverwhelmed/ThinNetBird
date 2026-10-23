@@ -88,6 +88,27 @@ impl Tun {
         })
     }
 
+    /// Builds a TUN from a file descriptor that the caller already owns.
+    ///
+    /// Android gives the descriptor of the TUN interface through the
+    /// VpnService, so the client does not open `/dev/net/tun` itself.
+    pub fn from_fd(fd: i32) -> Result<Tun, String> {
+        use std::os::fd::FromRawFd;
+        let file = unsafe { std::fs::File::from_raw_fd(fd) };
+        // The descriptor has to be non blocking: the loop of the client
+        // reads it in a tight loop and waits for the socket otherwise.
+        let flags = unsafe { libc::fcntl(file.as_raw_fd(), libc::F_GETFL) };
+        if flags >= 0 {
+            unsafe {
+                libc::fcntl(file.as_raw_fd(), libc::F_SETFL, flags | libc::O_NONBLOCK);
+            }
+        }
+        Ok(Tun {
+            file,
+            name: "tun0".to_string(),
+        })
+    }
+
     /// Reads a packet from the device.
     pub fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
         self.file.read(buf)

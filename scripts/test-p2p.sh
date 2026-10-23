@@ -46,7 +46,7 @@ run_one() {
         -v /etc/ssl/certs/ca-certificates.crt:/etc/pki/tls/certs/ca-bundle.crt:ro \
         -v "/tmp/tnb-p2p/$side":/work -w /work \
         -e NB_SETUP_KEY="$NB_SETUP_KEY" -e NB_CONFIG=/work/state.json \
-        "$IMAGE" sh -c './tnb -m netbird.zery.uk up' >/dev/null || return 1
+        "$IMAGE" sh -c './tnb -m ${NB_MANAGEMENT_URL:-api.netbird.io} up' >/dev/null || return 1
 }
 
 # The second one starts first: the first one has to see it in the map of

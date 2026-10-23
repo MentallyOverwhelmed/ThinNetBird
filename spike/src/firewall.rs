@@ -261,35 +261,85 @@ pub fn apply_firewall(rules: &[FirewallRule]) -> Result<(), String> {
     }
     script.push_str("}\n");
 
-    let mut child = Command::new("nft")
-        .args(["-f", "-"])
-        .stdin(Stdio::Piped)
-        .stdout(Stdio::Null)
-        .stderr(Stdio::Piped)
-        .spawn()
-        .map_err(|e| format!("firewall: {}", e))?;
-    if let Some(stdin) = child.stdin.as_mut() {
-        let _ = stdin.write_all(script.as_bytes());
+    // Try nftables first.
+    if Command::new("nft").arg("--version").stdout(Stdio::Null).stderr(Stdio::Null).status().is_ok() {
+        let mut child = Command::new("nft")
+            .args(["-f", "-"])
+            .stdin(Stdio::Piped)
+            .stdout(Stdio::Null)
+            .stderr(Stdio::Piped)
+            .spawn()
+            .map_err(|e| format!("firewall: {}", e))?;
+        if let Some(stdin) = child.stdin.as_mut() {
+            let _ = stdin.write_all(script.as_bytes());
+        }
+        let out = child
+            .wait_with_output()
+            .map_err(|e| format!("firewall: {}", e))?;
+        if !out.status.success() {
+            return Err(format!(
+                "firewall: {}",
+                String::from_utf8_lossy(&out.stderr).trim_ascii()
+            ));
+        }
+        return Ok(());
     }
-    let out = child
-        .wait_with_output()
-        .map_err(|e| format!("firewall: {}", e))?;
-    if !out.status.success() {
-        return Err(format!(
-            "firewall: {}",
-            String::from_utf8_lossy(&out.stderr).trim_ascii()
-        ));
+
+    // Fall back to iptables.
+    if Command::new("iptables").arg("--version").stdout(Stdio::Null).stderr(Stdio::Null).status().is_ok() {
+        // Flush the old rules.
+        let _ = Command::new("iptables").args(["-F", "FORWARD"]).status();
+        for r in rules {
+            let mut args: Vec<&str> = Vec::new();
+            args.push("-A");
+            args.push("FORWARD");
+            let iface_match = match r.direction.as_str() {
+                "in" => "-i",
+                _ => "-o",
+            };
+            args.push(iface_match);
+            args.push("wg0");
+            if !r.protocol.is_empty() && r.protocol != "any" {
+                args.push("-p");
+                args.push(&r.protocol);
+            }
+            if !r.source.is_empty() {
+                args.push("-s");
+                args.push(&r.source);
+            }
+            if !r.destination.is_empty() {
+                args.push("-d");
+                args.push(&r.destination);
+            }
+            if !r.port.is_empty() {
+                args.push("--dport");
+                args.push(&r.port);
+            }
+            let target = if r.action == "drop" { "DROP" } else { "ACCEPT" };
+            args.push("-j");
+            args.push(target);
+            let _ = Command::new("iptables").args(&args).status();
+        }
+        return Ok(());
     }
+
+    // Neither is available: skip with a warning.
+    eprintln!("firewall: neither nft nor iptables is available, skipping");
     Ok(())
 }
 
 /// Removes the firewall rules of the client.
 pub fn flush_firewall() {
-    let _ = Command::new("nft")
-        .args(["delete", "table", "inet", "thinnetbird"])
-        .stdout(Stdio::Null)
-        .stderr(Stdio::Null)
-        .status();
+    if Command::new("nft").arg("--version").stdout(Stdio::Null).stderr(Stdio::Null).status().is_ok() {
+        let _ = Command::new("nft")
+            .args(["delete", "table", "inet", "thinnetbird"])
+            .stdout(Stdio::Null)
+            .stderr(Stdio::Null)
+            .status();
+    }
+    if Command::new("iptables").arg("--version").stdout(Stdio::Null).stderr(Stdio::Null).status().is_ok() {
+        let _ = Command::new("iptables").args(["-F", "FORWARD"]).status();
+    }
 }
 
 /// Installs an IPv6 route through the tunnel.

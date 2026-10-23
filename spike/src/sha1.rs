@@ -179,7 +179,7 @@ pub fn equal(a: &[u8], b: &[u8]) -> bool {
 mod tests {
     use super::*;
 
-    /// The vector of la RFC 3174.
+    /// The vector of RFC 3174.
     #[test]
     fn the_vector_of_the_rfc() {
         assert_eq!(
@@ -205,7 +205,7 @@ mod tests {
         );
     }
 
-    /// El vector de la RFC 2202, el del HMAC-SHA1.
+    /// The vector of RFC 2202, the one of HMAC-SHA1.
     #[test]
     fn the_vector_of_the_hmac() {
         let key = [0x0bu8; 20];
