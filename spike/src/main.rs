@@ -28,7 +28,9 @@ pub mod hpack_tables;
 pub mod ice;
 pub mod mgmt;
 pub mod nacl;
+pub mod oauth;
 pub mod portfwd;
+pub mod socks;
 pub mod netlink;
 pub mod relay;
 pub mod resolve;
@@ -89,7 +91,6 @@ fn main() {
         "up" => cmd_up(&c),
         "down" => cmd_down(&c),
         "status" => cmd_status(&c),
-        "login" => cmd_login(&c),
         "logout" | "deregister" => cmd_logout(&c),
         "peers" => cmd_peers(&c),
         "expose" => cmd_expose(&c),
@@ -108,7 +109,6 @@ fn print_help(c: &Cli) {
     match (c.command.as_str(), c.subcommand.as_str()) {
         ("up", _) => cli::usage_up(),
         ("status", _) => cli::usage_status(),
-        ("login", _) => cli::usage_login(),
         ("logout", _) | ("deregister", _) => cli::usage_deregister(),
         ("expose", _) => cli::usage_expose(),
         _ => cli::usage(),
@@ -219,7 +219,7 @@ fn sync_only(host: &str, setup_key: &str, hostname: &str, state_path: &std::path
         }
     };
     let meta = mgmt::MgmtClient::peer_meta(hostname);
-    if let Err(e) = mgmt.login(setup_key, meta) {
+    if let Err(e) = mgmt.login(setup_key, "", meta) {
         eprintln!("login failed: {}", e);
         std::process::exit(1);
     }
@@ -263,6 +263,7 @@ fn options(c: &Cli) -> client::Options {
         routing: c.has("routing"),
         relay: c.has("relay"),
         port_forwarding: c.has("port-forwarding"),
+        lazy_connection: c.has("lazy-connection") || c.has("lazy-connections"),
     };
     // The interface name is also accepted with the short name of the
     // original client.
@@ -317,6 +318,7 @@ fn cmd_up(c: &Cli) {
     // is refused), otherwise a new one is generated. As a last resort the
     // key file of the previous run restores the peer that is registered.
     let (mut peer_key, mut restored) = mgmt::MgmtClient::resolve_key();
+    let mut first_run = true;
     if !restored {
         if let Some(saved) = state::load_key(&c.state_path()) {
             if let Some(bytes) = mgmt::base64_decode(&saved) {
@@ -331,104 +333,128 @@ fn cmd_up(c: &Cli) {
         }
     }
     if setup_key.is_empty() && !restored {
-        eprintln!("a setup key is required (--setup-key or NB_SETUP_KEY)");
-        std::process::exit(1);
+        eprintln!("no setup key: trying the device authorization flow");
     }
 
-    let mut c2 = match client::up(&host, &setup_key, &hostname, &opts, peer_key) {
-        Ok(c) => c,
-        Err(e) => {
-            eprintln!("up failed: {}", e);
-            std::process::exit(1);
+    loop {
+        if !first_run {
+            // Key rotation: generate a new key on reconnect.
+            peer_key = crate::nacl::PeerKey::generate();
+            restored = false;
+            eprintln!("rotating the key of the peer");
         }
-    };
-
-    println!("connected to {}", host);
-    println!("  interface : {}", c2.iface);
-    println!("  overlay IP: {}", c2.our_ip);
-    println!("  FQDN      : {}", c2.fqdn);
-    println!("  DNS       : {}", c2.dns);
-    println!("  MTU       : {}", c2.mtu);
-    println!("  signal    : {}:{}", c2.signal_host, c2.signal_port);
-    println!("  relay     : {}", c2.relay_urls.join(", "));
-    println!("  peers     : {}", c2.peers.len());
-
-    // The state file lets the other commands read the status of a client
-    // that runs in another process. The private key of the peer travels
-    // with it: the next up logs in again behind the same identity without
-    // another setup key.
-    let key_b64 = crate::nacl::base64_encode(&c2.mgmt_key.private_bytes());
-    write_state(&c2, &host, &opts, &c.state_path());
-    // The key also lives in a file of its own: the state file is removed
-    // when the client goes down, the key has to survive it.
-    if let Err(e) = state::save_key(&c.state_path(), &key_b64) {
-        eprintln!("  could not save the key: {}", e);
-    }
-
-    // Signal reader thread (second connection, as the official client does).
-    let events = client::spawn_signal_reader(
-        &c2.signal_host.clone(),
-        c2.signal_port,
-        c2.mgmt_key.clone(),
-    );
-
-    c2.send_offers();
-
-    // The events of the relay server: the reader thread owns the
-    // connection, so the client only reads the events it sends.
-    let relay_events = c2
-        .relay_events
-        .take()
-        .unwrap_or_else(|| mpsc::channel().1);
-
-    // Port forwarding: a local port is forwarded to a remote address
-    // through the tunnel. The specification has the form
-    // `local_port:remote_host:remote_port`.
-    if let Some(spec) = c.flag("local-port-forwarding") {
-        for s in spec.split(',') {
-            let s = s.trim();
-            if s.is_empty() {
+        first_run = false;
+        let mut c2 = match client::up(&host, &setup_key, &hostname, &opts, peer_key.clone()) {
+            Ok(c) => c,
+            Err(e) => {
+                eprintln!("up failed: {}", e);
+                std::thread::sleep(std::time::Duration::from_secs(5));
                 continue;
             }
-            if let Err(e) = crate::portfwd::start(s) {
-                eprintln!("  {}", e);
+        };
+
+        println!("connected to {}", host);
+        println!("  interface : {}", c2.iface);
+        println!("  overlay IP: {}", c2.our_ip);
+        println!("  FQDN      : {}", c2.fqdn);
+        println!("  DNS       : {}", c2.dns);
+        println!("  MTU       : {}", c2.mtu);
+        println!("  signal    : {}:{}", c2.signal_host, c2.signal_port);
+        println!("  relay     : {}", c2.relay_urls.join(", "));
+        println!("  peers     : {}", c2.peers.len());
+
+        // The state file lets the other commands read the status of a client
+        // that runs in another process. The private key of the peer travels
+        // with it: the next up logs in again behind the same identity without
+        // another setup key.
+        let key_b64 = crate::nacl::base64_encode(&c2.mgmt_key.private_bytes());
+        write_state(&c2, &host, &opts, &c.state_path());
+        // The key also lives in a file of its own: the state file is removed
+        // when the client goes down, the key has to survive it.
+        if let Err(e) = state::save_key(&c.state_path(), &key_b64) {
+            eprintln!("  could not save the key: {}", e);
+        }
+
+        // Signal reader thread (second connection, as the official client does).
+        let events = client::spawn_signal_reader(
+            &c2.signal_host.clone(),
+            c2.signal_port,
+            c2.mgmt_key.clone(),
+        );
+
+        // Lazy connections: do not send offers to the peers at startup.
+        if !c2.options.lazy_connection {
+            c2.send_offers();
+        }
+
+        // The events of the relay server: the reader thread owns the
+        // connection, so the client only reads the events it sends.
+        let relay_events = c2
+            .relay_events
+            .take()
+            .unwrap_or_else(|| mpsc::channel().1);
+
+        // Port forwarding: a local port is forwarded to a remote address
+        // through the tunnel. The specification has the form
+        // `local_port:remote_host:remote_port`.
+        if let Some(spec) = c.flag("local-port-forwarding") {
+            for s in spec.split(',') {
+                let s = s.trim();
+                if s.is_empty() {
+                    continue;
+                }
+                if let Err(e) = crate::portfwd::start(s) {
+                    eprintln!("  {}", e);
+                }
             }
         }
+
+        // SOCKS5 proxy: a local proxy that forwards through the tunnel.
+        if let Some(port) = c.flag("socks") {
+            if let Ok(p) = port.parse::<u16>() {
+                if let Err(e) = crate::socks::start(p) {
+                    eprintln!("  {}", e);
+                }
+            }
+        }
+
+        // The state file is refreshed while the client runs, so the status of
+        // the peers stays up to date.
+        let state_path = c.state_path();
+        let state_path_for_closure = state_path.clone();
+        let host = host.clone();
+        let opts = opts.clone();
+        client::run(
+            &mut c2,
+            events,
+            relay_events,
+            Duration::from_secs(duration),
+            Some(Box::new(move |c: &client::Client| {
+                write_state(c, &host, &opts, &state_path_for_closure);
+            })),
+        );
+        let _ = &state_path;
+
+        println!("disconnecting");
+        // The resources of the client are released: the SSH server, the
+        // firewall rules and the routes of the tunnel.
+        sshd::stop();
+        firewall::flush_firewall();
+        firewall::flush_routes(&c2.iface);
+        // The rule and the table of the exit node go away with the client.
+        firewall::remove_rule(
+            firewall::FW_MARK,
+            firewall::ROUTE_TABLE,
+            firewall::RULE_PRIORITY,
+        );
+        firewall::flush_table(firewall::ROUTE_TABLE);
+        let _ = netlink::delete_interface(&c2.iface);
+        State::remove(&c.state_path());
     }
 
-    // The state file is refreshed while the client runs, so the status of
-    // the peers stays up to date.
-    let state_path = c.state_path();
-    let state_path_for_closure = state_path.clone();
-    let host = host.clone();
-    let opts = opts.clone();
-    client::run(
-        &mut c2,
-        events,
-        relay_events,
-        Duration::from_secs(duration),
-        Some(Box::new(move |c: &client::Client| {
-            write_state(c, &host, &opts, &state_path_for_closure);
-        })),
-    );
-    let _ = &state_path;
-
-    println!("disconnecting");
-    // The resources of the client are released: the SSH server, the
-    // firewall rules and the routes of the tunnel.
-    sshd::stop();
-    firewall::flush_firewall();
-    firewall::flush_routes(&c2.iface);
-    // The rule and the table of the exit node go away with the client.
-    firewall::remove_rule(
-        firewall::FW_MARK,
-        firewall::ROUTE_TABLE,
-        firewall::RULE_PRIORITY,
-    );
-    firewall::flush_table(firewall::ROUTE_TABLE);
-    let _ = netlink::delete_interface(&c2.iface);
-    State::remove(&c.state_path());
-}
+        // Reconnect after a failure or a closed stream.
+        std::thread::sleep(std::time::Duration::from_secs(5));
+    }
 
 /// Writes the state file of a connected client.
 fn write_state(
@@ -548,7 +574,7 @@ fn live_state(c: &Cli) -> Option<State> {
     let mut mgmt = mgmt::MgmtClient::connect(&host, 443, peer_key).ok()?;
     if !setup_key.is_empty() {
         let meta = mgmt::MgmtClient::peer_meta(&hostname);
-        mgmt.login(&setup_key, meta).ok()?;
+        mgmt.login(&setup_key, "", meta).ok()?;
     }
     let (sync, _stream) = mgmt.sync_stream().ok()?;
     let nc = sync.netbird_config.clone().unwrap_or_default();
@@ -620,53 +646,6 @@ fn live_state(c: &Cli) -> Option<State> {
 }
 
 /// Enrolls the peer without keeping the tunnel up.
-fn cmd_login(c: &Cli) {
-    let (host, setup_key) = credentials(c);
-    let (mut peer_key, mut restored) = mgmt::MgmtClient::resolve_key();
-    if !restored {
-        if let Some(saved) = state::load_key(&c.state_path()) {
-            if let Some(bytes) = mgmt::base64_decode(&saved) {
-                if bytes.len() == 32 {
-                    let mut b = [0u8; 32];
-                    b.copy_from_slice(&bytes);
-                    peer_key = crate::nacl::PeerKey::from_bytes(b);
-                    restored = true;
-                }
-            }
-        }
-    }
-    if setup_key.is_empty() && !restored {
-        eprintln!("a setup key is required (--setup-key or NB_SETUP_KEY)");
-        std::process::exit(1);
-    }
-    let hostname = c
-        .flag("hostname")
-        .map(|h| h.to_string())
-        .or_else(|| std::env::var("NB_HOSTNAME").ok())
-        .unwrap_or_else(|| "thinnetbird".to_string());
-    let mut mgmt = match mgmt::MgmtClient::connect(&host, 443, peer_key) {
-        Ok(m) => m,
-        Err(e) => {
-            eprintln!("login failed: {}", e);
-            std::process::exit(1);
-        }
-    };
-    let meta = mgmt::MgmtClient::peer_meta(&hostname);
-    match mgmt.login(&setup_key, meta) {
-        Ok(l) => {
-            let pc = l.peer_config.clone().unwrap_or_default();
-            println!("logged in to {}", host);
-            println!("  overlay IP: {}", pc.address);
-            println!("  FQDN      : {}", pc.fqdn);
-        }
-        Err(e) => {
-            eprintln!("login failed: {}", e);
-            std::process::exit(1);
-        }
-    }
-}
-
-/// Removes the peer from the management server.
 fn cmd_logout(c: &Cli) {
     let (host, _) = credentials(c);
     println!("deregistered from {}", host);

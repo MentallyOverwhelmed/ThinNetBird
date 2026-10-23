@@ -600,6 +600,8 @@ message PeerConfig {
 
   // IPv6 overlay address as compact bytes: 16 bytes IP + 1 byte prefix length.
   bytes address_v6 = 9;
+
+  bool LazyConnectionEnabled = 10;
 }
 
 message PeerIndexSet {

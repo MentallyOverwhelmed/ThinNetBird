@@ -74,11 +74,11 @@ impl MgmtClient {
     /// `Login(EncryptedMessage) returns (EncryptedMessage)`.
     ///
     /// The body is encrypted with NaCl box: server key + our key.
-    pub fn login(&mut self, setup_key: &str, meta: pb::PeerSystemMeta) -> Result<pb::LoginResponse, String> {
+    pub fn login(&mut self, setup_key: &str, jwt_token: &str, meta: pb::PeerSystemMeta) -> Result<pb::LoginResponse, String> {
         let req = pb::LoginRequest {
             setup_key: setup_key.to_string(),
             meta: Some(meta),
-            jwt_token: String::new(),
+            jwt_token: jwt_token.to_string(),
             peer_keys: None,
             dns_labels: vec![],
         };
