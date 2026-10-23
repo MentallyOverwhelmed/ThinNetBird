@@ -360,7 +360,7 @@ pub fn set_stream_mark(socket: &impl std::os::fd::AsRawFd, mark: u32) {
         )
     };
     if rc != 0 && std::env::var("TNB_DEBUG_MARK").is_ok() {
-        eprintln!("setsockopt(SO_MARK, {}) failed: errno {}", mark, unsafe { *libc::__errno_location() });
+        eprintln!("setsockopt(SO_MARK, {}) failed: errno {}", mark, std::io::Error::last_os_error().raw_os_error().unwrap_or(0));
     }
 }
 

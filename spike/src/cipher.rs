@@ -92,7 +92,7 @@ pub fn chacha20_xor(key: &[u8; KEY_SIZE], counter: u32, nonce: &[u8; NONCE_SIZE]
     }
 }
 
-/// The tag of Poly1305, the one of la RFC 8439.
+/// The tag of Poly1305, the one of RFC 8439.
 ///
 /// The tag covers the additional data, the text, the size of the additional
 /// data and the size of the text. Each of those three pieces is padded on
@@ -161,7 +161,7 @@ impl Poly1305 {
         }
     }
 
-    /// Adds the data, con el relleno de la RFC 8439: the last block, the
+    /// Adds the data, with the padding of RFC 8439: the last block, the
     /// one that is not full, is filled with zeros and the bit of the 2^128
     /// is added to it, like to all the others.
     fn update_padded(&mut self, data: &[u8]) {
@@ -179,7 +179,7 @@ impl Poly1305 {
         }
     }
 
-    /// Adds the data, con el relleno de NaCl: the last block, the one that
+    /// Adds the data, with the padding of NaCl: the last block, the one that
     /// is not full, is filled with a byte of one and the bit of the 2^128
     /// is not added to it.
     fn update_nacl(&mut self, data: &[u8]) {
@@ -309,7 +309,7 @@ impl Poly1305 {
     }
 }
 
-/// Encrypts the text with ChaCha20Poly1305, the AEAD of la RFC 8439.
+/// Encrypts the text with ChaCha20Poly1305, the AEAD of RFC 8439.
 ///
 /// The nonce is the one of 12 bytes: the contador de 4 bytes and the
 /// salt de 8 bytes.
@@ -322,7 +322,7 @@ pub fn seal(
     // The key of the tag: the first 32 bytes of the keystream.
     let mut poly_key = [0u8; 32];
     chacha20_xor(key, 0, nonce, &mut poly_key);
-    // The text, con el keystream que sigue.
+    // The text, with the keystream that follows.
     let mut ct = text.to_vec();
     chacha20_xor(key, 1, nonce, &mut ct);
     let tag = poly1305_ietf(&poly_key, aad, &ct);
@@ -332,7 +332,7 @@ pub fn seal(
     out
 }
 
-/// Opens the text with ChaCha20Poly1305, the AEAD de la RFC 8439.
+/// Opens the text with ChaCha20Poly1305, the AEAD of RFC 8439.
 ///
 /// It is `None` when the tag does not match.
 pub fn open(
@@ -373,7 +373,7 @@ fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
 mod tests {
     use super::*;
 
-    /// El AEAD completo, contra la biblioteca de Rust.
+    /// The full AEAD, against the Rust library.
     #[test]
     fn the_aead_against_the_library() {
         use chacha20poly1305::aead::{Aead, KeyInit, Payload};
@@ -400,7 +400,7 @@ mod tests {
         assert!(super::open(&key, &nonce, aad, &ours).is_none());
     }
 
-    /// El tag, contra la biblioteca de Rust.
+    /// The tag, against the Rust library.
     #[test]
     fn against_the_library() {
         use poly1305::universal_hash::{KeyInit, UniversalHash};

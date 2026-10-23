@@ -72,15 +72,21 @@ pub fn device_flow(mgmt: &mut crate::mgmt::MgmtClient) -> Result<String, String>
     let resp = http_post(&cfg.device_auth_endpoint, &body)?;
     let device_code = json_str(&resp, "device_code").ok_or("no device_code")?;
     let user_code = json_str(&resp, "user_code").ok_or("no user_code")?;
+    let verification_uri_complete = json_str(&resp, "verification_uri_complete");
     let verification_uri = json_str(&resp, "verification_uri")
-        .or_else(|| json_str(&resp, "verification_uri_complete"))
         .ok_or("no verification_uri")?;
+    let url = verification_uri_complete.clone().unwrap_or_else(|| {
+        format!("{}?user_code={}", verification_uri, user_code)
+    });
     let interval: u64 = json_str(&resp, "interval")
         .and_then(|s| s.parse().ok())
         .unwrap_or(5);
 
     eprintln!("Open this URL in a browser: {}", verification_uri);
-    eprintln!("Enter this code: {}", user_code);
+    eprintln!("And enter this code: {}", user_code);
+    if let Some(complete) = verification_uri_complete {
+        eprintln!("Or open this link directly: {}", complete);
+    }
 
     // Poll the token endpoint.
     loop {

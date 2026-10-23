@@ -296,11 +296,11 @@ mod tests {
         assert_eq!(&answer[..2], &[0x12, 0x34]);
         assert!(n >= 12);
     }
-    /// Las consultas del dominio de la red van a los servidores de su
-    /// grupo, y las demas a los del grupo principal.
+    /// The queries of the network domain go to the servers of their
+    /// group, and the rest to those of the main group.
     #[test]
     fn the_queries_of_the_domain_go_to_their_group() {
-            // La consulta de "peer.netbird.selfhosted".
+            // The query of "peer.netbird.selfhosted".
             let mut query = vec![0xab, 0xcd, 0x01, 0x00, 0, 1, 0, 0, 0, 0, 0, 0];
             for label in ["peer", "netbird", "selfhosted"] {
                 query.push(label.len() as u8);
@@ -322,14 +322,14 @@ mod tests {
                 stop: Arc::new(AtomicBool::new(false)),
             };
 
-            // La consulta del dominio de la red va a su grupo.
+            // The query of the network domain goes to its group.
             assert_eq!(
                 resolver.servers_for(&query),
                 vec![group_server],
                 "the query of the domain goes to its group"
             );
 
-            // La de otro nombre va al grupo principal.
+            // The one of another name goes to the main group.
             let mut other = vec![0xab, 0xcd, 0x01, 0x00, 0, 1, 0, 0, 0, 0, 0, 0];
             other.push(7);
             other.extend_from_slice(b"example");

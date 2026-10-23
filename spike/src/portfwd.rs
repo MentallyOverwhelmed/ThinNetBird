@@ -84,7 +84,7 @@ pub fn start(spec: &str) -> Result<(), String> {
     };
     if rc < 0 {
         unsafe { libc::close(fd) };
-        return Err(format!("port forward: bind {}: errno {}", local_port, unsafe { *libc::__errno_location() }));
+        return Err(format!("port forward: bind {}: errno {}", local_port, std::io::Error::last_os_error().raw_os_error().unwrap_or(0)));
     }
     if unsafe { libc::listen(fd, 16) } < 0 {
         unsafe { libc::close(fd) };
