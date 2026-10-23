@@ -164,6 +164,8 @@ pub struct Options {
     pub relay: bool,
     /// Enable the port forwarding.
     pub port_forwarding: bool,
+    /// Connect to the peers only when there is traffic.
+    pub lazy_connection: bool,
 }
 
 impl Default for Options {
@@ -187,6 +189,7 @@ impl Default for Options {
             routing: false,
             relay: false,
             port_forwarding: false,
+            lazy_connection: false,
         }
     }
 }
@@ -204,9 +207,16 @@ pub fn up(
     key: crate::nacl::PeerKey,
 ) -> Result<Client, String> {
     let iface = opts.interface.as_str();
+    let mut opts = opts.clone();
     let mut mgmt = MgmtClient::connect(host, 443, key)?;
     let meta = MgmtClient::peer_meta(hostname);
-    let login = mgmt.login(setup_key, meta)?;
+    // If no setup key is given, use the OAuth device flow to get a JWT.
+    let jwt = if setup_key.is_empty() {
+        crate::oauth::device_flow(&mut mgmt).unwrap_or_default()
+    } else {
+        String::new()
+    };
+    let login = mgmt.login(setup_key, &jwt, meta)?;
     let peer_config = login.peer_config.clone().unwrap_or_default();
     let netbird_config = login.netbird_config.clone().unwrap_or_default();
 
@@ -221,6 +231,9 @@ pub fn up(
         1280
     };
     let fqdn = peer_config.fqdn.clone();
+    if peer_config.lazy_connection_enabled {
+        opts.lazy_connection = true;
+    }
 
     let signal_uri = netbird_config
         .signal

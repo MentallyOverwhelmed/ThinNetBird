@@ -119,7 +119,8 @@ impl Cli {
     /// The path of the state file.
     pub fn state_path(&self) -> PathBuf {
         let from_env = std::env::var("NB_CONFIG").ok();
-        State::path(self.flag("config").or(from_env.as_deref()))
+        let from_profile = self.flag("profile").map(|p| format!("/var/lib/netbird/{}.json", p));
+        State::path(self.flag("config").or(from_env.as_deref()).or(from_profile.as_deref()))
     }
 }
 
