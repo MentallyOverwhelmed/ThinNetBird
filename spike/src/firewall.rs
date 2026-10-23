@@ -210,6 +210,10 @@ pub struct FirewallRule {
     pub port: String,
     /// The action: "accept" or "drop".
     pub action: String,
+    /// The source address, when the rule has one.
+    pub source: String,
+    /// The destination address, when the rule has one.
+    pub destination: String,
 }
 
 /// Installs the firewall rules of the peers with nftables.
@@ -234,10 +238,25 @@ pub fn apply_firewall(rules: &[FirewallRule]) -> Result<(), String> {
         } else {
             format!(" dport {}", r.port)
         };
+        let source = if r.source.is_empty() {
+            String::new()
+        } else {
+            format!(" ip saddr {}", r.source)
+        };
+        let destination = if r.destination.is_empty() {
+            String::new()
+        } else {
+            format!(" ip daddr {}", r.destination)
+        };
         let action = if r.action == "drop" { "drop" } else { "accept" };
+        let proto = if r.protocol == "any" {
+            String::new()
+        } else {
+            r.protocol.clone()
+        };
         script.push_str(&format!(
-            "  chain forward {{ {} {} {}{} {} }}\n",
-            direction, protocol, protocol, port, action
+            "  chain forward {{ {}{}{}{} {} {} }}\n",
+            direction, source, destination, if proto.is_empty() { String::new() } else { format!(" {}", proto) }, port, action
         ));
     }
     script.push_str("}\n");
@@ -271,4 +290,65 @@ pub fn flush_firewall() {
         .stdout(Stdio::Null)
         .stderr(Stdio::Null)
         .status();
+}
+
+/// Installs an IPv6 route through the tunnel.
+pub fn add_route6(
+    iface: &str,
+    network: &str,
+    gateway: std::net::Ipv6Addr,
+    metric: u32,
+) -> Result<(), String> {
+    let out = Command::new("ip")
+        .args([
+            "-6",
+            "route",
+            "replace",
+            network,
+            "dev",
+            iface,
+            "via",
+            &gateway.to_string(),
+        ])
+        .args(["metric", &metric.to_string()])
+        .stdout(Stdio::Null)
+        .stderr(Stdio::Piped)
+        .output()
+        .map_err(|e| format!("route6: {}", e))?;
+    if !out.status.success() {
+        return Err(format!(
+            "route6 {} via {}: {}",
+            network,
+            gateway,
+            String::from_utf8_lossy(&out.stderr).trim_ascii()
+        ));
+    }
+    Ok(())
+}
+
+/// Adds the IPv6 host route of a single address of the network.
+pub fn add_host_route6(iface: &str, addr: std::net::Ipv6Addr) -> Result<(), String> {
+    let out = Command::new("ip")
+        .args([
+            "-6",
+            "route",
+            "replace",
+            &format!("{}/128", addr),
+            "dev",
+            iface,
+            "scope",
+            "link",
+        ])
+        .stdout(Stdio::Null)
+        .stderr(Stdio::Piped)
+        .output()
+        .map_err(|e| format!("route6: {}", e))?;
+    if !out.status.success() {
+        return Err(format!(
+            "route6 {}: {}",
+            addr,
+            String::from_utf8_lossy(&out.stderr).trim_ascii()
+        ));
+    }
+    Ok(())
 }

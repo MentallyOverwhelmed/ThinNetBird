@@ -407,6 +407,16 @@ pub fn up(
             eprintln!("  set_address({}, {}) failed: {}", iface, ip, e);
         }
     }
+    // The IPv6 overlay address, if the network has one.
+    if peer_config.address_v6.len() >= 17 {
+        let mut oct = [0u8; 16];
+        oct.copy_from_slice(&peer_config.address_v6[..16]);
+        let prefix = peer_config.address_v6[16];
+        let ip = std::net::Ipv6Addr::from(oct);
+        if let Err(e) = crate::ifaddrs::set_address6(iface, ip, prefix) {
+            eprintln!("  set_address6({}, {}) failed: {}", iface, ip, e);
+        }
+    }
     crate::ifaddrs::set_link_up(iface, true).map_err(|e| format!("link up: {}", e))?;
     // The packets the kernel sends through the interface carry the mark, so
     // the rule of the exit node does not send the traffic of the tunnel
@@ -475,6 +485,13 @@ pub fn up(
                 .and_then(|ip| ip.parse::<std::net::Ipv4Addr>().ok())
             {
                 let _ = crate::firewall::add_host_route(iface, addr);
+            }
+            if let Some(addr) = allowed
+                .split('/')
+                .next()
+                .and_then(|ip| ip.parse::<std::net::Ipv6Addr>().ok())
+            {
+                let _ = crate::firewall::add_host_route6(iface, addr);
             }
         }
     }
@@ -548,7 +565,22 @@ pub fn up(
                 protocol: protocol.to_string(),
                 port: r.port.clone(),
                 action: action.to_string(),
+                source: String::new(),
+                destination: String::new(),
             });
+        }
+        // Block access to the local networks from the tunnel.
+        if opts.block_lan_access {
+            for net in &["10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16"] {
+                rules.push(crate::firewall::FirewallRule {
+                    direction: "in".to_string(),
+                    protocol: "any".to_string(),
+                    port: String::new(),
+                    action: "drop".to_string(),
+                    source: String::new(),
+                    destination: net.to_string(),
+                });
+            }
         }
         if let Err(e) = crate::firewall::apply_firewall(&rules) {
             eprintln!("  firewall: {}", e);
@@ -1333,6 +1365,13 @@ impl Client {
                 {
                     let _ = crate::firewall::add_host_route(&self.iface, addr);
                 }
+                if let Some(addr) = a
+                    .split('/')
+                    .next()
+                    .and_then(|ip| ip.parse::<std::net::Ipv6Addr>().ok())
+                {
+                    let _ = crate::firewall::add_host_route6(&self.iface, addr);
+                }
             }
         }
 
@@ -1361,6 +1400,8 @@ impl Client {
                     protocol: protocol.to_string(),
                     port: r.port.clone(),
                     action: action.to_string(),
+                    source: String::new(),
+                    destination: String::new(),
                 });
             }
             let _ = crate::firewall::apply_firewall(&rules);
@@ -1428,21 +1469,43 @@ impl Client {
             if network == "0.0.0.0/0" {
                 continue;
             }
-            if let Some(gateway) = self
-                .peers
-                .iter()
-                .find(|p| &p.wg_pubkey == peer)
-                .and_then(|p| {
-                    p.allowed_ips
-                        .iter()
-                        .filter_map(|a| a.split('/').next())
-                        .find_map(|ip| ip.parse::<std::net::Ipv4Addr>().ok())
-                })
-            {
-                if let Err(e) =
-                    crate::firewall::add_route(&self.iface, network, gateway, 100)
+            // The gateway comes from the allowed IPs of the peer.
+            let is_v6 = network.contains(':');
+            if is_v6 {
+                if let Some(gateway) = self
+                    .peers
+                    .iter()
+                    .find(|p| &p.wg_pubkey == peer)
+                    .and_then(|p| {
+                        p.allowed_ips
+                            .iter()
+                            .filter_map(|a| a.split('/').next())
+                            .find_map(|ip| ip.parse::<std::net::Ipv6Addr>().ok())
+                    })
                 {
-                    eprintln!("  route {}: {}", network, e);
+                    if let Err(e) =
+                        crate::firewall::add_route6(&self.iface, network, gateway, 100)
+                    {
+                        eprintln!("  route {}: {}", network, e);
+                    }
+                }
+            } else {
+                if let Some(gateway) = self
+                    .peers
+                    .iter()
+                    .find(|p| &p.wg_pubkey == peer)
+                    .and_then(|p| {
+                        p.allowed_ips
+                            .iter()
+                            .filter_map(|a| a.split('/').next())
+                            .find_map(|ip| ip.parse::<std::net::Ipv4Addr>().ok())
+                    })
+                {
+                    if let Err(e) =
+                        crate::firewall::add_route(&self.iface, network, gateway, 100)
+                    {
+                        eprintln!("  route {}: {}", network, e);
+                    }
                 }
             }
         }
