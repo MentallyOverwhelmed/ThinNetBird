@@ -28,6 +28,22 @@ ICE/STUN connectivity checks, the NAT traversal, the endpoint keepalive,
 the relay fallback, the DNS resolver, the exit node, the firewall rules,
 the port forwarding and the SOCKS5 proxy.
 
+## Peer identity
+
+The identity of a peer *is* its WireGuard private key, so the client keeps it in
+`/var/lib/netbird/peer.key` (next to the state file, `--config` moves both).
+
+* Keep that file: the next `up` logs in **as the same peer** — same overlay IP,
+  same entries in the dashboard — even when the setup key that registered it was
+  single use.
+* Without it a new key is generated and the management server sees a new peer.
+  On a machine that restarts the client at every boot that is one stale peer per
+  boot, which is why the file is worth persisting (an init script can copy it
+  back, or point `--config` at a directory that survives reboots).
+* The key is never rotated on reconnect: rotating it would register a new peer
+  every time the tunnel is re-established. Use a **reusable** setup key if the
+  peer will ever have to register again from scratch.
+
 ## Sizes (static musl, stripped)
 
 | Target | Bytes | KiB | Under 512 KiB? |

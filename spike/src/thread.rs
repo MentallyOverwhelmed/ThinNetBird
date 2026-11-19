@@ -7,6 +7,11 @@
 //! backtrace would not be seen by anybody.
 //!
 //! The threads are detached: the client does not wait for them.
+//!
+//! Every thread is named.  `ps` and `/proc/PID/task/*/comm` are the only
+//! window into the process on a router, and without a name a thread that
+//! burns a third of the core looks exactly like the five that wait: the
+//! accounting has to be told apart by the id, which changes on every run.
 
 use std::ffi::c_void;
 
@@ -16,15 +21,36 @@ use std::ffi::c_void;
 /// the client do not recurse, so half of that is enough.
 const STACK: usize = 512 * 1024;
 
+/// What a thread runs: its name and its work.
+struct Task {
+    name: &'static str,
+    work: Box<dyn FnOnce() + Send>,
+}
+
 /// Starts a thread with the work.
 pub fn spawn<F>(f: F)
 where
     F: FnOnce() + Send + 'static,
 {
-    // The closure goes to the heap, and the pointer to it is what the
-    // thread receives.
-    let boxed: Box<Box<dyn FnOnce() + Send>> = Box::new(Box::new(f));
-    let raw = Box::into_raw(boxed) as *mut c_void;
+    spawn_named("tnb", f)
+}
+
+/// Starts a thread with the work, under a name.
+///
+/// The name is what `/proc/PID/task/<id>/comm` shows, so a thread that
+/// misbehaves can be named in a measurement instead of identified by a
+/// thread id that is different on every start.  The kernel keeps 15 bytes.
+pub fn spawn_named<F>(name: &'static str, f: F)
+where
+    F: FnOnce() + Send + 'static,
+{
+    let task = Box::new(Task {
+        name,
+        work: Box::new(f),
+    });
+    // The task goes to the heap, and the pointer to it is what the thread
+    // receives.
+    let raw = Box::into_raw(task) as *mut c_void;
     unsafe {
         let mut attr: libc::pthread_attr_t = std::mem::zeroed();
         libc::pthread_attr_init(&mut attr);
@@ -37,15 +63,44 @@ where
         if rc != 0 {
             // The thread could not be started: the work is done here, so
             // the client does not lose it.
-            let f = Box::from_raw(raw as *mut Box<dyn FnOnce() + Send>);
-            f();
+            let task = Box::from_raw(raw as *mut Task);
+            (task.work)();
         }
     }
 }
 
 /// The function that the thread runs.
 extern "C" fn trampoline(raw: *mut c_void) -> *mut c_void {
-    let f = unsafe { Box::from_raw(raw as *mut Box<dyn FnOnce() + Send>) };
-    f();
+    let task = unsafe { Box::from_raw(raw as *mut Task) };
+    if let Ok(name) = std::ffi::CString::new(task.name) {
+        // The libc call is the portable way, but this kernel only takes the
+        // name of the calling thread from its own file, so both are used: the
+        // second one is what makes the name visible in `/proc` here.
+        unsafe { libc::pthread_setname_np(libc::pthread_self(), name.as_ptr()) };
+        set_name_directly(&name);
+    }
+    (task.work)();
     std::ptr::null_mut()
+}
+
+/// Writes the name of the calling thread to `/proc/self/task/<tid>/comm`.
+///
+/// The kernel only accepts this for a thread of the calling process, which is
+/// exactly what this is, so it works even where the libc call does not.
+fn set_name_directly(name: &std::ffi::CString) {
+    unsafe {
+        let tid = libc::syscall(libc::SYS_gettid) as i32;
+        let path = std::ffi::CString::new(format!("/proc/self/task/{}/comm", tid))
+            .unwrap_or_else(|_| std::ffi::CString::new("/proc/self/comm").unwrap());
+        let fd = libc::open(path.as_ptr(), libc::O_WRONLY | libc::O_CLOEXEC);
+        if fd < 0 {
+            return;
+        }
+        let bytes = name.as_bytes();
+        let n = libc::write(fd, bytes.as_ptr() as *const libc::c_void, bytes.len());
+        if n < 0 && std::env::var("TNB_DEBUG_THREAD").is_ok() {
+            eprintln!("thread: the name was not written: {}", std::io::Error::last_os_error());
+        }
+        libc::close(fd);
+    }
 }

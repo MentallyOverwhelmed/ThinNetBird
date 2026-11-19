@@ -168,7 +168,22 @@ impl Command {
         if self.stdin == Stdio::Piped {
             pipe(&mut in_pipe)?;
         }
-        let (pid, out_fd, err_fd) = self.spawn_raw_with(in_pipe)?;
+        let (pid, out_fd, err_fd) = match self.spawn_raw_with(in_pipe) {
+            Ok(v) => v,
+            Err(e) => {
+                // Nothing ran: the ends of the standard input pipe are the
+                // client's and nobody else closes them.
+                unsafe {
+                    if in_pipe[0] >= 0 {
+                        libc::close(in_pipe[0]);
+                    }
+                    if in_pipe[1] >= 0 {
+                        libc::close(in_pipe[1]);
+                    }
+                }
+                return Err(e);
+            }
+        };
         // The child has the copies of the ends of the pipes.
         let stdin = if self.stdin == Stdio::Piped {
             unsafe {
@@ -272,6 +287,22 @@ impl Command {
             );
             libc::posix_spawn_file_actions_destroy(&mut actions);
             if rc != 0 {
+                // The program did not start at all (a missing binary: this
+                // firmware has no `nft`, for instance).  The pipes made for it
+                // have to be closed here, or every attempt leaks two
+                // descriptors per piped stream for the life of the process --
+                // measured on the router: 30 pipe descriptors after a few
+                // hours, all of them from failed `nft --version` probes.
+                unsafe {
+                    if self.stdout == Stdio::Piped {
+                        libc::close(out_pipe[0]);
+                        libc::close(out_pipe[1]);
+                    }
+                    if self.stderr == Stdio::Piped {
+                        libc::close(err_pipe[0]);
+                        libc::close(err_pipe[1]);
+                    }
+                }
                 return Err(std::io::Error::from_raw_os_error(rc));
             }
             // The child has the copies of the ends of the pipes.
@@ -301,8 +332,13 @@ impl Command {
 }
 
 /// Makes a pipe.
+///
+/// `O_CLOEXEC` on both ends: a child of the client must not inherit the ends of
+/// a pipe that belongs to the client, or `read_all` never sees the end of the
+/// stream (the child keeps the write end open) and the descriptor stays alive
+/// as long as that child runs.
 fn pipe(fds: &mut [i32; 2]) -> std::io::Result<()> {
-    let rc = unsafe { libc::pipe(fds.as_mut_ptr()) };
+    let rc = unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_CLOEXEC) };
     if rc != 0 {
         return Err(std::io::Error::last_os_error());
     }

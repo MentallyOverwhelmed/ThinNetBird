@@ -165,11 +165,22 @@ impl Read for TlsStream {
         }
         let n = unsafe { ffi::tnb_tls_read(self.state.0, buf.as_mut_ptr(), buf.len()) };
         if n < 0 {
-            // The library waits for the socket with its own way: the
-            // error is only real when the connection is gone.
+            // The library returns a negative value both when the socket has
+            // nothing to give yet (the read timed out) and when the connection
+            // failed; only the second one has an error to report.
+            //
+            // Reporting the timeout as `Ok(0)` is a bug with consequences: in
+            // `Read` that means end of file, so every read that timed out
+            // looked like a closed connection and the caller threw away a
+            // healthy TLS session and did the handshake again.  Measured on the
+            // router: the writer of the signal channel spent a third of the
+            // core doing handshakes.
             let err = self.error();
             if err == "no error" {
-                return Ok(0);
+                return Err(io::Error::new(
+                    io::ErrorKind::WouldBlock,
+                    "the socket of TLS has nothing to read yet",
+                ));
             }
             eprintln!("tls: {}", err);
             return Err(io::Error::new(io::ErrorKind::Other, "tls error"));

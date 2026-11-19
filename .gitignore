@@ -19,3 +19,4 @@ dist/
 # Release artifacts
 /release/
 /.release-test/
+build-out/
