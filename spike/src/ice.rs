@@ -390,6 +390,16 @@ impl IceSession {
                 msg.iter().map(|b| format!("{:02x}", b)).collect::<String>()
             );
         }
+        // Checks that never get an answer must not pile up in `pending`: it is
+        // only emptied by on_response(), so a peer that does not answer (or
+        // answers from another address) leaves one entry here every two
+        // seconds, for ever.  Measured on the router with the tunnel idle:
+        // ~240 kB/min of RSS that never comes back.  A check that has not been
+        // answered in ten seconds is not going to be.
+        const PENDING_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+        let now = std::time::Instant::now();
+        self.pending
+            .retain(|p| now.saturating_duration_since(p.sent_at) < PENDING_TIMEOUT);
         self.pending.push(PendingCheck {
             tx_id,
             candidate: Candidate {

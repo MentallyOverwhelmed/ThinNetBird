@@ -81,6 +81,14 @@ pub struct Client {
     ice_events: Receiver<IceEvent>,
     /// Pending STUN transaction used to discover the reflexive address.
     pending_stun: Option<([u8; 12], SocketAddr)>,
+    /// Fingerprint of the candidate list already queued for every peer, so the
+    /// trickle does not become a flood.
+    sent_candidates: HashMap<String, u64>,
+    /// When the offer was last queued for every peer.
+    last_offer_to: HashMap<String, std::time::Instant>,
+    /// The last offer answered for every peer (its ufrag and session id) and
+    /// when, so a peer that repeats it does not get a new answer.
+    answered: HashMap<String, (u64, std::time::Instant)>,
     /// Last time the endpoint of a peer was restored.
     last_refresh: HashMap<String, std::time::Instant>,
     /// Whether the route of the exit node is already installed.
@@ -201,22 +209,28 @@ impl Default for Options {
 
 /// Connects and brings the tunnel up.
 ///
-/// The `key` is the identity of the peer: resolved from `NB_PRIVATE_KEY`
-/// when the host logs in again as a peer that is already registered, or a
-/// fresh one otherwise.
+/// The `key` is the identity of the peer: resolved from `NB_PRIVATE_KEY` or
+/// from the key file of the previous run when the host logs in again as a peer
+/// that is already registered, or a fresh one otherwise.  `reuse_identity` says
+/// which of the two it is.
 pub fn up(
     host: &str,
     setup_key: &str,
     hostname: &str,
     opts: &Options,
     key: crate::nacl::PeerKey,
+    reuse_identity: bool,
 ) -> Result<Client, String> {
     let iface = opts.interface.as_str();
     let mut opts = opts.clone();
     let mut mgmt = MgmtClient::connect(host, 443, key)?;
     let meta = MgmtClient::peer_meta(hostname);
-    // If no setup key is given, use the OAuth device flow to get a JWT.
-    let jwt = if setup_key.is_empty() {
+    // The device flow is only for a first registration without a setup key: it
+    // prints a URL and waits for a human.  When the key of an already
+    // registered peer was restored there is nothing to authenticate - the
+    // management recognises the peer by its public key - so running the flow
+    // here would block the client on a URL nobody is going to open.
+    let jwt = if setup_key.is_empty() && !reuse_identity {
         crate::oauth::device_flow(&mut mgmt).unwrap_or_default()
     } else {
         String::new()
@@ -276,7 +290,7 @@ pub fn up(
     let mgmt_key = mgmt.key().clone();
     let priv_key = mgmt_key.private_bytes();
     let (sync_tx, sync_rx) = std::sync::mpsc::channel::<pb::SyncResponse>();
-    crate::thread::spawn(move || {
+    crate::thread::spawn_named("tnb-mgmt", move || {
         let mut mgmt = mgmt;
         loop {
             match mgmt.sync_next(sync_stream) {
@@ -608,7 +622,7 @@ pub fn up(
                 });
             }
         }
-        if let Err(e) = crate::firewall::apply_firewall(&rules) {
+        if let Err(e) = crate::firewall::apply_firewall(&rules, &opts.interface) {
             eprintln!("  firewall: {}", e);
         }
     }
@@ -744,6 +758,9 @@ pub fn up(
         public_addr: None,
         ice_events: events,
         pending_stun: None,
+        sent_candidates: HashMap::new(),
+        last_offer_to: HashMap::new(),
+        answered: HashMap::new(),
         options: opts.clone(),
         public_key,
         resolver,
@@ -829,7 +846,7 @@ pub fn spawn_relay_reader(
     outgoing: Receiver<Vec<u8>>,
 ) -> Receiver<RelayEvent> {
     let (tx, rx) = mpsc::channel();
-    crate::thread::spawn(move || {
+    crate::thread::spawn_named("tnb-relay", move || {
         let mut relay = relay;
         loop {
             // The messages that the client sends go first, so the peers do
@@ -893,7 +910,7 @@ pub fn spawn_signal_reader(
 ) -> Receiver<SignalEvent> {
     let (tx, rx) = mpsc::channel();
     let host = host.to_string();
-    crate::thread::spawn(move || {
+    crate::thread::spawn_named("tnb-signal", move || {
         let mut sig = match SignalClient::connect_receiver(&host, port, key) {
             Ok(s) => s,
             Err(e) => {
@@ -935,8 +952,15 @@ pub fn run(
 ) {
     let start = Instant::now();
     let mut last_offer = Instant::now() - Duration::from_secs(60);
+    let mut last_state = Instant::now() - Duration::from_secs(60);
 
-    while duration.map(|d| start.elapsed() < d).unwrap_or(true) && !crate::ANDROID_STOP.load(std::sync::atomic::Ordering::Relaxed) {
+    // Per-phase accounting of what the loop leaks, printed every 30 s.  The
+    // allocation counter alone says how much; this says where.
+    let mut phase = [0i64; 5];   // signal, map, ice, tun, checks
+    let mut last_phase = Instant::now();
+
+    while duration.map(|d| start.elapsed() < d).unwrap_or(true) && !crate::STOP.load(std::sync::atomic::Ordering::Relaxed) {
+        let m0 = crate::counting_alloc::net();
         // Process the signal events (non blocking).
         while let Ok(ev) = events.try_recv() {
             match ev {
@@ -949,11 +973,15 @@ pub fn run(
             }
         }
 
+        let m1 = crate::counting_alloc::net();
+
         // The updates of the map of the network: the peers that come and
         // the peers that go.
         while let Ok(resp) = client.sync_events.try_recv() {
             client.apply_map_update(resp);
         }
+
+        let m1b = crate::counting_alloc::net();
 
         // Process the ICE socket events.
         while let Ok(ev) = client.ice_events_try_recv() {
@@ -966,23 +994,20 @@ pub fn run(
                                     if let Some((tx_id, _)) = &client.pending_stun {
                                         if *tx_id == msg.tx_id {
                                             if let Some(addr) = msg.xor_mapped_address {
-                                                // The candidate holds the public
-                                                // address and port, and the
-                                                // related address is the local
-                                                // one the mapping was made
-                                                // from.
-                                                let mut c = Candidate::new(
-                                                    CandidateType::Srflx,
-                                                    addr.ip(),
-                                                    addr.port(),
-                                                    1,
-                                                );
-                                                c.raddr = client.ice.local_addr;
-                                                c.rport = Some(client.ice.local_port);
-                                                eprintln!("  srflx candidate: {}", c.to_ice_string());
+                                                if std::env::var("TNB_DEBUG_ICE").is_ok() {
+                                                    eprintln!(
+                                                        "  srflx candidate: {}:{}",
+                                                        addr.ip(),
+                                                        addr.port()
+                                                    );
+                                                }
                                                 client.public_addr = Some(addr.ip());
                                                 client.pending_stun = None;
-                                                client.send_candidate_to_peers(&c);
+                                                // The public address is part of the
+                                                // candidate set now: this queues the
+                                                // new list for the peers that do not
+                                                // have it yet, once.
+                                                client.send_candidates();
                                             }
                                         }
                                     }
@@ -1144,6 +1169,8 @@ pub fn run(
             }
         }
 
+        let m1c = crate::counting_alloc::net();
+
         // The packets of the network that the TUN device of the tunnel in
         // userspace gives: they go to the peer that may use the
         // destination as the source.
@@ -1174,10 +1201,19 @@ pub fn run(
 
         // Send the connectivity checks that are due.
         client.ice.run_checks();
+        let m2 = crate::counting_alloc::net();
 
-        // The state changes when a peer connects.
-        if let Some(cb) = on_change.as_mut() {
-            cb(client);
+        // The state file is refreshed here, not on every turn of this loop.
+        // The loop runs ten times a second, and the write rebuilds the whole
+        // State (2.4 kB, one String per peer) and rewrites the file: measured
+        // on the router, that is 24 kB/s of tmpfs writes and about a third of
+        // its only core, with no traffic at all.  Five seconds is far faster
+        // than anything reads that file.
+        if last_state.elapsed() > Duration::from_secs(5) {
+            last_state = Instant::now();
+            if let Some(cb) = on_change.as_mut() {
+                cb(client);
+            }
         }
 
         // Re-send the offers now and then, so that peers that come up later
@@ -1188,6 +1224,36 @@ pub fn run(
         }
 
         std::thread::sleep(Duration::from_millis(100));
+        let m3 = crate::counting_alloc::net();
+        phase[0] += m1 - m0;      // signal events
+        phase[1] += m1b - m1;     // map updates
+        phase[2] += m1c - m1b;    // ICE datagrams
+        phase[3] += m2 - m1c;     // the TUN read
+        phase[4] += m3 - m2;      // the checks and the state file
+        if last_phase.elapsed() > Duration::from_secs(30) {
+            last_phase = Instant::now();
+            eprintln!(
+                "phases: signal {} B  map {} B  ice {} B  tun {} B  checks {} B  (worst {})",
+                phase[0], phase[1], phase[2], phase[3], phase[4],
+                ["signal", "map", "ice", "tun", "checks"]
+                    .iter()
+                    .zip(phase.iter())
+                    .max_by_key(|(_, v)| **v)
+                    .map(|(n, v)| format!("{} {}", n, v))
+                    .unwrap_or_default()
+            );
+            // The traffic of the signal channel, which is what the writer
+            // thread spends its time on: how many messages leave, how many are
+            // lost because the destination peer does not answer, and how many
+            // connections (each one a TLS handshake) had to be opened.
+            eprintln!(
+                "signal: sent {}  timeouts {}  connections {}",
+                crate::signal::SENT.load(std::sync::atomic::Ordering::Relaxed),
+                crate::signal::TIMEOUTS.load(std::sync::atomic::Ordering::Relaxed),
+                crate::signal::REOPENS.load(std::sync::atomic::Ordering::Relaxed),
+            );
+            phase = [0i64; 5];
+        }
     }
 }
 
@@ -1208,11 +1274,36 @@ impl Client {
         }
     }
 
-    /// Sends the offer to every peer and our candidates.
+    /// Sends the offer to the peers that need it.
+    ///
+    /// A peer that is already connected is not offered again: the negotiation
+    /// has finished, and re-offering only makes the peer answer, re-send its
+    /// candidates and restart the checks.  Measured on the router, offering to
+    /// a connected peer every thirty seconds is most of the traffic of the
+    /// signal channel with the tunnel idle.  A connected peer is offered again
+    /// only every five minutes, as a safety net for an endpoint that moved.
     pub fn send_offers(&mut self) {
         let creds = self.ice.creds.clone();
         let payload = format!("{}:{}", creds.ufrag, creds.pwd);
+        let now = std::time::Instant::now();
+        let mut due: Vec<String> = Vec::new();
         for p in &self.peers {
+            let connected = self.connected.contains_key(&p.wg_pubkey);
+            let every = if connected {
+                Duration::from_secs(300)
+            } else {
+                Duration::from_secs(30)
+            };
+            let send = self
+                .last_offer_to
+                .get(&p.wg_pubkey)
+                .map(|t| now.saturating_duration_since(*t) >= every)
+                .unwrap_or(true);
+            if send {
+                due.push(p.wg_pubkey.clone());
+            }
+        }
+        for peer in due {
             let body = sigpb::Body {
                 r#type: sigpb::body::Type::Offer as i32,
                 payload: payload.clone(),
@@ -1228,47 +1319,50 @@ impl Client {
                 relay_server_address: self.relay_urls.first().cloned(),
                 relay_server_ip: self.public_ip(),
             };
-            if let Err(e) = self.signal.send(&p.wg_pubkey, &body) {
-                eprintln!("offer to {} failed: {}", p.fqdn, e);
+            match self.signal.send_queued(&peer, &body) {
+                Ok(true) => {
+                    self.last_offer_to.insert(peer, now);
+                }
+                Ok(false) => {}
+                Err(e) => eprintln!("offer to {} failed: {}", peer, e),
             }
         }
         self.send_candidates();
     }
 
-    /// Sends our candidates to every peer.
+    /// Sends our candidates to the peers that need them, once.
+    ///
+    /// Every offer used to re-send the whole list to every peer of the network
+    /// (7 peers x 8 candidates = 56 unary gRPC calls, each one waiting for the
+    /// destination peer to answer), and the offers arrive every few seconds:
+    /// measured on the router that is the thread that keeps a third of the
+    /// core busy, and the peer that re-offers never converges because it keeps
+    /// receiving the same candidates over and over.
+    ///
+    /// Two rules make it a trickle, which is what ICE is: a peer without a
+    /// session cannot use a candidate (it has no credentials to build a check
+    /// with), and a peer that already has this exact list is skipped.
     pub fn send_candidates(&mut self) {
-        let mut candidates = ice::host_candidates(self.ice.local_port);
-        // The server reflexive candidate is discovered asynchronously: the
-        // reader thread owns the socket, so the response arrives through the
-        // event channel.
-        if self.pending_stun.is_none() {
-            if let Some(stun) = self.stun_servers.first() {
-                match ice::resolve_stun(stun, 3478) {
-                    Ok(server) => {
-                        let tx_id = self.ice.next_transaction_id();
-                        let req = ice::srflx_request(&tx_id);
-                        match self.ice.send(&req, server) {
-                            Ok(_) => {
-                                eprintln!("  stun request sent to {}", server);
-                                self.pending_stun = Some((tx_id, server));
-                            }
-                            Err(e) => eprintln!("  stun error: {}", e),
-                        }
-                    }
-                    Err(e) => eprintln!("  stun error: {}", e),
-                }
+        self.discover_public_addr();
+        let candidates = self.local_candidates();
+        let fingerprint = candidates_fingerprint(&self.ice.creds.ufrag, &candidates);
+        let peers: Vec<String> = self
+            .peers
+            .iter()
+            .map(|p| p.wg_pubkey.clone())
+            .filter(|k| self.ice.has_session(k))
+            .collect();
+        for peer in peers {
+            if self.sent_candidates.get(&peer).copied() == Some(fingerprint) {
+                continue;
             }
-        }
-        eprintln!("  {} local candidates", candidates.len());
-        for c in &candidates {
-            eprintln!("    {}", c.to_ice_string());
-        }
-        for p in &self.peers {
+            let session_id = self.ice.session_id(&peer);
+            let mut queued = true;
             for c in &candidates {
                 let body = sigpb::Body {
                     r#type: sigpb::body::Type::Candidate as i32,
                     payload: c.to_ice_string(),
-                    session_id: None,
+                    session_id: session_id.clone(),
                     wg_listen_port: self.wg_port as u32,
                     net_bird_version: "0.81.2".to_string(),
                     mode: Some(sigpb::Mode { direct: Some(true) }),
@@ -1277,31 +1371,86 @@ impl Client {
                     relay_server_address: None,
                     relay_server_ip: None,
                 };
-                if let Err(e) = self.signal.send(&p.wg_pubkey, &body) {
-                    eprintln!("candidate to {} failed: {}", p.fqdn, e);
-                } else if std::env::var("TNB_DEBUG_ICE").is_ok() {
-                    eprintln!("  candidate sent to {}: {}", p.fqdn, c.to_ice_string());
+                match self.signal.send_queued(&peer, &body) {
+                    Ok(true) => {
+                        if std::env::var("TNB_DEBUG_ICE").is_ok() {
+                            eprintln!("  candidate queued for {}: {}", peer, c.to_ice_string());
+                        }
+                    }
+                    // The queue is full: the list is incomplete, so it does not
+                    // count as sent and the next round tries again.
+                    Ok(false) => {
+                        queued = false;
+                        break;
+                    }
+                    Err(e) => {
+                        eprintln!("candidate to {} failed: {}", peer, e);
+                        queued = false;
+                        break;
+                    }
                 }
+            }
+            if queued {
+                self.sent_candidates.insert(peer, fingerprint);
             }
         }
     }
 
-    /// Sends a single candidate to every peer.
-    fn send_candidate_to_peers(&mut self, c: &Candidate) {
-        for p in &self.peers {
-            let body = sigpb::Body {
-                r#type: sigpb::body::Type::Candidate as i32,
-                payload: c.to_ice_string(),
-                wg_listen_port: self.wg_port as u32,
-                net_bird_version: "0.81.2".to_string(),
-                mode: Some(sigpb::Mode { direct: Some(true) }),
-                features_supported: vec![],
-                rosenpass_config: None,
-                relay_server_address: self.relay_urls.first().cloned(),
-                session_id: self.ice.session_id(&p.wg_pubkey),
-                relay_server_ip: self.public_ip(),
-            };
-            let _ = self.signal.send(&p.wg_pubkey, &body);
+    /// Our local candidates.
+    ///
+    /// The addresses of the tunnel itself are left out: they are only reachable
+    /// through the tunnel that this negotiation is setting up, so they are
+    /// never a usable path and they only add traffic and failed checks.
+    fn local_candidates(&self) -> Vec<Candidate> {
+        let mut candidates = ice::host_candidates(self.ice.local_port);
+        let own: Vec<std::net::IpAddr> = [self.our_ip.as_str(), self.our_ip6.as_str()]
+            .iter()
+            .filter_map(|s| s.parse().ok())
+            .collect();
+        candidates.retain(|c| !own.contains(&c.address));
+        if let Some(addr) = self.public_addr {
+            if !candidates.iter().any(|c| c.address == addr) {
+                let mut c = Candidate::new(CandidateType::Srflx, addr, self.ice.local_port, 1);
+                c.raddr = self.ice.local_addr;
+                c.rport = Some(self.ice.local_port);
+                candidates.push(c);
+            }
+        }
+        if std::env::var("TNB_DEBUG_ICE").is_ok() {
+            for c in &candidates {
+                eprintln!("    local candidate {}", c.to_ice_string());
+            }
+        }
+        candidates
+    }
+
+    /// Asks the STUN server for our public address, when it is not known yet.
+    ///
+    /// The answer arrives through the event channel of the ICE socket, which
+    /// the reader thread owns.
+    fn discover_public_addr(&mut self) {
+        if self.pending_stun.is_some() || self.public_addr.is_some() {
+            return;
+        }
+        let stun = match self.stun_servers.first() {
+            Some(s) => s,
+            None => return,
+        };
+        match ice::resolve_stun(stun, 3478) {
+            Ok(server) => {
+                let tx_id = self.ice.next_transaction_id();
+                let req = ice::srflx_request(&tx_id);
+                match self.ice.send(&req, server) {
+                    Ok(_) => {
+                        if std::env::var("TNB_DEBUG_ICE").is_ok() {
+                            eprintln!("  stun request sent to {}", server);
+                        }
+                        self.pending_stun = Some((tx_id, server));
+                    }
+                    Err(e) => eprintln!("  stun error: {}", e),
+                }
+            }
+            Err(e) => eprintln!("  stun error: {}", e),
         }
     }
 
@@ -1314,6 +1463,16 @@ impl Client {
     fn mark_connected(&mut self, peer: &str, addr: SocketAddr, direct: bool) {
         let known = self.connected.get(peer).copied();
         if known.is_some() && !direct {
+            return;
+        }
+        // An ICE event is raised for every datagram that selects an address, so
+        // this used to reconfigure the peer (routes, tunnel endpoint and the
+        // exit node table, each one a spawn of `ip`) every time.  Measured on
+        // the router: 327 "peer connected" in a few minutes, all of them with
+        // the same endpoint, which is most of the CPU the client was burning
+        // and a steady allocation churn.  If the address did not change there is
+        // nothing to redo.
+        if known == Some(addr) {
             return;
         }
         eprintln!(
@@ -1433,7 +1592,7 @@ impl Client {
                     destination: String::new(),
                 });
             }
-            let _ = crate::firewall::apply_firewall(&rules);
+            let _ = crate::firewall::apply_firewall(&rules, &self.iface);
         }
 
         // The peers that go.
@@ -1848,52 +2007,112 @@ fn free_udp_port() -> Result<u16, String> {
 
 /// Whether a message of the signal server comes from a peer that speaks
 /// Handles an incoming signal message.
+/// Fingerprint of a candidate list: our ufrag and every candidate.
+///
+/// Two equal fingerprints mean the peer already has exactly this list, so
+/// sending it again only costs a round trip through the signal server.
+fn candidates_fingerprint(ufrag: &str, candidates: &[Candidate]) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    ufrag.hash(&mut h);
+    for c in candidates {
+        c.to_ice_string().hash(&mut h);
+    }
+    h.finish()
+}
+
+/// Fingerprint of an offer: its ufrag and its session id.
+///
+/// A peer that repeats the same offer is waiting for the answer it did not
+/// get; a peer that restarted (new session id or new ufrag) is a new
+/// negotiation and has to be answered.
+fn offer_fingerprint(ufrag: &str, session_id: Option<&Vec<u8>>) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    ufrag.hash(&mut h);
+    session_id.hash(&mut h);
+    h.finish()
+}
+
 fn handle_signal_message(client: &mut Client, from: &str, body: &sigpb::Body) {
     let r#type = body.r#type;
-    eprintln!(
-        "signal message from {}: type={} payload={} port={} session=none",
-        from, r#type, body.payload, body.wg_listen_port
-    );
+    // One line per message used to be printed here; with a chatty peer that is
+    // thousands of lines an hour and a measurable amount of the core.
+    if std::env::var("TNB_DEBUG_ICE").is_ok() {
+        eprintln!(
+            "signal message from {}: type={} payload={} port={}",
+            from, r#type, body.payload, body.wg_listen_port
+        );
+    }
     match r#type {
         t if t == sigpb::body::Type::Offer as i32 => {
             if let Some(creds) = IceCredentials::parse(&body.payload) {
-                eprintln!(
-                    "offer from {}: ufrag={} port={} version={}",
-                    from, creds.ufrag, body.wg_listen_port, body.net_bird_version
-                );
+                if std::env::var("TNB_DEBUG_ICE").is_ok() {
+                    eprintln!(
+                        "offer from {}: ufrag={} port={} version={}",
+                        from, creds.ufrag, body.wg_listen_port, body.net_bird_version
+                    );
+                }
                 if let Some(sid) = &body.session_id {
                     client.session_id = sid.clone();
                 }
                 client
                     .ice
-                    .add_session(from, creds, body.session_id.clone(), body.wg_listen_port as u16);
-                // Answer with our credentials.
-                let payload = format!("{}:{}", client.ice.creds.ufrag, client.ice.creds.pwd);
-                let answer = sigpb::Body {
-                    r#type: sigpb::body::Type::Answer as i32,
-                    payload,
-                    session_id: body.session_id.clone(),
-                    wg_listen_port: client.wg_port as u32,
-                    net_bird_version: "0.81.2".to_string(),
-                    mode: Some(sigpb::Mode { direct: Some(true) }),
-                    features_supported: vec![],
-                    rosenpass_config: None,
-                    relay_server_address: client.relay_urls.first().cloned(),
-                    relay_server_ip: client.public_ip(),
-                };
-                match client.signal.send(from, &answer) {
-                    Ok(()) => eprintln!("  answer sent to {}", from),
-                    Err(e) => eprintln!("  answer to {} failed: {}", from, e),
+                    .add_session(from, creds.clone(), body.session_id.clone(), body.wg_listen_port as u16);
+                // Answer with our credentials, once per offer.  The peer
+                // repeats the offer while it waits for the answer, and every
+                // repetition used to produce a new answer *and* the whole
+                // candidate list again: that is the churn that kept the signal
+                // writer at a third of the core.
+                let fingerprint = offer_fingerprint(&creds.ufrag, body.session_id.as_ref());
+                let already = client
+                    .answered
+                    .get(from)
+                    .map(|(f, t)| *f == fingerprint && t.elapsed() < Duration::from_secs(60))
+                    .unwrap_or(false);
+                if already {
+                    if std::env::var("TNB_DEBUG_ICE").is_ok() {
+                        eprintln!("  offer from {} repeated: already answered", from);
+                    }
+                } else {
+                    let payload = format!("{}:{}", client.ice.creds.ufrag, client.ice.creds.pwd);
+                    let answer = sigpb::Body {
+                        r#type: sigpb::body::Type::Answer as i32,
+                        payload,
+                        session_id: body.session_id.clone(),
+                        wg_listen_port: client.wg_port as u32,
+                        net_bird_version: "0.81.2".to_string(),
+                        mode: Some(sigpb::Mode { direct: Some(true) }),
+                        features_supported: vec![],
+                        rosenpass_config: None,
+                        relay_server_address: client.relay_urls.first().cloned(),
+                        relay_server_ip: client.public_ip(),
+                    };
+                    match client.signal.send_queued(from, &answer) {
+                        Ok(true) => {
+                            client
+                                .answered
+                                .insert(from.to_string(), (fingerprint, std::time::Instant::now()));
+                            if std::env::var("TNB_DEBUG_ICE").is_ok() {
+                                eprintln!("  answer queued for {}", from);
+                            }
+                        }
+                        // The queue was full: not answered, so it will be.
+                        Ok(false) => {}
+                        Err(e) => eprintln!("  answer to {} failed: {}", from, e),
+                    }
                 }
                 client.send_candidates();
             }
         }
         t if t == sigpb::body::Type::Answer as i32 => {
             if let Some(creds) = IceCredentials::parse(&body.payload) {
-                eprintln!(
-                    "answer from {}: ufrag={} port={}",
-                    from, creds.ufrag, body.wg_listen_port
-                );
+                if std::env::var("TNB_DEBUG_ICE").is_ok() {
+                    eprintln!(
+                        "answer from {}: ufrag={} port={}",
+                        from, creds.ufrag, body.wg_listen_port
+                    );
+                }
                 if let Some(sid) = &body.session_id {
                     client.session_id = sid.clone();
                 }
@@ -1905,19 +2124,21 @@ fn handle_signal_message(client: &mut Client, from: &str, body: &sigpb::Body) {
         }
         t if t == sigpb::body::Type::Candidate as i32 => {
             if let Some(c) = Candidate::parse(&body.payload) {
-                eprintln!(
-                    "candidate from {}: {} {} ({}:{})",
-                    from,
-                    c.to_ice_string(),
-                    match c.kind {
-                        CandidateType::Host => "host",
-                        CandidateType::Srflx => "srflx",
-                        CandidateType::Prflx => "prflx",
-                        CandidateType::Relay => "relay",
-                    },
-                    c.address,
-                    c.port
-                );
+                if std::env::var("TNB_DEBUG_ICE").is_ok() {
+                    eprintln!(
+                        "candidate from {}: {} {} ({}:{})",
+                        from,
+                        c.to_ice_string(),
+                        match c.kind {
+                            CandidateType::Host => "host",
+                            CandidateType::Srflx => "srflx",
+                            CandidateType::Prflx => "prflx",
+                            CandidateType::Relay => "relay",
+                        },
+                        c.address,
+                        c.port
+                    );
+                }
                 client.ice.add_candidate(from, c);
             }
         }

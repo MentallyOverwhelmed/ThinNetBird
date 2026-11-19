@@ -14,6 +14,55 @@
 
 pub mod blake2;
 pub mod cipher;
+
+// --------------------------------------------------------------- allocator ---
+// Counts every byte the client asks for and gives back, so a leak (asked and
+// never returned) can be told apart from allocator retention (returned but not
+// released to the OS).  A reporter thread prints the net figure every 30 s.
+mod counting_alloc {
+    use std::alloc::{GlobalAlloc, Layout, System};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    pub static ALLOCED: AtomicUsize = AtomicUsize::new(0);
+    pub static FREED: AtomicUsize = AtomicUsize::new(0);
+
+    pub struct Counting;
+
+    unsafe impl GlobalAlloc for Counting {
+        unsafe fn alloc(&self, l: Layout) -> *mut u8 {
+            ALLOCED.fetch_add(l.size(), Ordering::Relaxed);
+            System.alloc(l)
+        }
+        unsafe fn dealloc(&self, p: *mut u8, l: Layout) {
+            FREED.fetch_add(l.size(), Ordering::Relaxed);
+            System.dealloc(p, l)
+        }
+        unsafe fn realloc(&self, p: *mut u8, l: Layout, new: usize) -> *mut u8 {
+            ALLOCED.fetch_add(new, Ordering::Relaxed);
+            FREED.fetch_add(l.size(), Ordering::Relaxed);
+            System.realloc(p, l, new)
+        }
+        unsafe fn alloc_zeroed(&self, l: Layout) -> *mut u8 {
+            ALLOCED.fetch_add(l.size(), Ordering::Relaxed);
+            System.alloc_zeroed(l)
+        }
+    }
+
+    #[global_allocator]
+    pub static A: Counting = Counting;
+
+    pub fn report() {
+        let a = ALLOCED.load(Ordering::Relaxed) as i64;
+        let f = FREED.load(Ordering::Relaxed) as i64;
+        eprintln!("alloc: net {} B  (asked {} B, returned {} B)", a - f, a, f);
+    }
+
+    /// Bytes the process is holding right now (asked minus returned).
+    pub fn net() -> i64 {
+        ALLOCED.load(Ordering::Relaxed) as i64 - FREED.load(Ordering::Relaxed) as i64
+    }
+}
+
 pub mod cli;
 pub mod dns;
 pub mod client;
@@ -78,6 +127,14 @@ pub extern "C" fn pthread_setname_np(
 }
 
 fn main() {
+    // A program that writes to a closed pipe, `thinnetbird status | head` for
+    // instance, has to end the way any other command does.  Rust ignores
+    // SIGPIPE, so the write fails and the panic that follows aborts the
+    // process; restoring the default action avoids that.
+    unsafe {
+        libc::signal(libc::SIGPIPE, libc::SIG_DFL);
+    }
+
     let argv: Vec<String> = std::env::args().skip(1).collect();
     let c = Cli::parse(&argv);
 
@@ -295,6 +352,14 @@ fn cmd_up(c: &Cli) {
         cli::usage_up();
         return;
     }
+    // The default action of SIGTERM ends the process on the spot, leaving the
+    // interface, its routes and the firewall chain of the client behind.  The
+    // handler only records the request: the loop of the client sees it within
+    // 100 ms and runs the same cleanup it runs when it ends by itself.
+    unsafe {
+        libc::signal(libc::SIGTERM, on_stop_signal as libc::sighandler_t);
+        libc::signal(libc::SIGINT, on_stop_signal as libc::sighandler_t);
+    }
     let (host, setup_key) = credentials(c);
     let hostname = c
         .flag("hostname")
@@ -302,10 +367,11 @@ fn cmd_up(c: &Cli) {
         .or_else(|| std::env::var("NB_HOSTNAME").ok())
         .unwrap_or_else(|| "thinnetbird".to_string());
     let opts = options(c);
+    // Default: no limit.  See the note where `run_for` is built.
     let duration: u64 = c
         .flag("duration")
         .and_then(|d| d.parse().ok())
-        .unwrap_or(3600);
+        .unwrap_or(0);
 
     // The sync and nothing more: the login and the map of the network,
     // without the tunnel. It is what the flag --sync asks for.
@@ -319,7 +385,6 @@ fn cmd_up(c: &Cli) {
     // is refused), otherwise a new one is generated. As a last resort the
     // key file of the previous run restores the peer that is registered.
     let (mut peer_key, mut restored) = mgmt::MgmtClient::resolve_key();
-    let mut first_run = true;
     if !restored {
         if let Some(saved) = state::load_key(&c.state_path()) {
             if let Some(bytes) = mgmt::base64_decode(&saved) {
@@ -337,22 +402,38 @@ fn cmd_up(c: &Cli) {
         eprintln!("no setup key: trying the device authorization flow");
     }
 
+    // The key is never rotated.  On the management server a peer IS its public
+    // key, so generating a new one on reconnect registers a new peer and leaves
+    // the old one behind as a dead entry (measured on the AX12: one stale peer
+    // per boot).  The saved identity is kept until the peer is removed from the
+    // network, and the backoff keeps a failing endpoint from being hammered
+    // (the client used to retry every 5 s with no limit).
+    let mut failures: u32 = 0;
+    // How many times this process has reconnected.  Each one leaves threads of
+    // the previous session behind, so after a few the process is replaced.
+    let mut reconnects: u32 = 0;
     loop {
-        if !first_run {
-            // Key rotation: generate a new key on reconnect.
-            peer_key = crate::nacl::PeerKey::generate();
-            restored = false;
-            eprintln!("rotating the key of the peer");
+        if failures > 0 {
+            let wait = std::cmp::min(60, 5 * u64::from(failures));
+            eprintln!("reconnecting in {}s", wait);
+            std::thread::sleep(std::time::Duration::from_secs(wait));
         }
-        first_run = false;
-        let mut c2 = match client::up(&host, &setup_key, &hostname, &opts, peer_key.clone()) {
+        let mut c2 = match client::up(
+            &host,
+            &setup_key,
+            &hostname,
+            &opts,
+            peer_key.clone(),
+            restored,
+        ) {
             Ok(c) => c,
             Err(e) => {
                 eprintln!("up failed: {}", e);
-                std::thread::sleep(std::time::Duration::from_secs(5));
+                failures = failures.saturating_add(1);
                 continue;
             }
         };
+        failures = 0;
 
         println!("connected to {}", host);
         println!("  interface : {}", c2.iface);
@@ -425,11 +506,43 @@ fn cmd_up(c: &Cli) {
         let state_path_for_closure = state_path.clone();
         let host = host.clone();
         let opts = opts.clone();
+        // Kept out of the closure: with --disable-firewall the client must not
+        // touch the router's firewall at all, not even to clean up after itself.
+        let disable_firewall = opts.disable_firewall;
+        // Alongside the client, a line every 30 s with the net bytes the
+        // process is holding, so a leak shows up in the log as a rising figure
+        // instead of an inference from VmRSS.  It is started once for the whole
+        // process: this code is inside the reconnection loop, and a thread that
+        // lives for ever must not be created again on every reconnect.
+        {
+            static ONCE: std::sync::atomic::AtomicBool =
+                std::sync::atomic::AtomicBool::new(false);
+            if !ONCE.swap(true, std::sync::atomic::Ordering::SeqCst) {
+                crate::thread::spawn_named("tnb-report", || loop {
+                    std::thread::sleep(std::time::Duration::from_secs(30));
+                    crate::counting_alloc::report();
+                });
+            }
+        }
+        // How long this session is kept before it is torn down and rebuilt.
+        //
+        // Zero, the default, means "until it fails".  It used to be 3600 s,
+        // which meant a healthy tunnel was dismantled once an hour: measured
+        // on the router, that removes thinwg0 and its routes (a hole of a few
+        // seconds for every host of the LAN) and leaves the threads of the old
+        // session behind (6 threads before the first one, 8 after).  A real
+        // failure still ends the session, and after three of them the process
+        // exits so the supervisor starts a clean one.
+        let run_for = if duration == 0 {
+            None
+        } else {
+            Some(Duration::from_secs(duration))
+        };
         client::run(
             &mut c2,
             events,
             relay_events,
-            Some(Duration::from_secs(duration)),
+            run_for,
             Some(Box::new(move |c: &client::Client| {
                 write_state(c, &host, &opts, &state_path_for_closure);
             })),
@@ -440,7 +553,9 @@ fn cmd_up(c: &Cli) {
         // The resources of the client are released: the SSH server, the
         // firewall rules and the routes of the tunnel.
         sshd::stop();
-        firewall::flush_firewall();
+        if !disable_firewall {
+            firewall::flush_firewall();
+        }
         firewall::flush_routes(&c2.iface);
         // The rule and the table of the exit node go away with the client.
         firewall::remove_rule(
@@ -451,11 +566,30 @@ fn cmd_up(c: &Cli) {
         firewall::flush_table(firewall::ROUTE_TABLE);
         let _ = netlink::delete_interface(&c2.iface);
         State::remove(&c.state_path());
-    }
+
+        // A stop was asked for: the resources are released above and the
+        // process ends here instead of reconnecting.
+        if STOP.load(std::sync::atomic::Ordering::Relaxed) {
+            println!("stopped");
+            return;
+        }
 
         // Reconnect after a failure or a closed stream.
+        //
+        // Each reconnection leaves behind the threads of the previous session
+        // (the sockets belong to the TLS library, so they are not closed with
+        // the client), and every one of them costs its stack: measured on the
+        // router, +3 threads and ~0.5 MB of RSS per reconnect.  After a few the
+        // process is replaced instead, and stage2 starts a clean one within a
+        // minute.
+        reconnects += 1;
+        if reconnects >= 3 {
+            eprintln!("too many reconnections, exiting for the supervisor to restart a clean client");
+            std::process::exit(0);
+        }
         std::thread::sleep(std::time::Duration::from_secs(5));
     }
+}
 
 /// Writes the state file of a connected client.
 fn write_state(
@@ -705,5 +839,17 @@ fn cmd_expose(c: &Cli) {
 }
 
 
-#[allow(dead_code)]
-pub static ANDROID_STOP: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// Set when the client has to stop: a termination signal, or the Android side
+/// asking the service to go away.
+///
+/// The loop of the client reads it every 100 ms, so the cleanup that follows it
+/// runs on the same path for a signal and for a normal end.
+pub static STOP: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Marks the request to stop from a signal.
+///
+/// A signal handler may only do what is async-signal-safe: storing into a
+/// lock-free atomic is, and the work is left to the loop of the client.
+extern "C" fn on_stop_signal(_: libc::c_int) {
+    STOP.store(true, std::sync::atomic::Ordering::Relaxed);
+}

@@ -67,7 +67,13 @@ impl PeerKey {
     }
 
     /// The secretbox key, derived exactly like Go's `box.Precompute`.
-    fn secretbox_key(&self, remote_pub: &[u8; KEY_SIZE]) -> [u8; KEY_SIZE] {
+    ///
+    /// Deriving it is an X25519 operation.  On the router (666 MHz MIPS, no
+    /// 64-bit arithmetic) that is the expensive part of sending a message, so
+    /// a caller that talks to the same peer again keeps the result and uses
+    /// `seal_with_key` / `open_with_key` instead of sealing the whole thing
+    /// again.
+    pub fn secretbox_key(&self, remote_pub: &[u8; KEY_SIZE]) -> [u8; KEY_SIZE] {
         let x25519 = x25519::shared_secret(&self.0, remote_pub).unwrap_or([0u8; KEY_SIZE]);
         // k1 = HSalsa20(zeros16, x25519)
         xsalsa::hsalsa20_key(&x25519, &[0u8; 16])
@@ -106,6 +112,25 @@ impl PeerKey {
         // The order of the pieces: the nonce, the tag and the text.
         xsalsa::open(&key, sealed)
     }
+}
+
+/// Encrypts a message with a secretbox key that was already derived.
+///
+/// The layout is the one of Go: `nonce(24) || tag(16) || ciphertext`.
+pub fn seal_with_key(key: &[u8; KEY_SIZE], msg: &[u8]) -> Vec<u8> {
+    let mut nonce = [0u8; NONCE_SIZE];
+    unsafe {
+        libc::getrandom(nonce.as_mut_ptr() as *mut libc::c_void, NONCE_SIZE, 0);
+    }
+    xsalsa::seal(key, &nonce, msg)
+}
+
+/// Decrypts a message with a secretbox key that was already derived.
+pub fn open_with_key(key: &[u8; KEY_SIZE], sealed: &[u8]) -> Option<Vec<u8>> {
+    if sealed.len() < NONCE_SIZE + TAG_SIZE {
+        return None;
+    }
+    xsalsa::open(key, sealed)
 }
 
 /// Standard base64 with padding (the WireGuard key format).

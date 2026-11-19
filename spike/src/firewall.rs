@@ -220,13 +220,13 @@ pub struct FirewallRule {
 ///
 /// The rules go in their own table, so they can be removed at once when the
 /// client goes down.
-pub fn apply_firewall(rules: &[FirewallRule]) -> Result<(), String> {
+pub fn apply_firewall(rules: &[FirewallRule], iface: &str) -> Result<(), String> {
     let mut script = String::new();
     script.push_str("table inet thinnetbird {\n");
     for r in rules {
         let direction = match r.direction.as_str() {
-            "in" => "iifname \"wg0\"",
-            _ => "oifname \"wg0\"",
+            "in" => format!("iifname \"{}\"", iface),
+            _ => format!("oifname \"{}\"", iface),
         };
         let protocol = match r.protocol.as_str() {
             "tcp" => "tcp",
@@ -286,19 +286,36 @@ pub fn apply_firewall(rules: &[FirewallRule]) -> Result<(), String> {
     }
 
     // Fall back to iptables.
+    //
+    // The rules live in a chain of the client's own.  Flushing the built-in
+    // FORWARD chain deletes the router's jumps (`-j forwarding_rule`,
+    // `-j forward`) and, because its policy is DROP, that leaves the whole LAN
+    // without internet while the router itself keeps working.
     if Command::new("iptables").arg("--version").stdout(Stdio::Null).stderr(Stdio::Null).status().is_ok() {
-        // Flush the old rules.
-        let _ = Command::new("iptables").args(["-F", "FORWARD"]).status();
+        let _ = Command::new("iptables").args(["-N", CHAIN]).status();
+        let _ = Command::new("iptables").args(["-F", CHAIN]).status();
+        let present = Command::new("iptables")
+            .args(["-C", "FORWARD", "-j", CHAIN])
+            .stdout(Stdio::Null)
+            .stderr(Stdio::Null)
+            .status()
+            .map(|s| s.success())
+            .unwrap_or(false);
+        if !present {
+            let _ = Command::new("iptables")
+                .args(["-I", "FORWARD", "1", "-j", CHAIN])
+                .status();
+        }
         for r in rules {
             let mut args: Vec<&str> = Vec::new();
             args.push("-A");
-            args.push("FORWARD");
+            args.push(CHAIN);
             let iface_match = match r.direction.as_str() {
                 "in" => "-i",
                 _ => "-o",
             };
             args.push(iface_match);
-            args.push("wg0");
+            args.push(iface);
             if !r.protocol.is_empty() && r.protocol != "any" {
                 args.push("-p");
                 args.push(&r.protocol);
@@ -328,7 +345,18 @@ pub fn apply_firewall(rules: &[FirewallRule]) -> Result<(), String> {
     Ok(())
 }
 
+/// The chain that holds the rules of the tunnel in the iptables fallback.
+pub const CHAIN: &str = "TNB_FORWARD";
+
 /// Removes the firewall rules of the client.
+///
+/// Only what the client created itself.  A blanket `iptables -F FORWARD` was
+/// here, and on a router it is destructive: measured on the AX12, one client
+/// disconnect left the **whole LAN without internet**, because that flush
+/// removed the vendor's jumps (`-j forwarding_rule`, `-j forward`) from
+/// FORWARD, whose policy is DROP, and the router's own traffic kept working.
+/// The ACCEPT rules of the tunnel interface are left alone on purpose: they
+/// name an interface that no longer exists once the client stops.
 pub fn flush_firewall() {
     if Command::new("nft").arg("--version").stdout(Stdio::Null).stderr(Stdio::Null).status().is_ok() {
         let _ = Command::new("nft")
@@ -338,7 +366,21 @@ pub fn flush_firewall() {
             .status();
     }
     if Command::new("iptables").arg("--version").stdout(Stdio::Null).stderr(Stdio::Null).status().is_ok() {
-        let _ = Command::new("iptables").args(["-F", "FORWARD"]).status();
+        let _ = Command::new("iptables")
+            .args(["-D", "FORWARD", "-j", CHAIN])
+            .stdout(Stdio::Null)
+            .stderr(Stdio::Null)
+            .status();
+        let _ = Command::new("iptables")
+            .args(["-F", CHAIN])
+            .stdout(Stdio::Null)
+            .stderr(Stdio::Null)
+            .status();
+        let _ = Command::new("iptables")
+            .args(["-X", CHAIN])
+            .stdout(Stdio::Null)
+            .stderr(Stdio::Null)
+            .status();
     }
 }
 

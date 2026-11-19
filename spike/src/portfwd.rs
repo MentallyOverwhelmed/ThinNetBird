@@ -91,7 +91,7 @@ pub fn start(spec: &str) -> Result<(), String> {
         return Err("port forward: listen failed".to_string());
     }
 
-    crate::thread::spawn(move || {
+    crate::thread::spawn_named("tnb-portfwd", move || {
         loop {
             let mut peer: libc::sockaddr_in = unsafe { mem::zeroed() };
             let mut plen = mem::size_of::<libc::sockaddr_in>() as libc::socklen_t;
@@ -103,7 +103,7 @@ pub fn start(spec: &str) -> Result<(), String> {
             }
             let ip = remote_ip;
             let port = remote_port;
-            crate::thread::spawn(move || {
+            crate::thread::spawn_named("tnb-fwdconn", move || {
                 proxy(client, ip, port);
             });
         }

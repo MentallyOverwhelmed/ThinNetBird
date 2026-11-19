@@ -43,7 +43,7 @@ pub fn start(port: u16) -> Result<(), String> {
     }
     eprintln!("socks5 proxy listening on {}", port);
 
-    crate::thread::spawn(move || {
+    crate::thread::spawn_named("tnb-socks", move || {
         loop {
             let mut peer: libc::sockaddr_in = unsafe { std::mem::zeroed() };
             let mut plen = std::mem::size_of::<libc::sockaddr_in>() as libc::socklen_t;
@@ -53,7 +53,7 @@ pub fn start(port: u16) -> Result<(), String> {
             if client < 0 {
                 continue;
             }
-            crate::thread::spawn(move || {
+            crate::thread::spawn_named("tnb-socksconn", move || {
                 handle_client(client);
             });
         }

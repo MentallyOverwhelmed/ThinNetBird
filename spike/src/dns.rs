@@ -104,7 +104,7 @@ impl Resolver {
             stop,
         });
         let worker = Arc::clone(&resolver);
-        crate::thread::spawn(move || worker.run());
+        crate::thread::spawn_named("tnb-dns", move || worker.run());
         Ok(resolver)
     }
 
@@ -139,7 +139,7 @@ impl Resolver {
             };
             let client = from;
             pending.lock().unwrap().insert(id, vec![]);
-            crate::thread::spawn(move || {
+            crate::thread::spawn_named("tnb-dnsq", move || {
                 if let Some(answer) = forward(&socket, &query, &upstreams, client, id) {
                     let _ = socket.send_to(&answer, client);
                 }

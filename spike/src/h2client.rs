@@ -210,6 +210,30 @@ impl<S: Read + Write> H2Conn<S> {
         Ok(stream_id)
     }
 
+    /// The stream of the call that was just made.
+    pub fn last_stream_id(&self) -> u32 {
+        self.next_stream_id.saturating_sub(2)
+    }
+
+    /// Cancels a stream.
+    ///
+    /// A call that timed out is over as far as the caller is concerned, but the
+    /// server does not know it: without the reset it keeps the stream open and
+    /// the answer arrives later, on a stream nobody reads.  The connection
+    /// stays usable, which is the point: opening another one costs a TLS
+    /// handshake on a 666 MHz core.
+    pub fn reset_stream(&mut self, stream_id: u32) -> io::Result<()> {
+        // CANCEL (0x8) of the error codes of HTTP/2.
+        write_frame(
+            &mut self.stream,
+            FRAME_RST_STREAM,
+            0,
+            stream_id,
+            &8u32.to_be_bytes(),
+        )?;
+        self.stream.flush()
+    }
+
     /// Reads the response headers of an open stream (without consuming the
     /// rest of the stream). Used for the signal server registration.
     pub fn read_response_headers(&mut self, stream_id: u32) -> Result<Vec<(String, String)>, H2Error> {
@@ -305,6 +329,9 @@ impl<S: Read + Write> H2Conn<S> {
                         self.stream.flush()?;
                     }
                     if flags & FLAG_END_STREAM != 0 {
+                        // A closed stream must not keep its buffer: nothing reads
+                        // it again and this map has no other cleanup.
+                        self.msgbuf.remove(&id);
                         return Ok(None);
                     }
                 }
@@ -368,7 +395,19 @@ impl<S: Read + Write> H2Conn<S> {
         let mut first = true;
 
         loop {
-            let (ty, flags, _id, payload) = self.read_frame()?;
+            let (ty, flags, id, payload) = self.read_frame()?;
+            // Frames of another stream are not the answer to this call: a
+            // stream that was cancelled still has frames in flight, and the
+            // connection is reused instead of opened again.  SETTINGS, PING and
+            // GOAWAY belong to the connection and are handled below.
+            if id != stream_id
+                && matches!(
+                    ty,
+                    FRAME_HEADERS | FRAME_CONTINUATION | FRAME_DATA | FRAME_RST_STREAM
+                )
+            {
+                continue;
+            }
             match ty {
                 FRAME_HEADERS | FRAME_CONTINUATION => {
                     let mut data = payload.as_slice();
@@ -477,7 +516,20 @@ impl<S: Read + Write> H2Conn<S> {
 
     fn fill(&mut self) -> io::Result<()> {
         let mut tmp = [0u8; 4096];
-        let n = self.stream.read(&mut tmp)?;
+        let n = match self.stream.read(&mut tmp) {
+            Ok(n) => n,
+            // The socket of the caller has a read timeout: nothing arrived in
+            // time.  It is not the end of the connection, and it is not a
+            // reason to throw the session away either, so it is reported as
+            // what it is and the caller cancels the stream.
+            Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                return Err(io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    "the server did not answer in time",
+                ))
+            }
+            Err(e) => return Err(e),
+        };
         if n == 0 {
             return Err(io::Error::new(
                 io::ErrorKind::UnexpectedEof,
