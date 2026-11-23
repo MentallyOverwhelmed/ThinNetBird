@@ -23,3 +23,7 @@ dist/
 /.release-test/
 build-out/
 /build-test/
+
+# Local documentation and benchmark scripts (kept out of the repository)
+/docs/
+/scripts/bench-*.sh

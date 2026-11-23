@@ -1,145 +1,219 @@
 # ThinNetBird
 
-NetBird client reimplemented from scratch in Rust, with the goal of
-occupying **≤ 512 KiB** (the official client occupies **41 MB**).
+**A NetBird client reimplemented from scratch in Rust, small enough for a router.**
 
-Goal: devices with little space (OpenWrt routers, handhelds, containers
-in RAM, squashfs images).
+ThinNetBird speaks the same protocol as the official NetBird client and joins
+real NetBird networks, but it is built to fit where the official client cannot:
+OpenWrt routers, handhelds, containers pinned in a few MiB of RAM, and read-only
+`squashfs` images. The official client (Go, userspace WireGuard) is **41 MB**;
+ThinNetBird is a static binary of a few hundred kilobytes on the same platform.
 
-## TL;DR
+[![build](https://github.com/MentallyOverwhelmed/ThinNetBird/actions/workflows/build.yml/badge.svg)](https://github.com/MentallyOverwhelmed/ThinNetBird/actions/workflows/build.yml)
+[![license: BSD-3-Clause](https://img.shields.io/badge/license-BSD--3--Clause-blue.svg)](LICENSE)
 
-**Yes, it is feasible.** The client speaks the same protocol as the
-official one and connects to real NetBird servers.
+## Why
 
-| Decision | Official client (41 MB) | ThinNetBird |
-|---|---|---|
-| Language | Go (runtime alone is 1.16 MB) | Rust |
-| WireGuard | userspace (`wireguard-go`) | **kernel** via netlink |
-| gRPC/protobuf | `grpc-go` + `grpc-gateway` + OTel | **by hand**: HTTP/2 + gRPC framing + partial protobuf |
-| TLS | embedded `crypto/tls` | mbed TLS 3.6 (C) |
-| Crypto | Go crypto | own ChaCha20, Poly1305, BLAKE2s, SHA-1, X25519 |
+- **Size.** One static `musl` binary, no runtime, no dynamic libraries. It
+  loads into a router with 32 MiB of RAM and a read-only root filesystem.
+- **The kernel does the tunnel.** WireGuard runs in the kernel over netlink
+  (with a userspace fallback), so the data path is the same one the kernel
+  exposes — no extra copy through a Go goroutine.
+- **Protocol, not fork.** It is a reimplementation, not a modified official
+  client, and it interoperates with the real thing (verified against NetBird
+  **0.83.1**).
 
-## Status: production-ready ✅
+## Status
 
-The client connects to a NetBird server, authenticates (setup key or
-OAuth device flow), brings up a real WireGuard interface in the kernel and
-establishes **peer-to-peer** tunnels with the other peers, including the
-ICE/STUN connectivity checks, the NAT traversal, the endpoint keepalive,
-the relay fallback, the DNS resolver, the exit node, the firewall rules,
-the port forwarding, the SOCKS5 proxy and the **post-quantum exchange of
-Rosenpass** (McEliece 460896 + Kyber-512). It interoperates with the official
-client 0.83.1 (both ends program the same pre-shared key).
+Usable, and exercised against a real self-hosted server: authentication, the
+signal channel, ICE/STUN connectivity checks, the relay fallback, the DNS
+resolver, exit nodes, route ACLs, port forwarding, the pre-shared key and the
+post-quantum Rosenpass exchange all work, in **both roles** (as a plain peer and
+as a router/exit node). See [Compatibility](#compatibility) and
+[Not supported](#not-supported) for the honest edges.
 
-## Peer identity
+## Install
 
-The identity of a peer *is* its WireGuard private key, so the client keeps it in
-`/var/lib/netbird/peer.key` (next to the state file, `--config` moves both).
+Download the archive for your architecture from the
+[releases](https://github.com/MentallyOverwhelmed/ThinNetBird/releases) page. The
+assets are named `thinnetbird-<version>-<arch>.tar.gz`, for example
+`thinnetbird-v0.37.0-x86-64.tar.gz`:
 
-* Keep that file: the next `up` logs in **as the same peer** — same overlay IP,
-  same entries in the dashboard — even when the setup key that registered it was
-  single use.
-* Without it a new key is generated and the management server sees a new peer.
-  On a machine that restarts the client at every boot that is one stale peer per
-  boot, which is why the file is worth persisting (an init script can copy it
-  back, or point `--config` at a directory that survives reboots).
-* The key is never rotated on reconnect: rotating it would register a new peer
-  every time the tunnel is re-established. Use a **reusable** setup key if the
-  peer will ever have to register again from scratch.
+```bash
+V=v0.37.0
+curl -LO https://github.com/MentallyOverwhelmed/ThinNetBird/releases/download/$V/thinnetbird-$V-x86-64.tar.gz
+tar xzf thinnetbird-$V-x86-64.tar.gz
+sudo install -m755 thinnetbird-$V-x86-64/thinnetbird /usr/local/bin/
+```
 
-## Sizes (static musl, stripped)
+Or build from source — see [Building](#building). Requirements: Linux, a
+WireGuard kernel module (or the userspace fallback), and `CAP_NET_ADMIN` for the
+interface and the routes.
 
-| Target | Bytes | KiB | Under 512 KiB? |
-|---|---:|---:|---|
-| `aarch64` | 417.080 | 407,3 | yes |
-| `i686` | 433.120 | 423,0 | yes |
-| `x86_64` | 473.504 | 462,4 | yes |
-| `armv7` (hardfloat) | 492.268 | 480,7 | yes |
-| `armv6` (softfloat) | 497.176 | 485,5 | yes |
-| `mips` (BE) | 665.216 | 649,6 | no |
-| `mipsel` (LE) | 666.256 | 650,6 | no |
+## Quick start
 
-The official client occupies **41 MB** on x86_64: this one is **88×**
-smaller.
+```bash
+export NB_SETUP_KEY=<setup key from the dashboard>
+sudo thinnetbird up --management-url https://netbird.example.com
+```
 
-> **Nota (2026-11-22).** Estas cifras son de la última pasada centrada en tamaño.
-> El árbol actual (con la paridad de ciclo de vida, el rol router completo, la
-> clave precompartida, el pool de envío del signal, el selector de redes y el
-> **intercambio post-cuántico de Rosenpass**) ocupa **825 528 B** (**806,2 KiB**)
-> en `x86_64` con el `musl-gcc` del banco de pruebas. Rosenpass añade ~74 KiB; la
-> vuelta a ≤512 KiB es una **pasada de tamaño pendiente** y no bloquea la paridad
-> funcional.
+The client registers the peer, brings up the WireGuard interface and joins the
+network:
 
-## Features
+```text
+cleaning up the state of a previous run
+wireguard netlink layout: ok
+  relay connected: rels://netbird.example.com:443
+  ice: local_port=59992 wg_port=65222
+  the resolver of the DNS listens in 100.126.153.119:53
+connected to netbird.example.com
+  interface : thinwg0
+  overlay IP: 100.126.153.119
+  FQDN      : my-router.netbird.selfhosted
+  MTU       : 1280
+  signal    : netbird.example.com:443
+  relay     : rels://netbird.example.com:443
+  peers     : 2
+```
 
-- Management login (setup key or OAuth device flow)
-- Signal channel (offer/answer/candidates)
-- ICE connectivity checks (STUN + short-term credentials)
-- WireGuard handshake (kernel module) and userspace (TUN)
-- WireGuard pre-shared key (`--preshared-key`) and the **post-quantum exchange
-  of Rosenpass** (`--enable-rosenpass`, `--rosenpass-permissive`): McEliece
-  460896 + Kyber-512, verified against the official client 0.83.1
-- Route selector (`thinnetbird networks list|select|deselect`, also `routes`):
-  per-route selection persisted next to the state file, with the mutually
-  exclusive exit nodes of the official client
-- Peer-to-peer tunnels (0 % packet loss)
-- Exit node (with its own routing table)
-- Relay fallback
-- DNS resolver with domain-aware groups
-- Firewall rules from the network map (nftables + iptables)
-- Block LAN access
-- Port forwarding (`ssh -L`; on `up`, the `TNB_PORT_FORWARD` variable takes
-  `local:remote_host:remote_port` since the official `up` has no such flag)
-- Expose (TCP proxy on the overlay address)
-- SOCKS5 proxy (the official `NB_SOCKS5_LISTENER_PORT` variable)
-- IPv6 dual-stack
-- Automatic reconnection with backoff
-- Network monitor (`-N`): an underlay change renegotiates the path in place
-  instead of tearing the tunnel down; a lost P2P path moves to the relay
-- Ordered teardown with a bounded wait (DNS restored before the interface goes
-  down; readers cancelled and joined with a single deadline)
-- Host-state journal (`host-state.conf`): a process killed mid-session is undone
-  by the next `up` or by `down` (tables, routes, sysctls, the DNS redirect and
-  the host resolver itself)
-- Hardened parsers: malformed HTTP/2, HPACK, WireGuard or kernel replies are
-  rejected, never an abort (safe with `panic = "abort"` on the network path)
-- Lazy connections (server-controlled; `--enable-lazy-connection` is accepted)
-- Multiple profiles (`--profile name`)
-- Automatic key reuse (saved key file); the key is never rotated on reconnect
+Check it and take it down again:
 
-## Not supported
-
-- Expose with public URL (needs a management API not in the proto).
-- Multiple simultaneous interfaces.
-- Auto-update of the binary.
-
-## Documentation
-
-- **[docs/FEASIBILITY.md](docs/FEASIBILITY.md)**: size budget and decisions.
-- **[docs/PROTOCOL.md](docs/PROTOCOL.md)**: protocol to implement.
-- **[docs/RESULTS.md](docs/RESULTS.md)**: real measurements.
-- **[docs/PARITY-GAPS.md](docs/PARITY-GAPS.md)**: specification vs. implementation.
-- **[docs/REFACTOR-PLAN.md](docs/REFACTOR-PLAN.md)**: the plan of the refactor.
+```bash
+sudo thinnetbird status
+sudo thinnetbird down
+```
 
 ## Usage
 
+`up` accepts the same flags as the official client. The ones that change what
+the client does:
+
+| Flag | Effect |
+|---|---|
+| `-k, --setup-key` | Register with a setup key (or `NB_SETUP_KEY`). |
+| `-m, --management-url` | Management server, e.g. `https://netbird.example.com`. |
+| `--preshared-key` | Account-wide WireGuard pre-shared key (base64 of 32 bytes). |
+| `--enable-rosenpass` | Turn on the post-quantum Rosenpass exchange. |
+| `--rosenpass-permissive` | Accept peers that do not speak Rosenpass. |
+| `--interface-name` | WireGuard interface name (default `thinwg0`). |
+| `--wireguard-port` | WireGuard listening port (default `51820`). |
+| `--mtu` | Interface MTU (default `1280`). |
+| `-N, --network-monitor` | Renegotiate the path in place when the underlay changes. |
+| `--disable-dns` | Do not touch the host resolver. |
+| `--disable-client-routes` | Do not install the client routes. |
+| `--disable-firewall` | Do not touch the firewall rules. |
+| `--disable-ipv6` | Do not request or use an IPv6 overlay address. |
+| `--block-lan-access` | Refuse access to the local LAN when acting as a router. |
+| `--block-inbound` | Drop every inbound connection. |
+| `--allow-server-ssh` | Let the management service ask this peer to run an SSH server. |
+| `--profile` | Use a named profile (several peers from one machine). |
+| `--log-level` | `trace`, `debug`, `info`, `warn`, `error`. |
+
+> `--enable-rosenpass` and `--rosenpass-permissive` are kept for parity: the
+> official client marks them deprecated and hides them from `--help`.
+
+### Managing routes and networks
+
+The selector matches the official `netbird networks` (aliased `routes`). It
+only writes a small state file next to the client state; the running client
+picks the change up and re-applies the routes, without a reconnect.
+
 ```bash
-export NB_SETUP_KEY=<setup key>
-thinnetbird up
-
-# Or with OAuth (interactive):
-thinnetbird up
-
-# With port forwarding and a SOCKS5 proxy (the official variables):
-TNB_PORT_FORWARD=8080:localhost:80 NB_SOCKS5_LISTENER_PORT=1080 thinnetbird up
-
-# Block LAN access:
-thinnetbird up --block-lan-access
-
-# Manage the client routes (the official `netbird networks`, alias `routes`):
-thinnetbird networks list
-thinnetbird networks select all
-thinnetbird networks deselect tnb-router-lan
-
-# Multiple profiles:
-thinnetbird up --profile work
+sudo thinnetbird networks list
+sudo thinnetbird networks select all
+sudo thinnetbird networks select tnb-router-lan
+sudo thinnetbird networks deselect exit-home-casa
 ```
+
+Exit nodes are mutually exclusive, exactly as in the official client.
+
+### Environment variables
+
+| Variable | Meaning |
+|---|---|
+| `NB_SETUP_KEY` | Setup key, if `--setup-key` is not given. |
+| `NB_SOCKS5_LISTENER_PORT` | Start a SOCKS5 proxy on that port (official variable). |
+| `TNB_PORT_FORWARD` | `local:remote_host:remote_port`, port forwarding on `up`. |
+| `TNB_DEBUG_<CATEGORY>` | Per-area debug logs, e.g. `TNB_DEBUG_ROSENPASS=1`. |
+
+## Compatibility
+
+- Management, signal and relay servers of a self-hosted NetBird (checked with
+  server **0.83.1**).
+- Interoperates with the **official client 0.83.1**, including the Rosenpass
+  exchange: both ends negotiate and program the same pre-shared key, and the
+  tunnel carries traffic in both directions.
+- Setup-key authentication and the OAuth device flow.
+
+## Sizes
+
+Current static `musl`, stripped `x86_64` build:
+
+| Build | Bytes | KiB |
+|---|---:|---:|
+| `x86_64`, with the Rosenpass exchange | 825 528 | 806 |
+| `x86_64`, without Rosenpass | 751 448 | 734 |
+
+That is roughly **50× smaller** than the 41 MB official client. The size pass
+that predates Rosenpass brought five of the seven build targets under 512 KiB:
+
+| Target | Bytes | KiB | Under 512 KiB? |
+|---|---:|---:|---|
+| `aarch64` | 417 080 | 407.3 | yes |
+| `i686` | 433 120 | 423.0 | yes |
+| `x86_64` | 473 504 | 462.4 | yes |
+| `armv7` (hardfloat) | 492 268 | 480.7 | yes |
+| `armv6` (softfloat) | 497 176 | 485.5 | yes |
+| `mips` (BE) | 665 216 | 649.6 | no |
+| `mipsel` (LE) | 666 256 | 650.6 | no |
+
+Bringing the current tree back under 512 KiB is an open size pass; it does not
+affect protocol or feature parity.
+
+## Not supported
+
+- **Expose with a public URL** — needs a management API that is not in the
+  protocol surface the client uses.
+- **Several interfaces at once** from a single process.
+- **Self-update** of the binary.
+
+## Building
+
+Needs `nightly` Rust with the `rust-src` component and a `musl` toolchain (or
+`zig`). One target:
+
+```bash
+rustup +nightly target add x86_64-unknown-linux-musl
+cargo +nightly build --release -Z build-std=std,panic_abort \
+    --target x86_64-unknown-linux-musl
+```
+
+Every target (`aarch64`, `i686`, `armv7`, `armv6`, `mips`, `mipsel`) with the
+same script the CI uses:
+
+```bash
+./scripts/build-matrix.sh
+```
+
+## Troubleshooting
+
+- **`operation not permitted` on `up`** — the client needs `CAP_NET_ADMIN`.
+  Run it as root or grant the capability to the binary.
+- **No interface after `up`** — the kernel WireGuard module is missing. Load it
+  (`modprobe wireguard`) or use the userspace fallback.
+- **A new peer on every boot** — keep the peer key file: the identity of a peer
+  is its WireGuard key, stored in `/var/lib/netbird/peer.key` next to the state
+  file (`--config` moves both). Point it at a persistent directory, or register
+  with a **reusable** setup key.
+
+## Credits
+
+ThinNetBird implements the protocol of **[NetBird](https://github.com/netbirdio/netbird)**
+(`Copyright (c) 2022 NetBird GmbH & AUTHORS`, BSD-3-Clause), which it uses as a
+reference for behaviour and output parity. It contains no NetBird code and no
+AGPLv3-licensed server code. Third-party components and their licenses are
+listed in [NOTICE](NOTICE); the authors are in [AUTHORS](AUTHORS).
+
+## License
+
+[BSD-3-Clause](LICENSE). NetBird and WireGuard are trademarks of their
+respective owners.
