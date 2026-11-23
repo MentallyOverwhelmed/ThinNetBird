@@ -110,7 +110,10 @@ message CustomZone {
 }
 
 message DNSConfig {
+  bool ServiceEnable = 1;
   repeated NameServerGroup NameServerGroups = 2;
+  repeated CustomZone CustomZones = 3;
+  int64 ForwarderPort = 4 [deprecated = true];
 }
 
 message DNSSettingsCompact {
@@ -159,10 +162,23 @@ message File {
 }
 
 message FirewallRule {
+  // Use sourcePrefixes instead.
+  string PeerIP = 1 [deprecated = true];
   RuleDirection Direction = 2;
   RuleAction Action = 3;
   RuleProtocol Protocol = 4;
   string Port = 5;
+  PortInfo PortInfo = 6;
+
+  // PolicyID is the ID of the policy that this rule belongs to
+  bytes PolicyID = 7;
+
+  // CustomProtocol is a custom protocol ID when Protocol is CUSTOM.
+  uint32 customProtocol = 8;
+
+  // Compact source IP prefixes for this rule, supersedes PeerIP.
+  // Each entry is 5 bytes (v4) or 17 bytes (v6): [IP bytes][1 byte prefix_len].
+  repeated bytes sourcePrefixes = 9;
 }
 
 message Flags {
@@ -289,11 +305,15 @@ message MetricsConfig {
 
 message NameServer {
   string IP = 1;
+  int64  NSType = 2;
+  int64  Port = 3;
 }
 
 message NameServerGroup {
   repeated NameServer NameServers = 1;
+  bool Primary = 2;
   repeated string Domains = 3;
+  bool SearchDomainsEnabled = 4;
 }
 
 message NameServerGroupRaw {
@@ -350,22 +370,23 @@ message NetworkMap {
   // DNS config to be applied
   DNSConfig DNSConfig = 6;
 
-  // Los campos que el cliente no lee, con su numero para poder volver a
-  // ponerlos:
-  //   7: repeated RemotePeerConfig offlinePeers
-  //   8: repeated FirewallRule FirewallRules
-  //   9: bool firewallRulesIsEmpty
-  //  10: repeated RouteFirewallRule routesFirewallRules
-  //  11: bool routesFirewallRulesIsEmpty
-  //  12: repeated ForwardingRule forwardingRules (el reenvio de puertos
-  //       dejo de existir)
-  //  13: SSHAuth sshAuth
+  // Remote peers that are known but offline.
+  repeated RemotePeerConfig offlinePeers = 7;
 
   // Las reglas del cortafuegos por par (campo 8).
   repeated FirewallRule FirewallRules = 8;
   bool firewallRulesIsEmpty = 9;
-  //  10: repeated RouteFirewallRule routesFirewallRules (no leido)
-  //  11: bool routesFirewallRulesIsEmpty (no leido)
+
+  // Reglas de cortafuegos de las redes enrutadas (campos 10 y 11).
+  repeated RouteFirewallRule routesFirewallRules = 10;
+  bool routesFirewallRulesIsEmpty = 11;
+
+  //  12: repeated ForwardingRule forwardingRules (el reenvio de puertos
+  //       dejo de existir)
+
+  // SSHAuth sshAuth (campo 13).
+  SSHAuth sshAuth = 13;
+
   //  22: map<string, PeerIndexSet> posture_failed_peers (no leido)
 }
 
@@ -596,12 +617,16 @@ message PeerConfig {
   // Peer fully qualified domain name
   string fqdn = 4;
 
+  // Whether this peer resolves DNS for the routes it serves.
+  bool RoutingPeerDnsResolutionEnabled = 5;
+
+  // Account-wide lazy (on-demand) connection flag for this peer.
+  bool LazyConnectionEnabled = 6;
+
   int32 mtu = 7;
 
   // IPv6 overlay address as compact bytes: 16 bytes IP + 1 byte prefix length.
   bytes address_v6 = 9;
-
-  bool LazyConnectionEnabled = 10;
 }
 
 message PeerIndexSet {
@@ -762,8 +787,16 @@ message RemotePeerConfig {
   // WireGuard allowed IPs of a remote peer e.g. [10.30.30.1/32]
   repeated string allowedIps = 2;
 
+  // SSHConfig is a SSH config of a remote peer. SSHConfig.sshPubKey should be ignored because peer knows it's SSH key.
+  SSHConfig sshConfig = 3;
+
   // Peer fully qualified domain name
   string fqdn = 4;
+
+  string agentVersion = 5;
+
+  // Per-peer override for lazy (on-demand) connections to this remote peer.
+  LazyState lazyState = 6;
 }
 
 message ResourceCompact {
@@ -775,8 +808,16 @@ message ResourceCompact {
 }
 
 message Route {
+  string ID = 1;
   string Network = 2;
+  int64  NetworkType = 3;
   string Peer = 4;
+  int64  Metric = 5;
+  bool   Masquerade = 6;
+  string NetID = 7;
+  repeated string Domains = 8;
+  bool keepRoute = 9;
+  bool skipAutoApply = 10;
 }
 
 message RouteFirewallRule {

@@ -24,11 +24,12 @@ fn main() {
     let dir = PathBuf::from("../dist/.mbedtls").join(&target);
     let dir = dir.canonicalize().unwrap_or(dir);
     println!("cargo:rustc-link-search=native={}", dir.display());
+    // The wrapper of the library goes first: it depends on mbed TLS, and with
+    // static archives a library has to appear before the ones it needs.
+    println!("cargo:rustc-link-lib=static=tnbtls");
     println!("cargo:rustc-link-lib=static=mbedtls");
     println!("cargo:rustc-link-lib=static=mbedx509");
     println!("cargo:rustc-link-lib=static=mbedcrypto");
-    // The wrapper of the library, compiled with the same compiler.
-    println!("cargo:rustc-link-lib=static=tnbtls");
     // The parts of the library that the client does not use go away.
     println!("cargo:rustc-link-arg=-Wl,--gc-sections");
     println!("cargo:rerun-if-changed=csrc/tls_shim.c");

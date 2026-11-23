@@ -53,7 +53,7 @@ pub fn if_index(ifname: &str) -> io::Result<u32> {
     unsafe { libc::close(sock) };
     if rc < 0 {
         let e = io::Error::last_os_error();
-        if std::env::var("TNB_DEBUG_NETLINK").is_ok() {
+        if crate::debug::on("NETLINK") {
             eprintln!("SIOCGIFINDEX({}) failed: {}", ifname, e);
         }
         return Err(e);
@@ -105,7 +105,7 @@ pub fn set_link_up(ifname: &str, up: bool) -> io::Result<()> {
     if rc < 0 {
         let e = io::Error::last_os_error();
         unsafe { libc::close(sock) };
-        if std::env::var("TNB_DEBUG_NETLINK").is_ok() {
+        if crate::debug::on("NETLINK") {
             eprintln!("SIOCGIFFLAGS({}) failed: {}", ifname, e);
         }
         return Err(e);
@@ -127,7 +127,7 @@ pub fn set_link_up(ifname: &str, up: bool) -> io::Result<()> {
     unsafe { libc::close(sock) };
     if rc < 0 {
         let e = io::Error::last_os_error();
-        if std::env::var("TNB_DEBUG_NETLINK").is_ok() {
+        if crate::debug::on("NETLINK") {
             eprintln!("SIOCSIFFLAGS({}) failed: {} (flags=0x{:02x})", ifname, e, flags);
         }
         return Err(e);

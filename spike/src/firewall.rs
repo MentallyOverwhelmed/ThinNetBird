@@ -11,27 +11,41 @@ use crate::proc::{Command, Stdio};
 /// The routes of the network map: the network and the peer that routes it.
 pub type Routes = Vec<(String, String)>;
 
-/// The table where the routes of the exit node go.
+/// The ID of the routing table of the tunnel (`NetbirdVPNTableID`).
 ///
-/// The default route of the host can not be replaced by the exit node: the
-/// traffic of the client itself (the STUN requests, the signal messages and
+/// The default route of the host can not be replaced by the one of the tunnel:
+/// the traffic of the client itself (the STUN requests, the signal messages and
 /// the encrypted packets of the tunnel) has to leave the host directly. The
-/// official client puts the exit node in a table of its own and reaches it
-/// with a rule that skips the traffic marked by the client.
-pub const ROUTE_TABLE: u32 = 220;
+/// official client puts the routes of the tunnel in a table of its own and
+/// reaches it with a rule that skips the traffic marked by the client.
+pub const ROUTE_TABLE: u32 = 0x1BD0; // 7120, the official NetbirdVPNTableID
+
+/// The name of the table, for `/etc/iproute2/rt_tables`.
+pub const ROUTE_TABLE_NAME: &str = "netbird";
+
+/// The file that maps the names of the routing tables to their ids.
+const RT_TABLES: &str = "/etc/iproute2/rt_tables";
 
 /// The mark of the traffic that does not go through the tunnel.
 ///
 /// The packets that the kernel sends through the interface carry it, and
 /// the traffic of the client itself carries it too, so the rule that points
-/// to the table of the exit node does not catch them.
+/// to the table of the tunnel does not catch them.
 pub const FW_MARK: u32 = 0x1bd00;
 
-/// The priority of the rule that points to the table of the exit node.
+/// The priority of the rules that give `main` precedence.
 ///
-/// It goes before the rules of the other clients of the host, so the exit
-/// node of this client is the first one that is tried.
-pub const RULE_PRIORITY: u32 = 106;
+/// They suppress the default route of `main` (`suppress_prefixlength 0`), so a
+/// specific route of the host (the LAN, the subnets) is used before the table
+/// of the tunnel, and everything else falls through to it.
+pub const RULE_PRIORITY_MAIN: u32 = 105;
+
+/// The priority of the rules that point to the table of the tunnel.
+///
+/// They go before the rules of the other clients of the host, so the tunnel of
+/// this client is the first one that is tried.
+pub const RULE_PRIORITY: u32 = 110;
+
 
 /// The peer that acts as an exit node, if any.
 ///
@@ -55,44 +69,94 @@ pub fn exit_node_peer<'a>(
         .map(|(_, peer)| peer.as_str())
 }
 
-/// Installs a route through the tunnel.
+/// Adds a route of the network map to the table of the tunnel.
 ///
-/// The gateway is the overlay address of the peer that routes the network.
-pub fn add_route(
-    iface: &str,
-    network: &str,
-    gateway: Ipv4Addr,
-    metric: u32,
-) -> Result<(), String> {
-    let (addr, prefix) = match network.split_once('/') {
-        Some((a, p)) => (a.to_string(), p.parse::<u8>().unwrap_or(32)),
-        None => (network.to_string(), 32),
-    };
-    let addr: Ipv4Addr = addr
-        .parse()
-        .map_err(|_| format!("route: invalid address {}", network))?;
-    // The route is added with the "ip route add" command, which needs the
-    // privileges the client already has.
+/// The route goes through the interface of the tunnel without a gateway: the
+/// kernel picks the peer among the allowed IPs. This is how the official
+/// client installs every route of the network (`AddVPNRoute`): the routes of
+/// the subnets and the default route of the exit node live in the table of the
+/// tunnel, and the rules of `setup_routing` send the traffic there.
+pub fn add_vpn_route(iface: &str, network: &str, family6: bool) -> Result<(), String> {
+    let table = ROUTE_TABLE.to_string();
+    let mut args: Vec<&str> = Vec::new();
+    if family6 {
+        args.push("-6");
+    }
+    args.push("route");
+    args.push("replace");
+    args.push(network);
+    args.push("dev");
+    args.push(iface);
+    args.push("table");
+    args.push(&table);
     let out = Command::new("ip")
-        .args([
-            "route",
-            "replace",
-            &format!("{}/{}", addr, prefix),
-            "dev",
-            iface,
-            "via",
-            &gateway.to_string(),
-        ])
-        .args(["metric", &metric.to_string()])
+        .args(&args)
         .stdout(Stdio::Null)
         .stderr(Stdio::Piped)
         .output()
         .map_err(|e| format!("route: {}", e))?;
     if !out.status.success() {
         return Err(format!(
-            "route {} via {}: {}",
+            "route {} table {}: {}",
             network,
-            gateway,
+            ROUTE_TABLE,
+            String::from_utf8_lossy(&out.stderr).trim_ascii()
+        ));
+    }
+    Ok(())
+}
+
+/// Removes a route of the network from the table of the tunnel.
+///
+/// The counterpart of `add_vpn_route`, used when the map changes the chosen
+/// exit node and the default route of the old one has to go away.
+pub fn del_vpn_route(iface: &str, network: &str, family6: bool) -> Result<(), String> {
+    let table = ROUTE_TABLE.to_string();
+    let mut args: Vec<&str> = Vec::new();
+    if family6 {
+        args.push("-6");
+    }
+    args.push("route");
+    args.push("del");
+    args.push(network);
+    args.push("dev");
+    args.push(iface);
+    args.push("table");
+    args.push(&table);
+    let out = Command::new("ip")
+        .args(&args)
+        .stdout(Stdio::Null)
+        .stderr(Stdio::Piped)
+        .output()
+        .map_err(|e| format!("route: {}", e))?;
+    if !out.status.success() {
+        return Err(format!(
+            "route {} table {}: {}",
+            network,
+            ROUTE_TABLE,
+            String::from_utf8_lossy(&out.stderr).trim_ascii()
+        ));
+    }
+    Ok(())
+}
+
+/// Blackholes the IPv6 traffic when the peer has no address of the overlay.
+///
+/// The official client installs `unreachable ::/0` in the table of the tunnel
+/// when it gets the default IPv4 route and the interface has no IPv6, so the
+/// IPv6 traffic does not leave the host without the tunnel.
+pub fn add_unreachable_v6() -> Result<(), String> {
+    let table = ROUTE_TABLE.to_string();
+    let out = Command::new("ip")
+        .args(["-6", "route", "replace", "unreachable", "::/0", "table", &table])
+        .stdout(Stdio::Null)
+        .stderr(Stdio::Piped)
+        .output()
+        .map_err(|e| format!("route: {}", e))?;
+    if !out.status.success() {
+        return Err(format!(
+            "unreachable ::/0 table {}: {}",
+            ROUTE_TABLE,
             String::from_utf8_lossy(&out.stderr).trim_ascii()
         ));
     }
@@ -131,70 +195,197 @@ pub fn add_host_route(iface: &str, addr: Ipv4Addr) -> Result<(), String> {
     Ok(())
 }
 
-/// Adds a route to a table of its own.
-pub fn add_route_to_table(
-    iface: &str,
-    network: &str,
-    gateway: Ipv4Addr,
-    metric: u32,
-    table: u32,
-) -> Result<(), String> {
-    let out = Command::new("ip")
-        .args([
-            "route",
-            "replace",
-            network,
-            "dev",
-            iface,
-            "via",
-            &gateway.to_string(),
-            "metric",
-            &metric.to_string(),
-            "table",
-            &table.to_string(),
-        ])
-        .stdout(Stdio::Null)
-        .stderr(Stdio::Piped)
-        .output()
-        .map_err(|e| format!("route: {}", e))?;
-    if !out.status.success() {
-        return Err(format!(
-            "route {} table {}: {}",
-            network,
-            table,
-            String::from_utf8_lossy(&out.stderr).trim_ascii()
-        ));
+/// Builds a rule that gives the specific routes of `main` precedence.
+fn main_rule(family: u8) -> crate::netlink::Rule {
+    crate::netlink::Rule {
+        family,
+        table: crate::netlink::RT_TABLE_MAIN,
+        priority: RULE_PRIORITY_MAIN,
+        fwmark: None,
+        suppress_prefixlen: Some(0),
+        invert: false,
     }
-    Ok(())
 }
 
-/// Adds the rule that sends the traffic to the table of the exit node.
+/// Builds the rule that sends the unmarked traffic to the table of the tunnel.
+fn vpn_rule(family: u8) -> crate::netlink::Rule {
+    crate::netlink::Rule {
+        family,
+        table: ROUTE_TABLE,
+        priority: RULE_PRIORITY,
+        fwmark: Some(FW_MARK),
+        suppress_prefixlen: None,
+        invert: true,
+    }
+}
+
+/// Installs the routing of the tunnel, as the official client does.
 ///
-/// The traffic marked by the client skips the rule, so it leaves the host
-/// directly. The rule is sent through netlink directly: busybox `ip`
-/// (alpine, openwrt) cannot express the inverted match.
-pub fn add_rule(mark: u32, table: u32, priority: u32) -> Result<(), String> {
-    crate::netlink::add_policy_rule(mark, table, priority).map_err(|e| format!("rule: {}", e))
+/// Four rules, one per address family and kind: the two of `main` give the
+/// specific routes of the host precedence over the tunnel, and the two of the
+/// tunnel send the rest to it, skipping the traffic that carries the mark of
+/// the client. The name of the table is added to `rt_tables` (so `ip rule`
+/// prints it instead of the number) and the sysctls that the marked traffic
+/// needs are set.
+pub fn setup_routing(iface: &str) {
+    for family in [crate::netlink::AF_INET_RULE, crate::netlink::AF_INET6_RULE] {
+        if let Err(e) = crate::netlink::add_rule(&main_rule(family)) {
+            eprintln!("  routing: rule of main: {}", e);
+        }
+        if let Err(e) = crate::netlink::add_rule(&vpn_rule(family)) {
+            eprintln!("  routing: rule of the tunnel: {}", e);
+        }
+    }
+    add_table_name();
+    setup_sysctls(iface);
 }
 
-/// Removes the rule that points to the table of the exit node.
-pub fn remove_rule(mark: u32, table: u32, priority: u32) {
-    let _ = crate::netlink::del_policy_rule(mark, table, priority);
+/// Removes the routes and the rules of the tunnel and restores the sysctls.
+pub fn cleanup_routing() {
+    for family in [crate::netlink::AF_INET_RULE, crate::netlink::AF_INET6_RULE] {
+        let _ = crate::netlink::del_rule(&vpn_rule(family));
+        let _ = crate::netlink::del_rule(&main_rule(family));
+    }
+    flush_table(ROUTE_TABLE);
+    restore_sysctls();
 }
 
-/// Removes the routes of a table.
+/// Adds `7120 netbird` to `/etc/iproute2/rt_tables` when it is missing.
+fn add_table_name() {
+    let content = match std::fs::read_to_string(RT_TABLES) {
+        Ok(c) => c,
+        Err(_) => return,
+    };
+    let id = ROUTE_TABLE.to_string();
+    for line in content.lines() {
+        if line.split_whitespace().next() == Some(id.as_str()) {
+            // The id is already taken. With our name it is fine; with another
+            // one the routes would be printed after it, and the official
+            // client refuses to continue.
+            return;
+        }
+    }
+    if let Ok(mut file) = std::fs::OpenOptions::new().append(true).open(RT_TABLES) {
+        let _ = file.write_all(format!("\n{}\t{}\n", ROUTE_TABLE, ROUTE_TABLE_NAME).as_bytes());
+    }
+}
+
+/// The sysctls that were changed, with their previous value, to restore them
+/// when the client stops.
+static SAVED_SYSCTLS: std::sync::Mutex<Vec<(String, i32)>> = std::sync::Mutex::new(Vec::new());
+
+/// Reads the value of a sysctl.
+fn sysctl_get(key: &str) -> Option<i32> {
+    let path = format!("/proc/sys/{}", key.replace('.', "/"));
+    std::fs::read_to_string(path).ok()?.trim().parse().ok()
+}
+
+/// Writes the value of a sysctl.
+fn sysctl_write(key: &str, value: i32) {
+    let path = format!("/proc/sys/{}", key.replace('.', "/"));
+    let _ = std::fs::write(path, value.to_string());
+}
+
+/// Sets a sysctl and remembers its previous value.
+///
+/// With `only_if_one`, the value is only changed when it is exactly 1: the
+/// loose reverse path filter (`rp_filter 2`) replaces the strict mode but not a
+/// disabled one (0).
+fn sysctl_remember(saved: &mut Vec<(String, i32)>, key: &str, value: i32, only_if_one: bool) {
+    let current = match sysctl_get(key) {
+        Some(v) => v,
+        None => return,
+    };
+    saved.push((key.to_string(), current));
+    if current == value || (only_if_one && current != 1) {
+        return;
+    }
+    sysctl_write(key, value);
+}
+
+/// Sets the sysctls that the marked traffic of the tunnel needs.
+///
+/// The mark of the packets has to validate the reverse path filter, or the
+/// answers of the peers are dropped.
+fn setup_sysctls(iface: &str) {
+    let mut saved: Vec<(String, i32)> = Vec::new();
+    sysctl_remember(&mut saved, "net.ipv4.conf.all.src_valid_mark", 1, false);
+    sysctl_remember(&mut saved, "net.ipv4.conf.all.rp_filter", 2, true);
+    if let Ok(entries) = std::fs::read_dir("/proc/sys/net/ipv4/conf") {
+        for entry in entries.flatten() {
+            let name = entry.file_name().to_string_lossy().to_string();
+            // The loopback and the interface of the tunnel are left alone.
+            if name == "lo" || name == iface {
+                continue;
+            }
+            sysctl_remember(
+                &mut saved,
+                &format!("net.ipv4.conf.{}.rp_filter", name),
+                2,
+                true,
+            );
+        }
+    }
+    if let Ok(mut guard) = SAVED_SYSCTLS.lock() {
+        *guard = saved;
+    }
+}
+
+/// Restores the sysctls that `setup_sysctls` changed.
+fn restore_sysctls() {
+    let saved = match SAVED_SYSCTLS.lock() {
+        Ok(mut guard) => std::mem::take(&mut *guard),
+        Err(_) => return,
+    };
+    restore_saved_sysctls(&saved);
+}
+
+/// The sysctls that this process changed, with their previous value.
+///
+/// Read after the tunnel is up, to write the record that the next start uses
+/// to undo a dirty shutdown.
+pub fn saved_sysctls() -> Vec<(String, i32)> {
+    match SAVED_SYSCTLS.lock() {
+        Ok(guard) => guard.clone(),
+        Err(_) => Vec::new(),
+    }
+}
+
+/// Restores a recorded set of sysctls.
+///
+/// `restore_sysctls` calls it with the list of this process; the start of the
+/// client calls it with the list of a previous run, read from the host-state
+/// record.
+pub fn restore_saved_sysctls(saved: &[(String, i32)]) {
+    for (key, value) in saved {
+        sysctl_write(key, *value);
+    }
+}
+
+/// Removes the routes of a table, in both address families.
 pub fn flush_table(table: u32) {
+    let t = table.to_string();
     let _ = Command::new("ip")
-        .args(["route", "flush", "table", &table.to_string()])
+        .args(["route", "flush", "table", &t])
+        .stdout(Stdio::Null)
+        .stderr(Stdio::Null)
+        .status();
+    let _ = Command::new("ip")
+        .args(["-6", "route", "flush", "table", &t])
         .stdout(Stdio::Null)
         .stderr(Stdio::Null)
         .status();
 }
 
-/// Removes the routes of the interface.
+/// Removes the routes of the interface, in both address families.
 pub fn flush_routes(iface: &str) {
     let _ = Command::new("ip")
         .args(["route", "flush", "dev", iface])
+        .stdout(Stdio::Null)
+        .stderr(Stdio::Null)
+        .status();
+    let _ = Command::new("ip")
+        .args(["-6", "route", "flush", "dev", iface])
         .stdout(Stdio::Null)
         .stderr(Stdio::Null)
         .status();
@@ -219,50 +410,65 @@ pub struct FirewallRule {
 /// Installs the firewall rules of the peers with nftables.
 ///
 /// The rules go in their own table, so they can be removed at once when the
-/// client goes down.
+/// client goes down.  The chain is a base chain of the `forward` hook: a
+/// plain (regular) chain would never be evaluated because nothing jumps to
+/// it, so the rules of the peers would never apply.
 pub fn apply_firewall(rules: &[FirewallRule], iface: &str) -> Result<(), String> {
     let mut script = String::new();
     script.push_str("table inet thinnetbird {\n");
+    // Base chain: the hook and the priority make the kernel consult this
+    // chain for the forwarded traffic, as the official client does.
+    script.push_str("  chain forward {\n");
+    script.push_str("    type filter hook forward priority filter; policy accept;\n");
     for r in rules {
         let direction = match r.direction.as_str() {
             "in" => format!("iifname \"{}\"", iface),
             _ => format!("oifname \"{}\"", iface),
-        };
-        let protocol = match r.protocol.as_str() {
-            "tcp" => "tcp",
-            "udp" => "udp",
-            _ => "",
         };
         let port = if r.port.is_empty() {
             String::new()
         } else {
             format!(" dport {}", r.port)
         };
+        // The family of the match comes from the address itself: the ones of
+        // the overlay can be IPv6 (or empty).
         let source = if r.source.is_empty() {
             String::new()
         } else {
-            format!(" ip saddr {}", r.source)
+            let family = if r.source.contains(':') { "ip6" } else { "ip" };
+            format!(" {} saddr {}", family, r.source)
         };
         let destination = if r.destination.is_empty() {
             String::new()
         } else {
-            format!(" ip daddr {}", r.destination)
+            let family = if r.destination.contains(':') { "ip6" } else { "ip" };
+            format!(" {} daddr {}", family, r.destination)
         };
         let action = if r.action == "drop" { "drop" } else { "accept" };
-        let proto = if r.protocol == "any" {
+        let protocol = if r.protocol == "any" || r.protocol.is_empty() {
             String::new()
         } else {
-            r.protocol.clone()
+            format!(" {}", r.protocol)
         };
         script.push_str(&format!(
-            "  chain forward {{ {}{}{}{} {} {} }}\n",
-            direction, source, destination, if proto.is_empty() { String::new() } else { format!(" {}", proto) }, port, action
+            "    {}{}{}{}{} {}\n",
+            direction, source, destination, protocol, port, action
         ));
     }
+    script.push_str("  }\n");
     script.push_str("}\n");
 
     // Try nftables first.
     if Command::new("nft").arg("--version").stdout(Stdio::Null).stderr(Stdio::Null).status().is_ok() {
+        // Idempotency: a bare `nft -f` on a table that already exists fails
+        // with "File exists", so a second application (an update of the map)
+        // would do nothing.  Removing the table first makes the run
+        // idempotent; the error of the first run (no table yet) is ignored.
+        let _ = Command::new("nft")
+            .args(["delete", "table", "inet", "thinnetbird"])
+            .stdout(Stdio::Null)
+            .stderr(Stdio::Null)
+            .status();
         let mut child = Command::new("nft")
             .args(["-f", "-"])
             .stdin(Stdio::Piped)
@@ -384,40 +590,6 @@ pub fn flush_firewall() {
     }
 }
 
-/// Installs an IPv6 route through the tunnel.
-pub fn add_route6(
-    iface: &str,
-    network: &str,
-    gateway: std::net::Ipv6Addr,
-    metric: u32,
-) -> Result<(), String> {
-    let out = Command::new("ip")
-        .args([
-            "-6",
-            "route",
-            "replace",
-            network,
-            "dev",
-            iface,
-            "via",
-            &gateway.to_string(),
-        ])
-        .args(["metric", &metric.to_string()])
-        .stdout(Stdio::Null)
-        .stderr(Stdio::Piped)
-        .output()
-        .map_err(|e| format!("route6: {}", e))?;
-    if !out.status.success() {
-        return Err(format!(
-            "route6 {} via {}: {}",
-            network,
-            gateway,
-            String::from_utf8_lossy(&out.stderr).trim_ascii()
-        ));
-    }
-    Ok(())
-}
-
 /// Adds the IPv6 host route of a single address of the network.
 pub fn add_host_route6(iface: &str, addr: std::net::Ipv6Addr) -> Result<(), String> {
     let out = Command::new("ip")
@@ -441,6 +613,658 @@ pub fn add_host_route6(iface: &str, addr: std::net::Ipv6Addr) -> Result<(), Stri
             addr,
             String::from_utf8_lossy(&out.stderr).trim_ascii()
         ));
+    }
+    Ok(())
+}
+
+/// The nftables table of the redirect of the port 53 of the DNS.
+pub const DNS_NAT_TABLE: &str = "thinnetbird_dns";
+
+/// The iptables chain of the redirect of the port 53 of the DNS.
+pub const DNS_NAT_CHAIN: &str = "TNB_DNS_OUTPUT";
+
+/// The port that the DNS of the system uses and that is redirected.
+const DNS_PORT: u16 = 53;
+
+/// Redirects the traffic of the port 53 of an address to the port of the
+/// resolver of the client, in UDP and TCP.
+///
+/// The `resolv.conf` and the managers of the system always point to the
+/// port 53, so a resolver that listens in another port is only reachable
+/// through this rule. The official client does the same (`AddOutputDNAT`,
+/// called from `service_listener.go` when the port is not 53).
+pub fn add_output_dnat(local: Ipv4Addr, port: u16) -> Result<(), String> {
+    let addr = local.to_string();
+    let target = format!("{}:{}", local, port);
+    let script = format!(
+        "table ip {} {{\n  chain output {{\n    type nat hook output priority -100;\n    \
+         ip daddr {} udp dport {} dnat to {}\n    ip daddr {} tcp dport {} dnat to {}\n  \
+         }}\n}}\n",
+        DNS_NAT_TABLE, addr, DNS_PORT, target, addr, DNS_PORT, target
+    );
+
+    // The nftables table is deleted first: a second run (an update of the
+    // map, a restart) has to work and must not pile up rules.
+    if nft_available() {
+        let _ = Command::new("nft")
+            .args(["delete", "table", "ip", DNS_NAT_TABLE])
+            .stdout(Stdio::Null)
+            .stderr(Stdio::Null)
+            .status();
+        return run_nft_script(&script).map_err(|e| format!("dns dnat: {}", e));
+    }
+
+    if iptables_available() {
+        let _ = Command::new("iptables")
+            .args(["-t", "nat", "-N", DNS_NAT_CHAIN])
+            .stdout(Stdio::Null)
+            .stderr(Stdio::Null)
+            .status();
+        let _ = Command::new("iptables")
+            .args(["-t", "nat", "-F", DNS_NAT_CHAIN])
+            .stdout(Stdio::Null)
+            .stderr(Stdio::Null)
+            .status();
+        let jumped = Command::new("iptables")
+            .args(["-t", "nat", "-C", "OUTPUT", "-j", DNS_NAT_CHAIN])
+            .stdout(Stdio::Null)
+            .stderr(Stdio::Null)
+            .status()
+            .map(|s| s.success())
+            .unwrap_or(false);
+        if !jumped {
+            let _ = Command::new("iptables")
+                .args(["-t", "nat", "-I", "OUTPUT", "1", "-j", DNS_NAT_CHAIN])
+                .stdout(Stdio::Null)
+                .stderr(Stdio::Null)
+                .status();
+        }
+        for proto in ["udp", "tcp"] {
+            let dport = DNS_PORT.to_string();
+            let _ = Command::new("iptables")
+                .args([
+                    "-t", "nat", "-A", DNS_NAT_CHAIN, "-p", proto, "--dport", dport.as_str(),
+                    "-d", addr.as_str(), "-j", "DNAT", "--to-destination", target.as_str(),
+                ])
+                .stdout(Stdio::Null)
+                .stderr(Stdio::Null)
+                .status();
+        }
+        return Ok(());
+    }
+
+    Err("neither nft nor iptables is available for the dnat of the DNS".to_string())
+}
+
+/// Removes the redirect of the port 53 of the DNS.
+pub fn remove_output_dnat() -> Result<(), String> {
+    if nft_available() {
+        let _ = Command::new("nft")
+            .args(["delete", "table", "ip", DNS_NAT_TABLE])
+            .stdout(Stdio::Null)
+            .stderr(Stdio::Null)
+            .status();
+    }
+    if iptables_available() {
+        let _ = Command::new("iptables")
+            .args(["-t", "nat", "-D", "OUTPUT", "-j", DNS_NAT_CHAIN])
+            .stdout(Stdio::Null)
+            .stderr(Stdio::Null)
+            .status();
+        let _ = Command::new("iptables")
+            .args(["-t", "nat", "-F", DNS_NAT_CHAIN])
+            .stdout(Stdio::Null)
+            .stderr(Stdio::Null)
+            .status();
+        let _ = Command::new("iptables")
+            .args(["-t", "nat", "-X", DNS_NAT_CHAIN])
+            .stdout(Stdio::Null)
+            .stderr(Stdio::Null)
+            .status();
+    }
+    Ok(())
+}
+
+/// Whether `nft` is in the system.
+fn nft_available() -> bool {
+    Command::new("nft")
+        .arg("--version")
+        .stdout(Stdio::Null)
+        .stderr(Stdio::Null)
+        .status()
+        .is_ok()
+}
+
+/// Whether `iptables` is in the system.
+fn iptables_available() -> bool {
+    Command::new("iptables")
+        .arg("--version")
+        .stdout(Stdio::Null)
+        .stderr(Stdio::Null)
+        .status()
+        .is_ok()
+}
+
+// ---------------------------------------------------------------------------
+// Router role (server routes): forwarding, masquerade and route ACLs.
+//
+// A route whose `Peer` is our own public key is a network that we route for
+// the other peers: the client has to enable the forwarding of the kernel,
+// masquerade the traffic (when the route asks for it) and filter the
+// forwarded traffic with the rules of the route. This mirrors the
+// `server.Router` of the official client (`client/internal/routemanager/server`
+// and `client/firewall/nftables/routing_linux.go`).
+// ---------------------------------------------------------------------------
+
+/// The mark of a connection that the routing peer masquerades.
+pub const FW_MARK_MASQUERADE: u32 = 0x1bd21;
+
+/// The mark of the answer of a masqueraded connection.
+pub const FW_MARK_MASQUERADE_RETURN: u32 = 0x1bd22;
+
+/// The nftables table of the routing peer (NAT and route ACLs).
+pub const ROUTER_TABLE: &str = "thinnetbird_router";
+
+/// The iptables chain of the masquerade of the routed traffic.
+const ROUTER_NAT_CHAIN: &str = "TNB_ROUTER_NAT";
+
+/// A network that this peer routes for the tunnel.
+pub struct RouterPair {
+    /// The overlay side: `0.0.0.0/0` or `::/0`.
+    pub source: String,
+    /// The routed network (`10.36.21.0/24`, ...).
+    pub destination: String,
+    /// Whether the traffic is masqueraded, so the hosts behind do not have to
+    /// know the overlay.
+    pub masquerade: bool,
+    /// The domains of a route defined by name instead of by a network
+    /// (`route.Domains`). The destination is then the nft set of the addresses
+    /// the domains resolve to, not the placeholder network of the route, the
+    /// way the official builds a `DomainSet` (`routeToRouterPair` in
+    /// `routemanager/server/server.go`).
+    pub domains: Vec<String>,
+}
+
+/// A rule of the firewall of a routed network.
+pub struct RouteAcl {
+    /// The source ranges of the routing peers.
+    pub sources: Vec<String>,
+    /// The routed destination.
+    pub destination: String,
+    /// The protocol: "tcp", "udp" or "any".
+    pub protocol: String,
+    /// The destination ports, when the rule has them.
+    pub ports: Vec<String>,
+    /// The action: "accept" or "drop".
+    pub action: String,
+    /// The domains of a dynamic (DNS) rule. The destination is then the nft set
+    /// of the addresses the domains resolve to, the way the official builds a
+    /// `DomainSet` (`determineDestination` in `acl/manager.go`) instead of the
+    /// broad prefix of the whole family.
+    pub domains: Vec<String>,
+}
+
+/// The name of the nft set that holds the addresses a route's domains resolve
+/// to, derived from a hash of the domains the way the official names its
+/// `DomainSet` (`firewall/manager/set.go::NewDomainSet`). The same list gives
+/// the same name, so the pair (the NAT) and the rules (the ACLs) of one route
+/// share the set.
+pub fn domain_set_name(domains: &[String]) -> String {
+    let mut sorted: Vec<String> = domains
+        .iter()
+        .map(|d| d.trim_end_matches('.').to_ascii_lowercase())
+        .filter(|d| !d.is_empty())
+        .collect();
+    sorted.sort();
+    sorted.dedup();
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for d in &sorted {
+        for b in d.as_bytes() {
+            hash ^= *b as u64;
+            hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+        }
+        hash ^= 0xff;
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    format!("nb-{:016x}", hash)
+}
+
+/// The name of the nft set of the addresses of one family of the domains.
+fn domain_set_of(domains: &[String], v6: bool) -> String {
+    format!("{}{}", domain_set_name(domains), if v6 { "_v6" } else { "_v4" })
+}
+
+/// Returns the default prefix of the family of a network.
+pub fn default_prefix(network: &str) -> &'static str {
+    if network.contains(':') {
+        "::/0"
+    } else {
+        "0.0.0.0/0"
+    }
+}
+
+/// The sysctls of the forwarding that were changed, with their old value.
+static SAVED_FORWARDING: std::sync::Mutex<Vec<(String, i32)>> =
+    std::sync::Mutex::new(Vec::new());
+
+/// Enables the forwarding of the kernel for the routed networks.
+///
+/// `family6` adds the IPv6 forwarding: `accept_ra` is raised to 2 first, so
+/// the routes learned by router advertisement are not lost when the
+/// forwarding goes on (the official does the same,
+/// `v6forwarding_linux.go`). The original values are kept to restore them.
+pub fn enable_ip_forwarding(family6: bool) {
+    {
+        let guard = match SAVED_FORWARDING.lock() {
+            Ok(g) => g,
+            Err(_) => return,
+        };
+        if !guard.is_empty() {
+            // Already enabled by a previous map.
+            return;
+        }
+    }
+    let mut saved: Vec<(String, i32)> = Vec::new();
+    sysctl_remember(&mut saved, "net.ipv4.ip_forward", 1, false);
+    if family6 {
+        // accept_ra = 2 means "accept the router advertisements even when the
+        // forwarding is on". It is set before enabling the forwarding.
+        if let Ok(entries) = std::fs::read_dir("/proc/sys/net/ipv6/conf") {
+            for entry in entries.flatten() {
+                let name = entry.file_name().to_string_lossy().to_string();
+                if name == "lo" || name == "all" || name == "default" {
+                    continue;
+                }
+                sysctl_remember(
+                    &mut saved,
+                    &format!("net.ipv6.conf.{}.accept_ra", name),
+                    2,
+                    false,
+                );
+            }
+        }
+        sysctl_remember(&mut saved, "net.ipv6.conf.all.forwarding", 1, false);
+    }
+    if let Ok(mut guard) = SAVED_FORWARDING.lock() {
+        *guard = saved;
+    }
+}
+
+/// Restores the forwarding sysctls that `enable_ip_forwarding` changed.
+pub fn disable_ip_forwarding() {
+    let saved = match SAVED_FORWARDING.lock() {
+        Ok(mut guard) => std::mem::take(&mut *guard),
+        Err(_) => return,
+    };
+    restore_forwarding(&saved);
+}
+
+/// The forwarding sysctls that this process changed, with their previous value.
+///
+/// Read after the tunnel is up, to write the record that the next start uses to
+/// undo a dirty shutdown.
+pub fn saved_forwarding() -> Vec<(String, i32)> {
+    match SAVED_FORWARDING.lock() {
+        Ok(guard) => guard.clone(),
+        Err(_) => Vec::new(),
+    }
+}
+
+/// Restores a recorded set of forwarding sysctls, for a previous run.
+pub fn restore_forwarding(saved: &[(String, i32)]) {
+    for (key, value) in saved {
+        sysctl_write(key, *value);
+    }
+}
+
+/// The marking rules of the masquerade of one routed network.
+///
+/// The official marks the new connections in a **filter** chain at the mangle
+/// priority of the prerouting (`routing_linux.go:97-150`) and masquerades the
+/// marked ones in the postrouting (`routing_linux.go:181-247`). The mark
+/// survives from the prerouting to the postrouting, and conntrack takes care
+/// of the established connections, so only new connections are marked: the
+/// traffic that enters through the tunnel towards the routed network gets the
+/// forward mark, and the traffic of the hosts behind it that goes back to the
+/// tunnel gets the return mark.
+fn nat_rule_expressions(pair: &RouterPair, iface: &str) -> String {
+    let mut script = String::new();
+    // A route of domains: the destination is the set of the addresses the
+    // domains resolve to, in both families (a name may resolve to a v6
+    // address). The v4 half is `0.0.0.0/0` and the v6 half `::/0`, as the
+    // official's `ToV6NatPair` does with a `DomainSet` destination.
+    if !pair.domains.is_empty() {
+        let v4 = domain_set_of(&pair.domains, false);
+        let v6 = domain_set_of(&pair.domains, true);
+        script.push_str(&format!(
+            "    iifname \"{}\" ct state new ip daddr @{} meta mark set {:#x}\n",
+            iface, v4, FW_MARK_MASQUERADE
+        ));
+        script.push_str(&format!(
+            "    iifname \"{}\" ct state new ip6 daddr @{} meta mark set {:#x}\n",
+            iface, v6, FW_MARK_MASQUERADE
+        ));
+        script.push_str(&format!(
+            "    iifname != \"{}\" ct state new ip daddr @{} meta mark set {:#x}\n",
+            iface, v4, FW_MARK_MASQUERADE_RETURN
+        ));
+        script.push_str(&format!(
+            "    iifname != \"{}\" ct state new ip6 daddr @{} meta mark set {:#x}\n",
+            iface, v6, FW_MARK_MASQUERADE_RETURN
+        ));
+        return script;
+    }
+    let family = if pair.destination.contains(':') { "ip6" } else { "ip" };
+    let src = &pair.source;
+    let dst = &pair.destination;
+    script.push_str(&format!(
+        "    iifname \"{}\" ct state new {} saddr {} {} daddr {} meta mark set {:#x}\n",
+        iface, family, src, family, dst, FW_MARK_MASQUERADE
+    ));
+    script.push_str(&format!(
+        "    iifname != \"{}\" ct state new {} saddr {} {} daddr {} meta mark set {:#x}\n",
+        iface, family, dst, family, src, FW_MARK_MASQUERADE_RETURN
+    ));
+    script
+}
+
+/// The rule of one route ACL.
+///
+/// The ACLs live in the chain of the routed forwarding (`netbird-rt-fwd` in
+/// the official), which is reached only for the traffic that enters through
+/// the tunnel, so the interface is not repeated in the rule. The source is the
+/// range of the routing peers, the destination the routed network, and the
+/// protocol and the ports are optional. The action is the final verdict.
+fn route_acl_rule(acl: &RouteAcl) -> String {
+    // A dynamic rule has no destination prefix: its destination is the set of
+    // the addresses the domains resolve to, in the family of the sources of the
+    // rule (the management sends one rule per family, with the sources of the
+    // peers of one family).
+    let dynamic = !acl.domains.is_empty();
+    let family = if dynamic {
+        if acl.sources.first().map(|s| s.contains(':')).unwrap_or(false) {
+            "ip6"
+        } else {
+            "ip"
+        }
+    } else if acl.destination.contains(':') {
+        "ip6"
+    } else {
+        "ip"
+    };
+    let mut rule = String::new();
+    match acl.sources.len() {
+        0 => {}
+        1 => rule.push_str(&format!(" {} saddr {}", family, acl.sources[0])),
+        _ => rule.push_str(&format!(" {} saddr {{ {} }}", family, acl.sources.join(", "))),
+    }
+    if dynamic {
+        let set = domain_set_of(&acl.domains, family == "ip6");
+        rule.push_str(&format!(" {} daddr @{}", family, set));
+    } else if !acl.destination.is_empty() {
+        rule.push_str(&format!(" {} daddr {}", family, acl.destination));
+    }
+    // The protocol and the ports: an empty protocol means "any", and the ports
+    // only exist for TCP and UDP (the official converts them to a set). The
+    // ICMP match goes through `meta l4proto`, which is the protocol the kernel
+    // finds after the IPv6 extension headers.
+    let (proto, port_token) = match acl.protocol.as_str() {
+        "tcp" => ("tcp", "dport"),
+        "udp" => ("udp", "dport"),
+        "icmp" => (if family == "ip6" { "meta l4proto ipv6-icmp" } else { "meta l4proto icmp" }, ""),
+        _ => ("", ""),
+    };
+    if !proto.is_empty() {
+        rule.push_str(&format!(" {}", proto));
+        if !port_token.is_empty() && !acl.ports.is_empty() {
+            if acl.ports.len() == 1 {
+                rule.push_str(&format!(" {} {}", port_token, acl.ports[0]));
+            } else {
+                rule.push_str(&format!(" {} {{ {} }}", port_token, acl.ports.join(", ")));
+            }
+        }
+    }
+    let action = if acl.action == "drop" { "drop" } else { "accept" };
+    format!("    {} {}\n", rule.trim_start(), action)
+}
+
+/// Applies the routing of the networks that this peer serves.
+///
+/// It enables the forwarding, installs the masquerade of the routes that ask
+/// for it and the ACLs of the routed networks, all in a table of its own so it
+/// can be removed at once. The shape mirrors the official firewall: a mangle
+/// tables marks, a nat postrouting masquerades, a chain of routed forwarding
+/// holds the ACLs and is reached from a forward filter that drops whatever the
+/// tunnel sends and the ACLs do not accept. The table is rebuilt on every call,
+/// so an update of the map replaces the previous state.
+pub fn apply_router(
+    pairs: &[RouterPair],
+    acls: &[RouteAcl],
+    iface: &str,
+    family6: bool,
+    forwarder: Option<&str>,
+) -> Result<(), String> {
+    if !pairs.is_empty() {
+        enable_ip_forwarding(family6);
+    }
+    if !nft_available() {
+        // TODO(router-iptables): the iptables fallback of the NAT and the
+        // route ACLs, for the routers that do not have nftables.
+        return Err("neither nft nor iptables is available for the router".to_string());
+    }
+
+    let masq: Vec<&RouterPair> = pairs.iter().filter(|p| p.masquerade).collect();
+    let mut script = String::new();
+    script.push_str(&format!("table inet {} {{\n", ROUTER_TABLE));
+
+    // The sets of the addresses that the domains of the routes resolve to: the
+    // forwarder fills them as it answers, and the NAT and the ACLs of the
+    // domains point at them, the way the official names and fills a
+    // `DomainSet`. One set per family, because a name may resolve to both.
+    let mut domain_sets: Vec<String> = Vec::new();
+    for pair in pairs {
+        if !pair.domains.is_empty() {
+            let name = domain_set_name(&pair.domains);
+            if !domain_sets.contains(&name) {
+                domain_sets.push(name);
+            }
+        }
+    }
+    for acl in acls {
+        if !acl.domains.is_empty() {
+            let name = domain_set_name(&acl.domains);
+            if !domain_sets.contains(&name) {
+                domain_sets.push(name);
+            }
+        }
+    }
+    for name in &domain_sets {
+        script.push_str(&format!(
+            "  set {}_v4 {{\n    type ipv4_addr\n    flags interval\n  }}\n",
+            name
+        ));
+        if family6 {
+            script.push_str(&format!(
+                "  set {}_v6 {{\n    type ipv6_addr\n    flags interval\n  }}\n",
+                name
+            ));
+        }
+    }
+
+    // The redirect of the DNS of the routed domains: the peers send their
+    // queries to the overlay address of this peer at the port that the clients
+    // use, and the firewall moves them to the port the forwarder listens on.
+    // The official keeps the two in different ports so the client and the
+    // server side of the feature never collide (`AddInboundDNAT`).
+    if let Some(local) = forwarder {
+        let server_port = crate::dns::forwarder_server_port();
+        script.push_str("  chain rt_redirect {\n    type nat hook prerouting priority dstnat; policy accept;\n");
+        script.push_str(&format!(
+            "    iifname \"{}\" ip daddr {} udp dport {} dnat to {}:{}\n",
+            iface, local, crate::dns::FORWARDER_CLIENT_PORT, local, server_port
+        ));
+        script.push_str(&format!(
+            "    iifname \"{}\" ip daddr {} tcp dport {} dnat to {}:{}\n",
+            iface, local, crate::dns::FORWARDER_CLIENT_PORT, local, server_port
+        ));
+        script.push_str("  }\n");
+        // The forwarder port is accepted on the input of the host, the way the
+        // official opens it (`allowDNSFirewall`): the DNATed query terminates
+        // in the host, not in the forwarding of the routes.
+        script.push_str("  chain rt_in {\n    type filter hook input priority filter; policy accept;\n");
+        script.push_str(&format!("    udp dport {} accept\n", server_port));
+        script.push_str(&format!("    tcp dport {} accept\n", server_port));
+        script.push_str("  }\n");
+    }
+
+    // The marking of the connections that have to be masqueraded: a filter
+    // chain at the mangle priority of the prerouting, before the nat chains.
+    if !masq.is_empty() {
+        script.push_str("  chain mangle_prerouting {\n    type filter hook prerouting priority mangle; policy accept;\n");
+        for pair in &masq {
+            script.push_str(&nat_rule_expressions(pair, iface));
+        }
+        script.push_str("  }\n");
+        // The masquerade of the marked connections, in a nat chain at the
+        // source-nat priority of the postrouting.
+        script.push_str("  chain routing_nat {\n    type nat hook postrouting priority 99; policy accept;\n");
+        script.push_str(&format!(
+            "    meta mark {:#x} oifname != \"lo\" masquerade\n",
+            FW_MARK_MASQUERADE
+        ));
+        script.push_str(&format!(
+            "    meta mark {:#x} oifname \"{}\" masquerade\n",
+            FW_MARK_MASQUERADE_RETURN, iface
+        ));
+        script.push_str("  }\n");
+    }
+
+    // The chain of the routed forwarding: the answer of an established flow is
+    // accepted first, then the hairpin (traffic that would leave through the
+    // tunnel it arrived on) is dropped, and then the ACLs of the routes decide.
+    // A dropped packet never creates an established flow, so the accepted
+    // traffic skips the hairpin check.
+    script.push_str("  chain rt_fwd {\n");
+    script.push_str("    ct state established,related accept\n");
+    script.push_str(&format!(
+        "    iifname \"{}\" oifname \"{}\" drop\n",
+        iface, iface
+    ));
+    for acl in acls.iter().filter(|a| a.action == "drop") {
+        script.push_str(&route_acl_rule(acl));
+    }
+    for acl in acls.iter().filter(|a| a.action != "drop") {
+        script.push_str(&route_acl_rule(acl));
+    }
+    script.push_str("  }\n");
+
+    // The forward filter: the traffic of the tunnel goes through the chain of
+    // the routes, and whatever it does not accept is dropped. The traffic of
+    // the other interfaces is left to the policy of the host.
+    script.push_str("  chain forward {\n    type filter hook forward priority filter; policy accept;\n");
+    script.push_str(&format!(
+        "    iifname \"{}\" jump rt_fwd\n",
+        iface
+    ));
+    script.push_str(&format!("    iifname \"{}\" drop\n", iface));
+    script.push_str("  }\n");
+
+    script.push_str("}\n");
+
+    // Idempotency: the table is deleted first, so a second run (an update of
+    // the map) replaces the state instead of failing.
+    let _ = Command::new("nft")
+        .args(["delete", "table", "inet", ROUTER_TABLE])
+        .stdout(Stdio::Null)
+        .stderr(Stdio::Null)
+        .status();
+    run_nft_script(&script).map_err(|e| format!("router: {}", e))
+}
+
+/// Removes the routing of the routed networks and restores the forwarding.
+pub fn teardown_router() {
+    if nft_available() {
+        let _ = Command::new("nft")
+            .args(["delete", "table", "inet", ROUTER_TABLE])
+            .stdout(Stdio::Null)
+            .stderr(Stdio::Null)
+            .status();
+    }
+    if iptables_available() {
+        let _ = Command::new("iptables")
+            .args(["-t", "nat", "-D", "POSTROUTING", "-j", ROUTER_NAT_CHAIN])
+            .stdout(Stdio::Null)
+            .stderr(Stdio::Null)
+            .status();
+        let _ = Command::new("iptables")
+            .args(["-t", "nat", "-F", ROUTER_NAT_CHAIN])
+            .stdout(Stdio::Null)
+            .stderr(Stdio::Null)
+            .status();
+        let _ = Command::new("iptables")
+            .args(["-t", "nat", "-X", ROUTER_NAT_CHAIN])
+            .stdout(Stdio::Null)
+            .stderr(Stdio::Null)
+            .status();
+    }
+    disable_ip_forwarding();
+}
+
+/// Fills the set of the addresses that the domains of a route resolve to.
+///
+/// The counterpart of `UpdateSet` in the official forwarder
+/// (`firewall/nftables/ipset_linux.go`): the forwarder calls it with the
+/// addresses it resolved, and the NAT pair and the ACLs of the route read the
+/// set. The set is rewritten whole, so a name that resolves again does not leave
+/// stale addresses behind when the table is rebuilt, and both families are
+/// written so a name that resolves to both is whole.
+pub fn update_domain_set(name: &str, addrs: &[std::net::IpAddr]) {
+    if !nft_available() {
+        return;
+    }
+    let v4: Vec<String> = addrs
+        .iter()
+        .filter(|a| a.is_ipv4())
+        .map(|a| a.to_string())
+        .collect();
+    let v6: Vec<String> = addrs
+        .iter()
+        .filter(|a| a.is_ipv6())
+        .map(|a| a.to_string())
+        .collect();
+    for (suffix, list) in [("_v4", &v4), ("_v6", &v6)] {
+        // A family whose set is not there is not an error: the v6 set only
+        // exists when the overlay speaks v6.
+        let mut script = String::new();
+        script.push_str(&format!("flush set inet {} {}{}\n", ROUTER_TABLE, name, suffix));
+        if !list.is_empty() {
+            script.push_str(&format!(
+                "add element inet {} {}{} {{ {} }}\n",
+                ROUTER_TABLE,
+                name,
+                suffix,
+                list.join(", ")
+            ));
+        }
+        let _ = run_nft_script(&script);
+    }
+}
+
+/// Runs a script of nftables from the standard input.
+fn run_nft_script(script: &str) -> Result<(), String> {
+    let mut child = Command::new("nft")
+        .args(["-f", "-"])
+        .stdin(Stdio::Piped)
+        .stdout(Stdio::Null)
+        .stderr(Stdio::Piped)
+        .spawn()
+        .map_err(|e| format!("nft: {}", e))?;
+    if let Some(stdin) = child.stdin.as_mut() {
+        let _ = stdin.write_all(script.as_bytes());
+    }
+    let out = child.wait_with_output().map_err(|e| format!("nft: {}", e))?;
+    if !out.status.success() {
+        return Err(String::from_utf8_lossy(&out.stderr).trim_ascii().to_string());
     }
     Ok(())
 }

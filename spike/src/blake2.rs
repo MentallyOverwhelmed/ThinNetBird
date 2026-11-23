@@ -41,8 +41,6 @@ pub struct Blake2s {
     used: usize,
     /// The size of the digest, in bytes.
     size: usize,
-    /// Whether the hash is keyed.
-    keyed: bool,
 }
 
 impl Blake2s {
@@ -63,7 +61,6 @@ impl Blake2s {
             buffer: [0; BLOCK],
             used: 0,
             size,
-            keyed: false,
         }
     }
 
@@ -80,7 +77,6 @@ impl Blake2s {
             buffer: [0; BLOCK],
             used: 0,
             size,
-            keyed: true,
         };
         // The key is padded to the size of the block and is the first
         // block of the hash.

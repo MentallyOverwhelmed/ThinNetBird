@@ -4,8 +4,6 @@
 //! username/password authentication are handled. The proxy listens on a
 //! local port and forwards the connections through the tunnel.
 
-use std::io::{Read, Write};
-
 /// Starts a SOCKS5 proxy on the given port.
 pub fn start(port: u16) -> Result<(), String> {
     let fd = unsafe { libc::socket(libc::AF_INET, libc::SOCK_STREAM, 0) };
@@ -86,12 +84,12 @@ fn handle_client(client: libc::c_int) {
     }
     // Parse the destination address.
     let atyp = buf[3];
-    let (host, port, addr_len) = match atyp {
+    let (host, port) = match atyp {
         0x01 => {
             // IPv4.
             let ip = format!("{}.{}.{}.{}", buf[4], buf[5], buf[6], buf[7]);
             let port = u16::from_be_bytes([buf[8], buf[9]]);
-            (ip, port, 10)
+            (ip, port)
         }
         0x03 => {
             // Domain name.
@@ -102,7 +100,7 @@ fn handle_client(client: libc::c_int) {
             }
             let host = String::from_utf8_lossy(&buf[5..5 + len]).to_string();
             let port = u16::from_be_bytes([buf[5 + len], buf[5 + len + 1]]);
-            (host, port, 5 + len + 2)
+            (host, port)
         }
         _ => {
             let resp = [0x05u8, 0x08, 0x00, 0x01, 0, 0, 0, 0, 0, 0];

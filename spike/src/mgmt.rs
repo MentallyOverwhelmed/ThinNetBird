@@ -147,7 +147,26 @@ impl MgmtClient {
     }
 
     /// Builds the peer metadata sent on login.
+    ///
+    /// The overlay of both address families is supported, so the metadata
+    /// announces it; use `peer_meta_v6` to keep it out when the host runs
+    /// with `--disable-ipv6`.
     pub fn peer_meta(hostname: &str) -> pb::PeerSystemMeta {
+        Self::peer_meta_v6(hostname, true)
+    }
+
+    /// The same, telling whether the overlay speaks IPv6.
+    ///
+    /// The capabilities are the ones of the official client
+    /// (`shared/management/client/grpc.go:1084-1093`): `SourcePrefixes` is
+    /// always advertised and `IPv6Overlay` only when IPv6 is not disabled.
+    pub fn peer_meta_v6(hostname: &str, ipv6: bool) -> pb::PeerSystemMeta {
+        // PeerCapabilitySourcePrefixes = 1, PeerCapabilityIPv6Overlay = 2
+        // (`shared/management/networkmap/nmdata/peer.go:12-13`).
+        let mut capabilities = vec![1];
+        if ipv6 {
+            capabilities.push(2);
+        }
         pb::PeerSystemMeta {
             hostname: hostname.to_string(),
             go_os: "linux".to_string(),
@@ -166,7 +185,7 @@ impl MgmtClient {
             environment: None,
             files: vec![],
             flags: None,
-            capabilities: vec![],
+            capabilities,
             // SyncMessageVersion::Base: the server sends an expanded network
             // map instead of the "components" format, which would have to be
             // recomputed locally.
@@ -237,7 +256,7 @@ impl MgmtClient {
             .open(&self.server_key, &env.body)
             .ok_or("could not decrypt the SyncResponse")?;
         let resp = pb::SyncResponse::decode(plain.as_slice()).map_err(|e| e.to_string())?;
-        if std::env::var("TNB_DEBUG_SYNC").is_ok() {
+        if crate::debug::on("SYNC") {
             eprintln!(
                 "the response of the sync: the map {} with {} peers, the envelope {}",
                 resp.network_map.is_some(),

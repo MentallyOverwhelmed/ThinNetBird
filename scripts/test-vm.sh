@@ -100,7 +100,7 @@ if [ -f /tnb-key ]; then
   echo "--- la resolucion del servidor:"
   /tnb resolve ${NB_MANAGEMENT_URL:-api.netbird.io}
   echo "--- la conexion con el servidor:"
-  NB_SETUP_KEY="$(cat /tnb-key)" NB_CONFIG=/state/state.json /tnb -m ${NB_MANAGEMENT_URL:-api.netbird.io} up --sync 2>&1 | head -20
+  NB_SETUP_KEY="$(cat /tnb-key)" NB_CONFIG=/state/state.json TNB_SYNC=1 /tnb -m ${NB_MANAGEMENT_URL:-api.netbird.io} up 2>&1 | head -20
   echo "--- el codigo de salida: $?"
 fi
 echo "=== fin de la prueba ==="

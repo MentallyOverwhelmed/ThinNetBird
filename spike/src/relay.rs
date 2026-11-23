@@ -105,6 +105,15 @@ pub fn transport_message(dst: &[u8; PEER_ID_SIZE], payload: &[u8]) -> Vec<u8> {
     msg
 }
 
+/// The answer to a health check of the server.
+///
+/// The server probes the connection periodically and drops the peers that do
+/// not answer within its timeout (`HealthCheckInterval + HealthCheckTimeout`).
+/// The answer is the same message the server sends: the version and the type.
+pub fn healthcheck_message() -> Vec<u8> {
+    vec![PROTOCOL_VERSION, msg::HEALTH_CHECK]
+}
+
 /// Builds a message with a list of peer ids.
 pub fn peer_ids_message(kind: u8, ids: &[[u8; PEER_ID_SIZE]]) -> Vec<u8> {
     let mut msg = Vec::with_capacity(2 + ids.len() * PEER_ID_SIZE);
@@ -207,7 +216,7 @@ impl Relay {
     ) -> Result<Relay, String> {
         let socket = if url.starts_with("rel://") || url.starts_with("ws://") {
             // Plain WebSocket, without TLS.
-            let sock = crate::resolve::connect(host, port)
+            let sock = crate::resolve::connect_marked(host, port, crate::firewall::FW_MARK)
                 .map_err(|e| format!("relay connect {}: {}", url, e))?;
             Socket::Plain(sock)
         } else {
@@ -260,14 +269,14 @@ impl Relay {
         // The authentication.
         let peer_id = hash_peer_id(&key.public_base64());
         let auth = auth_message(&peer_id, token);
-        if std::env::var("TNB_DEBUG_RELAY").is_ok() {
+        if crate::debug::on("RELAY") {
             eprintln!(
                 "  relay auth: version {} type {} peer_id {} token_len {} payload {}",
                 PROTOCOL_VERSION,
                 msg::AUTH,
                 String::from_utf8_lossy(&peer_id[..8]),
                 token.len(),
-                String::from_utf8_lossy(&token[33..].trim_ascii_end())
+                String::from_utf8_lossy(token.get(33..).unwrap_or_default().trim_ascii_end())
             );
         }
         self.write_frame(&auth)?;
@@ -328,6 +337,16 @@ impl Relay {
                 match frame {
                     Frame::Binary(payload) => {
                         if payload.len() < 2 {
+                            continue;
+                        }
+                        // The server probes the connection with a health check
+                        // and closes it when there is no answer, so the probe
+                        // is answered at once and never reaches the client.
+                        if payload[1] == msg::HEALTH_CHECK {
+                            let reply = healthcheck_message();
+                            if let Err(e) = self.write_frame(&reply) {
+                                return Err(format!("relay healthcheck: {}", e));
+                            }
                             continue;
                         }
                         return Ok(Some(Message {
@@ -493,6 +512,11 @@ impl Proxy {
     /// Opens a proxy for a peer.
     pub fn bind() -> Result<Proxy, String> {
         let socket = UdpSocket::bind(std::net::SocketAddr::from(([127, 0, 0, 1], 0)))
+            .map_err(|e| format!("relay proxy: {}", e))?;
+        // The socket is polled from the main loop: it must never block, or a
+        // peer without a datagram right now would freeze the whole client.
+        socket
+            .set_nonblocking(true)
             .map_err(|e| format!("relay proxy: {}", e))?;
         let local_addr = socket
             .local_addr()

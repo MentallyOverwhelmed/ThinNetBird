@@ -8,16 +8,34 @@
 //! The queries are forwarded as they come: the message is not parsed, only
 //! the transaction id is looked at, so the answer of the server goes back
 //! to the one that asked.
+//!
+//! The resolver listens in UDP and TCP. The port is 53 when it is free
+//! (then 5053, then a random one) and, when it is not, a `DNAT` of the
+//! output sends the traffic of the port 53 of the address of the peer to
+//! the port of the resolver, as the official client does
+//! (`service_listener.go`): the `resolv.conf` of the host always says 53.
+//!
+//! The DNS of the host is not always a plain file: the system may own it
+//! with systemd-resolved, NetworkManager or resolvconf. The manager is
+//! detected once and used, the same way the official client does
+//! (`host_unix.go`).
 
 use std::collections::HashMap;
-use std::io;
-use std::net::{IpAddr, Ipv4Addr, SocketAddr, UdpSocket};
+use std::io::{self, Read, Write};
+use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpListener, TcpStream, UdpSocket};
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use crate::proc::{Command, Stdio};
+
 /// The port of the DNS.
 const DNS_PORT: u16 = 53;
+/// The port that the official client uses before a random one.
+const CUSTOM_DNS_PORT: u16 = 5053;
+/// The number of random ports that are tried before giving up.
+const RANDOM_PORT_ATTEMPTS: u32 = 5;
 /// The time that a query waits for the answer of the server.
 const TIMEOUT: Duration = Duration::from_secs(5);
 
@@ -25,28 +43,118 @@ const TIMEOUT: Duration = Duration::from_secs(5);
 ///
 /// The network tells which names are in its own domain (the ones of the
 /// peers) and which servers answer them: the queries of those names do
-/// not go to the resolver of the internet.
-#[derive(Clone)]
+/// not go to the resolver of the internet. A group marked as `primary` is
+/// the one that answers the rest (the root zone of the official client).
+#[derive(Clone, PartialEq)]
 pub struct Group {
     /// The domains, with the dot at the front (".netbird.selfhosted").
     pub domains: Vec<String>,
     /// The servers of the group.
     pub servers: Vec<SocketAddr>,
+    /// Whether the group answers every name (the root zone).
+    pub primary: bool,
+    /// Whether the domains of the group are search domains of the host.
+    pub search_enabled: bool,
+    /// Whether a domain of the group also matches its subdomains. The
+    /// upstream resolvers of the network match the subdomains; the domains of
+    /// a routed network do not, unless the domain is written as a wildcard
+    /// (`*.example.com`), the way the official forwarder matches them
+    /// (`getMatchingEntries` in `dnsfwd/forwarder.go`).
+    pub match_subdomains: bool,
 }
 
 /// The resolver of the DNS.
 pub struct Resolver {
     /// The socket that listens in the address of the peer of the overlay.
     socket: UdpSocket,
-    /// The groups of servers of the network, with their domains.
-    groups: Vec<Group>,
+    /// The listener of the same address and port, for the queries in TCP.
+    tcp: TcpListener,
+    /// The groups of servers of the network, with their domains. They change
+    /// with the updates of the map of the network.
+    groups: Mutex<Vec<Group>>,
     /// The servers of the network, to where the queries that do not match
     /// any domain go.
-    upstreams: Vec<SocketAddr>,
-    /// The transactions that are waiting, by the id of the query.
-    pending: Arc<Mutex<HashMap<[u8; 2], Vec<u8>>>>,
+    upstreams: Mutex<Vec<SocketAddr>>,
+    /// The sink of the names the resolver answered, for the routes defined by
+    /// domains: the client adds the addresses of the answer to the peer that
+    /// owns the domain, the way the `DnsInterceptor` of the official client
+    /// does (`client/internal/routemanager/dnsinterceptor`). It is `None` when
+    /// no route of domains is served.
+    observer: Mutex<Option<std::sync::mpsc::Sender<Resolution>>>,
     /// Whether the resolver has to stop.
     stop: Arc<AtomicBool>,
+}
+
+/// The name of a query and the addresses of its answer (A and AAAA), the
+/// payload the resolver reports for a route defined by domains.
+pub type Resolution = (String, Vec<IpAddr>);
+
+/// The port of the DNS of the client: the first free in UDP and TCP.
+///
+/// The official client tries 53, then 5053, then a random free port (five
+/// attempts), and the port has to be free in both protocols because the
+/// resolver listens in the two (`evalListenAddress` in the official
+/// `service_listener.go`). A port that is not 53 needs the `DNAT` of the
+/// output, which `ResolvConf::setup` installs.
+pub fn select_port(local: Ipv4Addr) -> io::Result<u16> {
+    for port in [DNS_PORT, CUSTOM_DNS_PORT] {
+        if port_is_free(local, port) {
+            return Ok(port);
+        }
+    }
+    for _ in 0..RANDOM_PORT_ATTEMPTS {
+        let probe = UdpSocket::bind(SocketAddr::from(([0, 0, 0, 0], 0)))?;
+        let port = probe.local_addr()?.port();
+        drop(probe);
+        if port_is_free(local, port) {
+            return Ok(port);
+        }
+    }
+    Err(io::Error::new(
+        io::ErrorKind::AddrNotAvailable,
+        "no port free for the DNS in UDP and TCP",
+    ))
+}
+
+/// Whether the port can be bound in UDP and TCP at the same time.
+fn port_is_free(local: Ipv4Addr, port: u16) -> bool {
+    let addr = SocketAddr::new(IpAddr::V4(local), port);
+    let udp = match UdpSocket::bind(addr) {
+        Ok(s) => s,
+        Err(_) => return false,
+    };
+    let tcp = match TcpListener::bind(addr) {
+        Ok(s) => s,
+        Err(_) => return false,
+    };
+    drop(udp);
+    drop(tcp);
+    true
+}
+
+/// Binds the UDP socket and the TCP listener in the same port.
+///
+/// With a port of 0 the kernel picks it: the two sockets have to end in
+/// the same port, so the port of the first one is used for the second.
+fn bind_both(local: Ipv4Addr, port: u16) -> io::Result<(UdpSocket, TcpListener)> {
+    let addr = SocketAddr::new(IpAddr::V4(local), port);
+    if port != 0 {
+        let udp = UdpSocket::bind(addr)?;
+        let tcp = TcpListener::bind(addr)?;
+        return Ok((udp, tcp));
+    }
+    for _ in 0..10 {
+        let udp = UdpSocket::bind(addr)?;
+        let picked = udp.local_addr()?.port();
+        let tcp_addr = SocketAddr::new(IpAddr::V4(local), picked);
+        if let Ok(tcp) = TcpListener::bind(tcp_addr) {
+            return Ok((udp, tcp));
+        }
+    }
+    Err(io::Error::new(
+        io::ErrorKind::AddrInUse,
+        "no port free for the DNS in UDP and TCP",
+    ))
 }
 
 impl Resolver {
@@ -94,17 +202,20 @@ impl Resolver {
         upstreams: Vec<SocketAddr>,
         stop: Arc<AtomicBool>,
     ) -> io::Result<Arc<Resolver>> {
-        let socket = UdpSocket::bind(SocketAddr::new(IpAddr::V4(local), port))?;
+        let (socket, tcp) = bind_both(local, port)?;
         socket.set_read_timeout(Some(Duration::from_millis(500)))?;
         let resolver = Arc::new(Resolver {
             socket,
-            groups,
-            upstreams,
-            pending: Arc::new(Mutex::new(HashMap::new())),
+            tcp,
+            groups: Mutex::new(groups),
+            upstreams: Mutex::new(upstreams),
+            observer: Mutex::new(None),
             stop,
         });
         let worker = Arc::clone(&resolver);
         crate::thread::spawn_named("tnb-dns", move || worker.run());
+        let tcp_worker = Arc::clone(&resolver);
+        crate::thread::spawn_named("tnb-dnstcp", move || tcp_worker.run_tcp());
         Ok(resolver)
     }
 
@@ -113,8 +224,58 @@ impl Resolver {
         self.socket.local_addr().map(|a| a.port()).unwrap_or(0)
     }
 
+    /// Sets the sink of the answers, so the routes defined by domains can add
+    /// the addresses of a name to the peer that owns the domain.
+    pub fn set_observer(&self, sink: std::sync::mpsc::Sender<Resolution>) {
+        if let Ok(mut o) = self.observer.lock() {
+            *o = Some(sink);
+        }
+    }
+
+    /// Reports the name and the addresses of an answer to the sink, when there
+    /// is one. Only the answers with addresses (A or AAAA) are reported: a
+    /// refusal or a NODATA carries nothing to route.
+    fn report(&self, query: &[u8], answer: &[u8]) {
+        let sink = match self.observer.lock() {
+            Ok(o) => o.clone(),
+            Err(_) => None,
+        };
+        let sink = match sink {
+            Some(s) => s,
+            None => return,
+        };
+        let name = match qname(query) {
+            Some(n) => n.to_ascii_lowercase(),
+            None => return,
+        };
+        let ips = answer_ips(answer);
+        if crate::debug::on("DOMAINS") {
+            eprintln!("  dns-report: {} -> {:?}", name, ips);
+        }
+        if !ips.is_empty() {
+            let _ = sink.send((name, ips));
+        }
+    }
+
+    /// Replaces the groups and the servers with those of a new map of the
+    /// network: the management server may change the DNS while the client is
+    /// connected, and the resolver has to follow it without restarting.
+    pub fn update(&self, groups: Vec<Group>, upstreams: Vec<SocketAddr>) {
+        if let Ok(mut g) = self.groups.lock() {
+            *g = groups;
+        }
+        if let Ok(mut u) = self.upstreams.lock() {
+            *u = upstreams;
+        }
+    }
+
     /// The loop of the resolver: it reads the queries and sends the
     /// answers back.
+    ///
+    /// Every query is forwarded on a socket of its own, so the answer of the
+    /// server can never be taken for another query of a client (the resolver
+    /// listens in the port of the overlay and the server may answer in the
+    /// same one).
     fn run(self: Arc<Self>) {
         let mut buf = [0u8; 4096];
         while !self.stop.load(Ordering::Relaxed) {
@@ -132,43 +293,137 @@ impl Resolver {
             // The query goes to the servers of the group of its domain,
             // and the answer comes back to the one that asked.
             let upstreams = self.servers_for(&query);
-            let pending = Arc::clone(&self.pending);
-            let socket = match self.socket.try_clone() {
-                Ok(s) => s,
-                Err(_) => continue,
-            };
-            let client = from;
-            pending.lock().unwrap().insert(id, vec![]);
+            let worker = Arc::clone(&self);
             crate::thread::spawn_named("tnb-dnsq", move || {
-                if let Some(answer) = forward(&socket, &query, &upstreams, client, id) {
-                    let _ = socket.send_to(&answer, client);
+                let any: SocketAddr = SocketAddr::from(([0, 0, 0, 0], 0));
+                if let Ok(socket) = UdpSocket::bind(any) {
+                    if let Some(answer) = forward(&socket, &query, &upstreams, from, id) {
+                        // The names of the domains of the routed networks are
+                        // reported, so the traffic to their addresses goes to
+                        // the peer that owns the domain.
+                        worker.report(&query, &answer);
+                        let _ = socket.send_to(&answer, from);
+                    }
                 }
-                pending.lock().unwrap().remove(&id);
             });
+        }
+    }
+
+    /// The loop of the resolver in TCP: it accepts the connections and
+    /// answers each one in a thread of its own.
+    ///
+    /// The queries in TCP come with the size of the message at the front
+    /// (two bytes); the answer goes back the same way.
+    fn run_tcp(self: Arc<Self>) {
+        if self.tcp.set_nonblocking(true).is_err() {
+            return;
+        }
+        while !self.stop.load(Ordering::Relaxed) {
+            match self.tcp.accept() {
+                Ok((stream, _)) => {
+                    let worker = Arc::clone(&self);
+                    crate::thread::spawn_named("tnb-dnstcpq", move || worker.serve_tcp(stream));
+                }
+                Err(ref e) if e.kind() == io::ErrorKind::WouldBlock => {
+                    std::thread::sleep(Duration::from_millis(200));
+                }
+                Err(_) => {
+                    std::thread::sleep(Duration::from_millis(200));
+                }
+            }
+        }
+    }
+
+    /// Answers one query in TCP, forwarding it over UDP as the rest.
+    fn serve_tcp(&self, mut stream: TcpStream) {
+        let _ = stream.set_read_timeout(Some(Duration::from_secs(10)));
+        let mut len_buf = [0u8; 2];
+        if stream.read_exact(&mut len_buf).is_err() {
+            return;
+        }
+        let len = u16::from_be_bytes(len_buf) as usize;
+        if len < 12 || len > 4096 {
+            return;
+        }
+        let mut query = vec![0u8; len];
+        if stream.read_exact(&mut query).is_err() {
+            return;
+        }
+        let id = [query[0], query[1]];
+        let upstreams = self.servers_for(&query);
+        let any: SocketAddr = SocketAddr::from(([0, 0, 0, 0], 0));
+        let answer = match UdpSocket::bind(any) {
+            Ok(socket) => forward(&socket, &query, &upstreams, any, id),
+            Err(_) => None,
+        };
+        if let Some(answer) = answer {
+            self.report(&query, &answer);
+            let mut out = Vec::with_capacity(2 + answer.len());
+            out.extend_from_slice(&(answer.len() as u16).to_be_bytes());
+            out.extend_from_slice(&answer);
+            let _ = stream.write_all(&out);
         }
     }
 }
 
 /// The servers that answer the query.
 ///
-/// The names of the domain of the network (the ones of the peers) go to
-/// the servers of their group; the rest go to the servers of the network.
+/// The group of the domain of the name wins; then the primary group (the
+/// root zone, which the official client checks after the domains); and, when
+/// there is neither, the servers of the network.
 impl Resolver {
     fn servers_for(&self, query: &[u8]) -> Vec<SocketAddr> {
+        let groups = match self.groups.lock() {
+            Ok(g) => g,
+            Err(_) => return self.upstreams.lock().map(|u| u.clone()).unwrap_or_default(),
+        };
         if let Some(name) = qname(query) {
-            for g in &self.groups {
-                if g.servers.is_empty() {
+            let name = name.to_ascii_lowercase();
+            for g in groups.iter() {
+                if g.primary || g.servers.is_empty() {
                     continue;
                 }
                 for d in &g.domains {
-                    let d = d.trim_start_matches('.');
-                    if name == d || name.ends_with(&format!(".{}", d)) {
+                    if domain_matches(d, &name, g.match_subdomains) {
                         return g.servers.clone();
                     }
                 }
             }
         }
-        self.upstreams.clone()
+        // The primary group answers every other name.
+        let primary: Vec<SocketAddr> = groups
+            .iter()
+            .filter(|g| g.primary)
+            .flat_map(|g| g.servers.clone())
+            .collect();
+        if !primary.is_empty() {
+            return primary;
+        }
+        drop(groups);
+        self.upstreams.lock().map(|u| u.clone()).unwrap_or_default()
+    }
+}
+
+/// Whether a domain of a group matches a name.
+///
+/// The dot at the front and the dot at the end are dropped before the match.
+/// A domain written as a wildcard (`*.example.com`) matches its base and every
+/// subdomain; a plain domain matches only itself, unless the group asks for
+/// the subdomains too, which is what the upstream resolvers of the network do.
+pub(crate) fn domain_matches(pattern: &str, name: &str, match_subdomains: bool) -> bool {
+    let trimmed = pattern.trim_start_matches('.');
+    let wildcard = trimmed.starts_with("*.");
+    let base = trimmed
+        .trim_start_matches("*.")
+        .trim_end_matches('.')
+        .to_ascii_lowercase();
+    if base.is_empty() {
+        return false;
+    }
+    if wildcard || match_subdomains {
+        name == base || name.ends_with(&format!(".{}", base))
+    } else {
+        name == base
     }
 }
 
@@ -214,6 +469,7 @@ fn forward(
     client: SocketAddr,
     id: [u8; 2],
 ) -> Option<Vec<u8>> {
+    let _ = client;
     let mut buf = [0u8; 4096];
     for up in upstreams {
         if socket.send_to(query, up).is_err() {
@@ -247,10 +503,524 @@ fn forward(
     Some(failure)
 }
 
+/// The port that the clients of a routed domain send their queries to (the
+/// `ForwarderClientPort` of the official, `dns/dns.go`).
+pub const FORWARDER_CLIENT_PORT: u16 = 5353;
+
+/// The port that the forwarder of a routing peer really listens on (the
+/// `ForwarderServerPort` of the official). The traffic of the port 5353 that
+/// arrives to the peer is redirected here by the firewall. `NB_DNS_FORWARDER_PORT`
+/// overrides it, the way the official manager does (`dnsfwd/manager.go`).
+pub const FORWARDER_SERVER_PORT: u16 = 22054;
+
+/// The port of the forwarder, with the override of the environment.
+pub fn forwarder_server_port() -> u16 {
+    match std::env::var("NB_DNS_FORWARDER_PORT") {
+        Ok(value) => value
+            .parse::<u16>()
+            .ok()
+            .filter(|port| *port > 0)
+            .unwrap_or(FORWARDER_SERVER_PORT),
+        Err(_) => FORWARDER_SERVER_PORT,
+    }
+}
+
+/// A domain that the forwarder serves, with the nft set of the addresses it
+/// resolves to. The official pairs a domain with the `Set` of its route
+/// (`dnsfwd.ForwarderEntry`); the forwarder fills that set as it answers, so
+/// the NAT and the ACLs of the route, which read the set, follow the name.
+#[derive(Clone, PartialEq)]
+pub struct ForwarderEntry {
+    /// The domains of one route, lowercased and without the trailing dot.
+    pub domains: Vec<String>,
+    /// The name of the nft set of the addresses of those domains.
+    pub set_name: String,
+}
+
+/// The forwarder of the domains of the routed networks (the `dnsfwd` of the
+/// official client, `client/internal/dnsfwd`).
+///
+/// A routing peer that serves a route defined by *domains* resolves those
+/// names for the other peers: the peers send the queries of the domain to the
+/// overlay address of the routing peer, at the `FORWARDER_CLIENT_PORT`, and
+/// the firewall redirects them to the `FORWARDER_SERVER_PORT` where this
+/// forwarder listens. Only the domains of the routes are answered: anything
+/// else gets a `REFUSED`, so a query of a name that this peer does not own is
+/// never forwarded (and never poisons the name with a wrong answer).
+pub struct Forwarder {
+    /// The socket that listens in the address of the peer of the overlay.
+    socket: UdpSocket,
+    /// The listener of the same address and port, for the queries in TCP.
+    tcp: TcpListener,
+    /// The domains of the routes that this peer serves, with the set of the
+    /// addresses of each route.
+    entries: Mutex<Vec<ForwarderEntry>>,
+    /// The servers of the network where the queries are resolved.
+    upstreams: Mutex<Vec<SocketAddr>>,
+    /// The last answer of the upstream for a name, to answer a query when the
+    /// upstream fails (the `cache` of the official forwarder).
+    cache: Mutex<HashMap<(String, u16), Vec<u8>>>,
+    /// The addresses that each set of a route holds, so the set is written whole
+    /// and rebuilt after the table of the router is replaced.
+    sets: Mutex<HashMap<String, Vec<IpAddr>>>,
+    /// Whether the forwarder has to stop.
+    stop: Arc<AtomicBool>,
+}
+
+impl Forwarder {
+    /// Starts the forwarder in the address of the peer of the overlay, in the
+    /// port that the official uses for it.
+    pub fn start(
+        local: Ipv4Addr,
+        entries: Vec<ForwarderEntry>,
+        upstreams: Vec<SocketAddr>,
+        stop: Arc<AtomicBool>,
+    ) -> io::Result<Arc<Forwarder>> {
+        let (socket, tcp) = bind_both(local, forwarder_server_port())?;
+        socket.set_read_timeout(Some(Duration::from_millis(500)))?;
+        let forwarder = Arc::new(Forwarder {
+            socket,
+            tcp,
+            entries: Mutex::new(normalize_entries(entries)),
+            upstreams: Mutex::new(upstreams),
+            cache: Mutex::new(HashMap::new()),
+            sets: Mutex::new(HashMap::new()),
+            stop,
+        });
+        let worker = Arc::clone(&forwarder);
+        crate::thread::spawn_named("tnb-fwd", move || worker.run());
+        let tcp_worker = Arc::clone(&forwarder);
+        crate::thread::spawn_named("tnb-fwdtcp", move || tcp_worker.run_tcp());
+        Ok(forwarder)
+    }
+
+    /// Replaces the domains served with those of a new map of the network.
+    pub fn update(&self, entries: Vec<ForwarderEntry>) {
+        if let Ok(mut e) = self.entries.lock() {
+            *e = normalize_entries(entries);
+        }
+        if let Ok(mut c) = self.cache.lock() {
+            c.clear();
+        }
+    }
+
+    /// Writes the remembered addresses of every set into the table of the
+    /// router. The table is replaced on every update of the map, which empties
+    /// the sets; they are filled again from what the forwarder already
+    /// resolved.
+    pub fn replay_sets(&self) {
+        let known = match self.sets.lock() {
+            Ok(k) => k.clone(),
+            Err(_) => return,
+        };
+        for (set, addrs) in known {
+            crate::firewall::update_domain_set(&set, &addrs);
+        }
+    }
+
+    /// The loop of the forwarder: it reads the queries and sends the answers
+    /// back.
+    fn run(self: Arc<Self>) {
+        let mut buf = [0u8; 4096];
+        while !self.stop.load(Ordering::Relaxed) {
+            let (n, from) = match self.socket.recv_from(&mut buf) {
+                Ok(v) => v,
+                Err(ref e) if e.kind() == io::ErrorKind::WouldBlock => continue,
+                Err(ref e) if e.kind() == io::ErrorKind::TimedOut => continue,
+                Err(_) => continue,
+            };
+            if n < 12 {
+                continue;
+            }
+            let answer = self.answer(&buf[..n]);
+            let _ = self.socket.send_to(&answer, from);
+        }
+    }
+
+    /// The loop of the forwarder in TCP: it accepts the connections and
+    /// answers each one in a thread of its own.
+    fn run_tcp(self: Arc<Self>) {
+        if self.tcp.set_nonblocking(true).is_err() {
+            return;
+        }
+        while !self.stop.load(Ordering::Relaxed) {
+            match self.tcp.accept() {
+                Ok((stream, _)) => {
+                    let worker = Arc::clone(&self);
+                    crate::thread::spawn_named("tnb-fwdtcpq", move || worker.serve_tcp(stream));
+                }
+                Err(ref e) if e.kind() == io::ErrorKind::WouldBlock => {
+                    std::thread::sleep(Duration::from_millis(200));
+                }
+                Err(_) => {
+                    std::thread::sleep(Duration::from_millis(200));
+                }
+            }
+        }
+    }
+
+    /// Answers one query in TCP, forwarding it over UDP as the rest.
+    fn serve_tcp(&self, mut stream: TcpStream) {
+        let _ = stream.set_read_timeout(Some(Duration::from_secs(10)));
+        let mut len_buf = [0u8; 2];
+        if stream.read_exact(&mut len_buf).is_err() {
+            return;
+        }
+        let len = u16::from_be_bytes(len_buf) as usize;
+        if len < 12 || len > 4096 {
+            return;
+        }
+        let mut query = vec![0u8; len];
+        if stream.read_exact(&mut query).is_err() {
+            return;
+        }
+        let answer = self.answer(&query);
+        let mut out = Vec::with_capacity(2 + answer.len());
+        out.extend_from_slice(&(answer.len() as u16).to_be_bytes());
+        out.extend_from_slice(&answer);
+        let _ = stream.write_all(&out);
+    }
+
+    /// The answer of a query: a refusal when the domain is not one of ours, a
+    /// resolved answer when it is, and the errors of the official forwarder
+    /// otherwise.
+    fn answer(&self, query: &[u8]) -> Vec<u8> {
+        let (name, qtype, qend) = match question(query) {
+            Some(v) => v,
+            None => return build_response(query, query.len(), RCODE_SERVFAIL),
+        };
+        if !self.serves(&name) {
+            return build_response(query, qend, RCODE_REFUSED);
+        }
+        match qtype {
+            // A/AAAA and the record types the official resolves.
+            QTYPE_A | QTYPE_NS | QTYPE_CNAME | QTYPE_PTR | QTYPE_MX | QTYPE_TXT | QTYPE_AAAA
+            | QTYPE_SRV => {
+                if let Some(mut answer) = self.forward(query) {
+                    // The official rebuilds the answer with its own TTL.
+                    patch_ttl(&mut answer, FORWARDER_TTL);
+                    // The addresses of the answer go to the set of the route,
+                    // which the NAT and the ACLs of the route read.
+                    self.remember(&name, &answer);
+                    if let Ok(mut cache) = self.cache.lock() {
+                        cache.insert((name, qtype), answer.clone());
+                    }
+                    return answer;
+                }
+                if let Ok(cache) = self.cache.lock() {
+                    if let Some(cached) = cache.get(&(name, qtype)) {
+                        return cached.clone();
+                    }
+                }
+                build_response(query, qend, RCODE_SERVFAIL)
+            }
+            // The domain is ours, but the type is not one we resolve: the
+            // official answers an empty NOERROR (a NODATA) instead of letting
+            // the name fall through and be poisoned with an NXDOMAIN.
+            _ => build_response(query, qend, RCODE_NOERROR),
+        }
+    }
+
+    /// Whether a name is one of the domains of the routes that this peer
+    /// serves.
+    fn serves(&self, name: &str) -> bool {
+        self.matching_set(name).is_some()
+    }
+
+    /// The set of the route a name belongs to, when the name is one of the
+    /// domains of a route that this peer serves.
+    fn matching_set(&self, name: &str) -> Option<String> {
+        let entries = self.entries.lock().ok()?;
+        let name = name.trim_end_matches('.').to_ascii_lowercase();
+        for entry in entries.iter() {
+            if entry.domains.iter().any(|d| domain_matches(d, &name, false)) {
+                return Some(entry.set_name.clone());
+            }
+        }
+        None
+    }
+
+    /// Records the addresses of an answer in the set of the route the name
+    /// belongs to, so the NAT and the ACLs of the route cover them.
+    fn remember(&self, name: &str, answer: &[u8]) {
+        let set = match self.matching_set(name) {
+            Some(set) => set,
+            None => return,
+        };
+        let addrs = answer_ips(answer);
+        if addrs.is_empty() {
+            return;
+        }
+        // The set is written whole, so it remembers what it already holds and
+        // a name that resolves again does not drop the addresses of another
+        // name of the same route (a wildcard route serves many).
+        let all = match self.sets.lock() {
+            Ok(mut sets) => {
+                let entry = sets.entry(set.clone()).or_default();
+                for a in addrs {
+                    if !entry.contains(&a) {
+                        entry.push(a);
+                    }
+                }
+                entry.clone()
+            }
+            Err(_) => return,
+        };
+        crate::firewall::update_domain_set(&set, &all);
+    }
+
+    /// Sends the query to the servers of the network and waits for the answer,
+    /// which is given back as it comes.
+    fn forward(&self, query: &[u8]) -> Option<Vec<u8>> {
+        let upstreams = self.upstreams.lock().ok()?.clone();
+        let socket = UdpSocket::bind(SocketAddr::from(([0, 0, 0, 0], 0))).ok()?;
+        socket
+            .set_read_timeout(Some(Duration::from_millis(200)))
+            .ok()?;
+        let mut buf = [0u8; 4096];
+        let id = [query[0], query[1]];
+        for up in upstreams {
+            if socket.send_to(query, up).is_err() {
+                continue;
+            }
+            let deadline = std::time::Instant::now() + TIMEOUT;
+            while std::time::Instant::now() < deadline {
+                match socket.recv_from(&mut buf) {
+                    Ok((n, from)) if from.ip() == up.ip() => {
+                        if n >= 12 && buf[0] == id[0] && buf[1] == id[1] {
+                            return Some(buf[..n].to_vec());
+                        }
+                    }
+                    Ok(_) => continue,
+                    Err(ref e) if e.kind() == io::ErrorKind::WouldBlock => continue,
+                    Err(ref e) if e.kind() == io::ErrorKind::TimedOut => break,
+                    Err(_) => break,
+                }
+            }
+        }
+        None
+    }
+}
+
+/// The response codes that the forwarder uses.
+const RCODE_NOERROR: u8 = 0;
+const RCODE_SERVFAIL: u8 = 2;
+const RCODE_REFUSED: u8 = 5;
+
+/// The types of the queries that the forwarder resolves (the list of the
+/// official, `dnsfwd/forwarder.go:316-320`).
+const QTYPE_A: u16 = 1;
+const QTYPE_NS: u16 = 2;
+const QTYPE_CNAME: u16 = 5;
+const QTYPE_PTR: u16 = 12;
+const QTYPE_MX: u16 = 15;
+const QTYPE_TXT: u16 = 16;
+const QTYPE_AAAA: u16 = 28;
+const QTYPE_SRV: u16 = 33;
+
+/// The entries, with the domains normalized so the match of a name is a plain
+/// comparison.
+fn normalize_entries(entries: Vec<ForwarderEntry>) -> Vec<ForwarderEntry> {
+    entries
+        .into_iter()
+        .map(|e| ForwarderEntry {
+            domains: normalize_domains(&e.domains),
+            set_name: e.set_name,
+        })
+        .filter(|e| !e.domains.is_empty())
+        .collect()
+}
+
+/// The addresses of the records of an answer (A and AAAA), which are the ones
+/// the set of a route of domains holds.
+fn answer_ips(answer: &[u8]) -> Vec<IpAddr> {
+    let mut out = Vec::new();
+    if answer.len() < 12 {
+        return out;
+    }
+    let qd = u16::from_be_bytes([answer[4], answer[5]]) as usize;
+    let an = u16::from_be_bytes([answer[6], answer[7]]) as usize;
+    let mut i = 12;
+    for _ in 0..qd {
+        i = match skip_name(answer, i) {
+            Some(n) => n + 4,
+            None => return out,
+        };
+    }
+    for _ in 0..an {
+        i = match skip_name(answer, i) {
+            Some(n) => n,
+            None => return out,
+        };
+        if i + 10 > answer.len() {
+            return out;
+        }
+        let rtype = u16::from_be_bytes([answer[i], answer[i + 1]]);
+        let rdlen = u16::from_be_bytes([answer[i + 8], answer[i + 9]]) as usize;
+        let rd = i + 10;
+        if rd + rdlen > answer.len() {
+            return out;
+        }
+        match (rtype, rdlen) {
+            (1, 4) => {
+                let mut b = [0u8; 4];
+                b.copy_from_slice(&answer[rd..rd + 4]);
+                out.push(IpAddr::from(b));
+            }
+            (28, 16) => {
+                let mut b = [0u8; 16];
+                b.copy_from_slice(&answer[rd..rd + 16]);
+                out.push(IpAddr::from(b));
+            }
+            _ => {}
+        }
+        i = rd + rdlen;
+    }
+    out
+}
+
+/// The domains, lowercased and without the dot at the end, so the match of a
+/// name is a plain comparison.
+fn normalize_domains(domains: &[String]) -> Vec<String> {
+    domains
+        .iter()
+        .filter_map(|d| {
+            let d = d.trim_end_matches('.').to_ascii_lowercase();
+            if d.is_empty() {
+                None
+            } else {
+                Some(d)
+            }
+        })
+        .collect()
+}
+
+/// The name, the type and the end of the question of a query.
+///
+/// The question is the name (from the byte 12, with the labels separated by
+/// dots and the end in a zero), two bytes of the type and two of the class.
+fn question(query: &[u8]) -> Option<(String, u16, usize)> {
+    let name = qname(query)?;
+    let mut i = 12;
+    while i < query.len() {
+        let len = query[i] as usize;
+        if len == 0 {
+            break;
+        }
+        if len > 63 || i + 1 + len > query.len() {
+            return None;
+        }
+        i += 1 + len;
+    }
+    // `i` is the zero that ends the name.
+    let qend = i + 5;
+    if qend > query.len() {
+        return None;
+    }
+    let qtype = u16::from_be_bytes([query[i + 1], query[i + 2]]);
+    Some((name, qtype, qend))
+}
+
+/// Builds a response that only carries the header and the question, with the
+/// given response code.
+fn build_response(query: &[u8], qend: usize, rcode: u8) -> Vec<u8> {
+    let qend = qend.min(query.len());
+    let mut out = vec![0u8; qend.max(12)];
+    out[..qend].copy_from_slice(&query[..qend]);
+    // The query is answered: the `QR` bit is set, the `RD` of the query is
+    // echoed and the server is able to recurse (`RA`).
+    out[2] = 0x80 | (query[2] & 0x01);
+    out[3] = 0x80 | (rcode & 0x0f);
+    // One question, no answers.
+    out[4..6].copy_from_slice(&1u16.to_be_bytes());
+    out[6..8].copy_from_slice(&0u16.to_be_bytes());
+    out[8..10].copy_from_slice(&0u16.to_be_bytes());
+    out[10..12].copy_from_slice(&0u16.to_be_bytes());
+    out
+}
+
+/// The TTL that the forwarder gives to the records it answers (the `dnsTTL`
+/// of the official, `dnsfwd/manager.go`).
+const FORWARDER_TTL: u32 = 60;
+
+/// Sets the TTL of every answer of a response, the way the official forwarder
+/// rebuilds its answers with its own TTL (`resutil.IPsToRRs(..., f.ttl)`).
+fn patch_ttl(response: &mut [u8], ttl: u32) {
+    if response.len() < 12 {
+        return;
+    }
+    let qd = u16::from_be_bytes([response[4], response[5]]) as usize;
+    let an = u16::from_be_bytes([response[6], response[7]]) as usize;
+    let mut i = 12;
+    for _ in 0..qd {
+        i = match skip_name(response, i) {
+            Some(n) => n + 4,
+            None => return,
+        };
+    }
+    for _ in 0..an {
+        i = match skip_name(response, i) {
+            Some(n) => n,
+            None => return,
+        };
+        if i + 10 > response.len() {
+            return;
+        }
+        let rdlen = u16::from_be_bytes([response[i + 8], response[i + 9]]) as usize;
+        response[i + 4..i + 8].copy_from_slice(&ttl.to_be_bytes());
+        i += 10 + rdlen;
+    }
+}
+
+/// The offset just after the name that starts in `start`: the labels until the
+/// zero, or the two bytes of a compression pointer.
+fn skip_name(msg: &[u8], start: usize) -> Option<usize> {
+    let mut i = start;
+    while i < msg.len() {
+        let len = msg[i];
+        if len == 0 {
+            return Some(i + 1);
+        }
+        if len & 0xc0 == 0xc0 {
+            return Some(i + 2);
+        }
+        if len > 63 {
+            return None;
+        }
+        i += 1 + len as usize;
+    }
+    None
+}
+
+/// The name servers of the host, read from its `resolv.conf`.
+///
+/// The official forwarder resolves through the resolver of the host
+/// (`net.DefaultResolver`), which is the `resolv.conf`; the same file is read
+/// here so the domains of a route are resolved the way the host would.
+pub fn host_nameservers() -> Vec<SocketAddr> {
+    let mut out: Vec<SocketAddr> = Vec::new();
+    if let Ok(text) = std::fs::read_to_string("/etc/resolv.conf") {
+        for line in text.lines() {
+            let line = line.split('#').next().unwrap_or("");
+            let mut parts = line.split_ascii_whitespace();
+            if parts.next() != Some("nameserver") {
+                continue;
+            }
+            if let Some(ip) = parts.next().and_then(|s| s.parse::<IpAddr>().ok()) {
+                let addr = SocketAddr::new(ip, DNS_PORT);
+                if !out.contains(&addr) {
+                    out.push(addr);
+                }
+            }
+        }
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::net::UdpSocket;
+    use std::net::{TcpStream, UdpSocket};
 
     /// The resolver forwards the query to the server of the network and
     /// gives the answer back to the one that asked.
@@ -296,6 +1066,67 @@ mod tests {
         assert_eq!(&answer[..2], &[0x12, 0x34]);
         assert!(n >= 12);
     }
+
+    /// The resolver answers in UDP and TCP in a port that is not 53, which
+    /// is the case that needs the `DNAT` of the output in production.
+    #[test]
+    fn the_resolver_answers_udp_and_tcp_out_of_the_port_53() {
+        // The server of the network: it answers every query.
+        let upstream = UdpSocket::bind(std::net::SocketAddr::from(([127, 0, 0, 1], 0))).unwrap();
+        let upstream_addr = upstream.local_addr().unwrap();
+        crate::thread::spawn(move || loop {
+            let mut buf = [0u8; 1024];
+            match upstream.recv_from(&mut buf) {
+                Ok((n, from)) => {
+                    let mut answer = buf[..n].to_vec();
+                    answer[2] = 0x81;
+                    answer[3] = 0x80;
+                    let _ = upstream.send_to(&answer, from);
+                }
+                Err(_) => break,
+            }
+        });
+
+        let stop = Arc::new(AtomicBool::new(false));
+        let resolver =
+            Resolver::start_with_sockets("127.0.0.1".parse().unwrap(), 0, vec![upstream_addr], stop)
+                .unwrap();
+        let port = resolver.local_port();
+        assert_ne!(port, DNS_PORT, "the test runs out of the port 53");
+
+        let mut query = vec![0x56, 0x78, 0x01, 0x00];
+        query.extend_from_slice(&[0u8; 8]);
+        query.extend_from_slice(&[0u8; 4]);
+
+        // UDP.
+        let client = UdpSocket::bind(std::net::SocketAddr::from(([127, 0, 0, 1], 0))).unwrap();
+        client.send_to(&query, ("127.0.0.1", port)).unwrap();
+        client
+            .set_read_timeout(Some(Duration::from_secs(15)))
+            .unwrap();
+        let mut answer = [0u8; 1024];
+        let (n, _) = client.recv_from(&mut answer).unwrap();
+        assert_eq!(&answer[..2], &[0x56, 0x78]);
+        assert!(n >= 12);
+
+        // TCP.
+        let mut stream = TcpStream::connect(("127.0.0.1", port)).unwrap();
+        stream
+            .set_read_timeout(Some(Duration::from_secs(15)))
+            .unwrap();
+        let mut framed = Vec::with_capacity(2 + query.len());
+        framed.extend_from_slice(&(query.len() as u16).to_be_bytes());
+        framed.extend_from_slice(&query);
+        stream.write_all(&framed).unwrap();
+        let mut len = [0u8; 2];
+        stream.read_exact(&mut len).unwrap();
+        let n = u16::from_be_bytes(len) as usize;
+        assert!(n >= 12);
+        let mut answer = vec![0u8; n];
+        stream.read_exact(&mut answer).unwrap();
+        assert_eq!(&answer[..2], &[0x56, 0x78]);
+    }
+
     /// The queries of the network domain go to the servers of their
     /// group, and the rest to those of the main group.
     #[test]
@@ -313,12 +1144,16 @@ mod tests {
             let main_server: SocketAddr = "127.0.0.3:53".parse().unwrap();
             let resolver = Resolver {
                 socket: UdpSocket::bind("127.0.0.1:0").unwrap(),
-                groups: vec![Group {
+                tcp: TcpListener::bind("127.0.0.1:0").unwrap(),
+                groups: Mutex::new(vec![Group {
                     domains: vec![".netbird.selfhosted".to_string()],
                     servers: vec![group_server],
-                }],
-                upstreams: vec![main_server],
-                pending: Arc::new(Mutex::new(HashMap::new())),
+                    primary: false,
+                    search_enabled: true,
+                    match_subdomains: true,
+                }]),
+                upstreams: Mutex::new(vec![main_server]),
+                observer: Mutex::new(None),
                 stop: Arc::new(AtomicBool::new(false)),
             };
 
@@ -337,55 +1172,709 @@ mod tests {
             other.extend_from_slice(&[0, 1, 0, 1]);
             assert_eq!(resolver.servers_for(&other), vec![main_server]);
         }
+
+    /// The search domains of the groups and the file are merged, without
+    /// duplicates and without the dot of the end.
+    #[test]
+    fn the_search_domains_are_merged() {
+        let groups = vec![Group {
+            domains: vec![".netbird.selfhosted".to_string()],
+            servers: vec!["100.64.0.1:53".parse().unwrap()],
+            primary: true,
+            search_enabled: true,
+            match_subdomains: true,
+        }];
+        let original = vec!["example.com".to_string(), "netbird.selfhosted".to_string()];
+        assert_eq!(
+            merge_search(&groups, &original),
+            vec!["netbird.selfhosted".to_string(), "example.com".to_string()]
+        );
+    }
+
+    /// The forwarder of the routed domains answers the domains of its routes
+    /// and refuses everything else, so a query it does not own never leaves.
+    #[test]
+    fn the_forwarder_serves_its_domains_and_refuses_the_rest() {
+        // The server of the network: it answers with the question and one
+        // answer, so a forwarded query is told apart from a built refusal.
+        let upstream = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let upstream_addr = upstream.local_addr().unwrap();
+        crate::thread::spawn(move || loop {
+            let mut buf = [0u8; 1024];
+            match upstream.recv_from(&mut buf) {
+                Ok((n, from)) => {
+                    if n < 12 {
+                        continue;
+                    }
+                    let mut answer = buf[..n].to_vec();
+                    answer[2] = 0x81;
+                    answer[3] = 0x80;
+                    answer[6] = 0;
+                    answer[7] = 1; // one answer
+                    let _ = upstream.send_to(&answer, from);
+                }
+                Err(_) => break,
+            }
+        });
+
+        let stop = Arc::new(AtomicBool::new(false));
+        let _forwarder = Forwarder::start(
+            "127.0.0.1".parse().unwrap(),
+            vec![ForwarderEntry {
+                domains: vec!["example.test".to_string()],
+                set_name: "nb-test".to_string(),
+            }],
+            vec![upstream_addr],
+            stop,
+        )
+        .unwrap();
+        std::thread::sleep(Duration::from_millis(200));
+
+        let query = |name: &str| {
+            let mut q = vec![0x12, 0x34, 0x01, 0x00, 0, 1, 0, 0, 0, 0, 0, 0];
+            for label in name.split('.') {
+                q.push(label.len() as u8);
+                q.extend_from_slice(label.as_bytes());
+            }
+            q.push(0);
+            q.extend_from_slice(&[0, 1, 0, 1]);
+            q
+        };
+        let client = UdpSocket::bind("127.0.0.1:0").unwrap();
+        client
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        let target = ("127.0.0.1", forwarder_server_port());
+
+        // The domain of the route is answered.
+        client.send_to(&query("example.test"), target).unwrap();
+        let mut buf = [0u8; 1024];
+        let (n, _) = client.recv_from(&mut buf).unwrap();
+        assert!(n >= 12);
+        assert_eq!(buf[3] & 0x0f, RCODE_NOERROR, "the served domain is answered");
+
+        // Another name gets a refusal.
+        client.send_to(&query("other.test"), target).unwrap();
+        let (n, _) = client.recv_from(&mut buf).unwrap();
+        assert!(n >= 12);
+        assert_eq!(buf[3] & 0x0f, RCODE_REFUSED, "the other name is refused");
+    }
+
+    /// A domain written as a wildcard matches its base and every subdomain,
+    /// and a plain domain matches only itself unless the group asks for the
+    /// subdomains too. This is the match of the forwarder (`matching_set`), of
+    /// the resolver groups (`servers_for`) and of the routes of the client
+    /// (`drain_domain_events`).
+    #[test]
+    fn a_wildcard_matches_its_subdomains_and_a_plain_domain_only_itself() {
+        // The wildcard: the base and the subdomains, no other name.
+        assert!(domain_matches("*.example.com", "example.com", false));
+        assert!(domain_matches("*.example.com", "www.example.com", false));
+        assert!(domain_matches("*.example.com", "a.b.example.com", false));
+        assert!(!domain_matches("*.example.com", "example.org", false));
+        assert!(!domain_matches("*.example.com", "notexample.com", false));
+        // The leading dot of the groups of the network is dropped first.
+        assert!(domain_matches(".netbird.selfhosted", "peer.netbird.selfhosted", true));
+        // A plain domain only matches itself, unless the group wants the
+        // subdomains (a name server group of the network).
+        assert!(domain_matches("example.com", "example.com", false));
+        assert!(!domain_matches("example.com", "www.example.com", false));
+        assert!(domain_matches("example.com", "www.example.com", true));
+    }
 }
 
 /// The `resolv.conf` of the host, with the resolver of the client.
 ///
 /// The original file is kept, so the client can put it back when it goes
-/// down.
+/// down. The DNS of the host may belong to systemd-resolved, to
+/// NetworkManager or to resolvconf, which the official client detects and
+/// uses with their own tools (`host_unix.go`): here the same tools are
+/// called (`resolvectl`, `nmcli`, `resolvconf`), which is what the dbus
+/// calls of the official client do in the end, without adding a library of
+/// dbus to the binary.
 pub struct ResolvConf {
-    path: std::path::PathBuf,
+    /// Which manager of the system owns the DNS.
+    manager: Manager,
+    /// The address of the resolver of the client (the peer of the overlay).
+    local: Ipv4Addr,
+    /// The interface of the tunnel, for the per-link managers.
+    iface: String,
+    /// The path of the `resolv.conf`, for the file manager.
+    path: PathBuf,
+    /// The original content of the file, for the file manager.
     original: Option<Vec<u8>>,
+    /// The port of the redirect of the port 53, when the resolver does not
+    /// listen in 53.
+    dnat_port: Option<u16>,
+}
+
+/// The manager of the DNS of the system.
+enum Manager {
+    /// systemd-resolved, configured per link with `resolvectl`.
+    Systemd,
+    /// NetworkManager, configured with `nmcli`.
+    NetworkManager,
+    /// resolvconf, with the `resolvconf` tool.
+    Resolvconf { open: bool },
+    /// The plain `/etc/resolv.conf`, rewritten by us.
+    File,
 }
 
 impl ResolvConf {
-    /// Points the `resolv.conf` of the host to the resolver of the client.
+    /// Points the DNS of the host to the resolver of the client.
     ///
-    /// The servers of the network are left as the second choice, so the
-    /// names of the internet keep working when the resolver of the client
-    /// is not answering.
-    pub fn setup(path: &std::path::Path, local: Ipv4Addr, upstreams: &[IpAddr]) -> ResolvConf {
-        let original = std::fs::read(path).ok();
+    /// The servers of the network are left as the second choice in the
+    /// plain file, so the names of the internet keep working when the
+    /// resolver of the client is not answering. The `dnat_port` is the
+    /// port of the resolver: when it is not 53 the traffic of the port 53
+    /// of the address of the peer is redirected to it.
+    pub fn setup(
+        path: &Path,
+        iface: &str,
+        local: Ipv4Addr,
+        dnat_port: u16,
+        groups: &[Group],
+        upstreams: &[IpAddr],
+    ) -> ResolvConf {
+        let (manager, reason) = detect_manager(path);
+        eprintln!(
+            "  the DNS of the system is managed by: {} ({})",
+            manager_name(&manager),
+            reason
+        );
         // A copy of the original file, like the official client does, so it
-        // can be put back if the client dies without restoring it.
-        if let Some(original) = &original {
-            let mut backup = path.as_os_str().to_os_string();
-            backup.push(".original.thinnetbird");
-            let _ = std::fs::write(std::path::PathBuf::from(backup), original);
-        }
-        let mut text = String::new();
-        text.push_str("# Generated by ThinNetBird\n");
-        text.push_str(&format!("nameserver {}\n", local));
-        for up in upstreams {
-            text.push_str(&format!("nameserver {}\n", up));
-        }
-        let _ = std::fs::write(path, text);
-        ResolvConf {
+        // can be put back if the client dies without restoring it. A copy of
+        // an earlier run (an unclean shutdown) is kept: the backup is always
+        // the file before the client touched it.
+        let backup = backup_path(path);
+        let original = match std::fs::read(&backup) {
+            Ok(b) => Some(b),
+            Err(_) => match std::fs::read(path) {
+                Ok(b) => {
+                    let _ = std::fs::write(&backup, &b);
+                    Some(b)
+                }
+                Err(_) => None,
+            },
+        };
+        let dnat_port = if dnat_port != DNS_PORT {
+            match crate::firewall::add_output_dnat(local, dnat_port) {
+                Ok(()) => {
+                    eprintln!(
+                        "  the DNS of the port {} of {} redirects to {}",
+                        DNS_PORT, local, dnat_port
+                    );
+                    Some(dnat_port)
+                }
+                Err(e) => {
+                    eprintln!(
+                        "  the DNS of the port {} of {} does not redirect to {}: {}",
+                        DNS_PORT, local, dnat_port, e
+                    );
+                    None
+                }
+            }
+        } else {
+            None
+        };
+        let conf = ResolvConf {
+            manager,
+            local,
+            iface: iface.to_string(),
             path: path.to_path_buf(),
             original,
+            dnat_port,
+        };
+        conf.apply(groups, upstreams);
+        conf
+    }
+
+    /// Points the DNS of the host to the servers of a new map of the network.
+    pub fn update(&self, groups: &[Group], upstreams: &[IpAddr]) {
+        self.apply(groups, upstreams);
+    }
+
+    /// Puts the DNS of the host back the way it was.
+    pub fn restore(&self) {
+        match &self.manager {
+            Manager::Systemd => {
+                run("resolvectl", &["revert", self.iface.as_str()]);
+                run("resolvectl", &["flush-caches"]);
+            }
+            Manager::NetworkManager => {
+                // `device modify` changes the applied connection only: a
+                // reapply puts the connection of the profile back, which is
+                // what a delete of the applied connection does on dbus.
+                run("nmcli", &["device", "reapply", self.iface.as_str()]);
+            }
+            Manager::Resolvconf { open } => {
+                if *open {
+                    run("resolvconf", &["-f", "-d", self.iface.as_str()]);
+                } else {
+                    run("resolvconf", &["-d", self.iface.as_str()]);
+                }
+            }
+            Manager::File => self.restore_file(),
         }
     }
 
-    /// Puts the `resolv.conf` of the host back.
-    pub fn restore(&self) {
+    /// The fields a later run needs to undo the change: the manager that owns
+    /// the DNS, the interface of the tunnel and the path of the plain file.
+    pub fn journal(&self) -> (&'static str, String, String) {
+        let manager = match &self.manager {
+            Manager::Systemd => "systemd",
+            Manager::NetworkManager => "networkmanager",
+            Manager::Resolvconf { open: true } => "resolvconf-open",
+            Manager::Resolvconf { open: false } => "resolvconf",
+            Manager::File => "file",
+        };
+        (manager, self.iface.clone(), self.path.display().to_string())
+    }
+
+    /// Applies the configuration to the manager that owns the DNS.
+    fn apply(&self, groups: &[Group], upstreams: &[IpAddr]) {
+        // The primary group answers every name: the resolver of the client
+        // becomes the main one of the host, as with `RouteAll`.
+        let route_all = groups.iter().any(|g| g.primary);
+        match &self.manager {
+            Manager::Systemd => self.apply_systemd(route_all, groups),
+            Manager::NetworkManager => self.apply_network_manager(route_all, groups),
+            Manager::Resolvconf { open } => self.apply_resolvconf(*open, groups, upstreams),
+            Manager::File => self.apply_file(groups, upstreams),
+        }
+    }
+
+    /// Configures the link of the tunnel in systemd-resolved.
+    fn apply_systemd(&self, route_all: bool, groups: &[Group]) {
+        let local = self.local.to_string();
+        let iface = self.iface.as_str();
+        run("resolvectl", &["dns", iface, local.as_str()]);
+        // We do not support DNSSEC nor DNS over TLS: some systems have them
+        // on by default.
+        run("resolvectl", &["dnssec", iface, "no"]);
+        run("resolvectl", &["dnsovertls", iface, "no"]);
+        if route_all {
+            run("resolvectl", &["default-route", iface, "yes"]);
+        } else {
+            run("resolvectl", &["default-route", iface, "no"]);
+        }
+        // The domains of the network go to this link: the search domains
+        // as they are and the ones of the match only with the `~` at the
+        // front. The `~.` of the root zone makes the resolver the main one
+        // of the host (`RouteAll`).
+        let domains = domain_list(route_all, groups);
+        if !domains.is_empty() {
+            let mut args: Vec<&str> = vec!["domain", iface];
+            for d in &domains {
+                args.push(d.as_str());
+            }
+            run("resolvectl", &args);
+        }
+        run("resolvectl", &["flush-caches"]);
+    }
+
+    /// Configures the device of the tunnel in NetworkManager.
+    fn apply_network_manager(&self, route_all: bool, groups: &[Group]) {
+        let local = self.local.to_string();
+        let iface = self.iface.as_str();
+        let mut args = vec![
+            "device",
+            "modify",
+            iface,
+            "ipv4.dns",
+            local.as_str(),
+            "ipv4.ignore-auto-dns",
+            "yes",
+        ];
+        if route_all {
+            args.push("ipv4.dns-priority");
+            args.push("-500");
+        }
+        run("nmcli", &args);
+        let domains = domain_list(route_all, groups);
+        if !domains.is_empty() {
+            let list = domains.join(" ");
+            run(
+                "nmcli",
+                &["device", "modify", iface, "ipv4.dns-search", list.as_str()],
+            );
+        }
+        // The IPv6 of the device is best effort: it may not have one.
+        run(
+            "nmcli",
+            &[
+                "device",
+                "modify",
+                iface,
+                "ipv6.dns",
+                local.as_str(),
+                "ipv6.ignore-auto-dns",
+                "yes",
+            ],
+        );
+    }
+
+    /// Hands the file to the `resolvconf` tool, which owns the DNS.
+    fn apply_resolvconf(&self, open: bool, groups: &[Group], upstreams: &[IpAddr]) {
+        let mut content = String::new();
+        let search = merge_search(groups, &[]);
+        if !search.is_empty() {
+            content.push_str(&format!("search {}\n", search.join(" ")));
+        }
+        content.push_str(&format!("nameserver {}\n", self.local));
+        for up in upstreams {
+            content.push_str(&format!("nameserver {}\n", up));
+        }
+        if open {
+            run_with_stdin("resolvconf", &["-x", "-a", self.iface.as_str()], &content);
+        } else {
+            run_with_stdin("resolvconf", &["-a", self.iface.as_str()], &content);
+        }
+    }
+
+    /// Rewrites the plain `/etc/resolv.conf`.
+    ///
+    /// Only the `nameserver` lines are replaced: the `search`, the `options`
+    /// and the comments of the original are kept, as the task of parity asks.
+    /// The `search` of the groups is merged with the one of the original.
+    fn apply_file(&self, groups: &[Group], upstreams: &[IpAddr]) {
+        let original = self.original.clone().unwrap_or_default();
+        let text = String::from_utf8_lossy(&original);
+        let mut kept: Vec<&str> = Vec::new();
+        let mut original_search: Vec<String> = Vec::new();
+        for line in text.lines() {
+            let without_comment = line.split('#').next().unwrap_or("");
+            let key = without_comment.split_ascii_whitespace().next().unwrap_or("");
+            match key {
+                "nameserver" => {}
+                "search" => {
+                    for d in without_comment.split_ascii_whitespace().skip(1) {
+                        original_search.push(d.to_string());
+                    }
+                }
+                "domain" => {
+                    if let Some(d) = without_comment.split_ascii_whitespace().nth(1) {
+                        original_search.push(d.to_string());
+                    }
+                }
+                _ => kept.push(line),
+            }
+        }
+        let search = merge_search(groups, &original_search);
+        let mut out = String::new();
+        out.push_str("# Generated by ThinNetBird\n");
+        out.push_str(&format!(
+            "# The original file is kept in {}\n\n",
+            backup_path(&self.path).display()
+        ));
+        for line in &kept {
+            out.push_str(line);
+            out.push('\n');
+        }
+        if !search.is_empty() {
+            out.push_str("search ");
+            out.push_str(&search.join(" "));
+            out.push('\n');
+        }
+        out.push_str(&format!("nameserver {}\n", self.local));
+        for up in upstreams {
+            out.push_str(&format!("nameserver {}\n", up));
+        }
+        let _ = std::fs::write(&self.path, out);
+    }
+
+    /// Puts the original file back and drops the backup.
+    fn restore_file(&self) {
         if let Some(original) = &self.original {
             let _ = std::fs::write(&self.path, original);
         }
+        let _ = std::fs::remove_file(backup_path(&self.path));
     }
 }
 
 impl Drop for ResolvConf {
     fn drop(&mut self) {
+        if self.dnat_port.is_some() {
+            if let Err(e) = crate::firewall::remove_output_dnat() {
+                eprintln!(
+                    "  the DNS of the port {} of the host does not stop redirecting: {}",
+                    DNS_PORT, e
+                );
+            }
+        }
         self.restore();
+    }
+}
+
+/// Puts the DNS of the host back after a run that died without restoring it.
+///
+/// The counterpart of `restoreUncleanShutdownDNS` of the official client
+/// (`client/internal/dns/unclean_shutdown_unix.go`): the manager that owns the
+/// DNS is asked to revert the link of the tunnel, and the plain file is put
+/// back from the backup that `ResolvConf::setup` left next to it.
+pub fn restore_unclean(manager: &str, iface: &str, path: &str) {
+    match manager {
+        "systemd" => {
+            run("resolvectl", &["revert", iface]);
+            run("resolvectl", &["flush-caches"]);
+        }
+        "networkmanager" => {
+            run("nmcli", &["device", "reapply", iface]);
+        }
+        "resolvconf" => {
+            run("resolvconf", &["-d", iface]);
+        }
+        "resolvconf-open" => {
+            run("resolvconf", &["-f", "-d", iface]);
+        }
+        "file" => {
+            let path = Path::new(path);
+            let backup = backup_path(path);
+            if let Ok(original) = std::fs::read(&backup) {
+                let _ = std::fs::write(path, original);
+                let _ = std::fs::remove_file(&backup);
+            }
+        }
+        _ => return,
+    }
+    eprintln!("  the DNS of the host of a previous run was restored");
+}
+
+/// The name of the manager, for the log.
+fn manager_name(manager: &Manager) -> &'static str {
+    match manager {
+        Manager::Systemd => "systemd-resolved",
+        Manager::NetworkManager => "NetworkManager",
+        Manager::Resolvconf { open } => {
+            if *open {
+                "resolvconf (openresolv)"
+            } else {
+                "resolvconf"
+            }
+        }
+        Manager::File => "file",
+    }
+}
+
+/// Detects which manager of the system owns the DNS.
+///
+/// The order is the one of the official client (`getOSDNSManagerType` in
+/// `host_unix.go`): systemd-resolved when it owns the resolution of libc
+/// (nss-resolve or the stub of the loopback), then the header of the
+/// `resolv.conf`, then the plain file.
+fn detect_manager(path: &Path) -> (Manager, String) {
+    let resolved = is_systemd_resolved_running();
+    let nss = nss_resolve_ahead();
+    let stub = stub_in_resolv_conf(path);
+    if resolved && (nss || stub) {
+        return (
+            Manager::Systemd,
+            format!(
+                "systemd-resolved active (nss-resolve={}, stub={})",
+                nss, stub
+            ),
+        );
+    }
+    if let Ok(text) = std::fs::read_to_string(path) {
+        for line in text.lines() {
+            if line.is_empty() {
+                continue;
+            }
+            if !line.starts_with('#') {
+                break;
+            }
+            if line.contains("NetworkManager") {
+                if command_exists("nmcli") {
+                    return (Manager::NetworkManager, "NetworkManager header (nmcli)".to_string());
+                }
+                return (
+                    Manager::File,
+                    "NetworkManager header (no nmcli)".to_string(),
+                );
+            }
+            if line.contains("resolvconf") {
+                let open = resolvconf_is_open();
+                let reason = if open {
+                    "resolvconf header (openresolv)"
+                } else {
+                    "resolvconf header"
+                };
+                return (Manager::Resolvconf { open }, reason.to_string());
+            }
+        }
+    }
+    (
+        Manager::File,
+        format!(
+            "no manager matched (resolved={}, nss-resolve={}, stub={})",
+            resolved, nss, stub
+        ),
+    )
+}
+
+/// Whether systemd-resolved is running.
+///
+/// The official client asks the bus; here the socket of the service of
+/// resolved (varlink) is looked at, and the `systemctl` is a second choice.
+fn is_systemd_resolved_running() -> bool {
+    if Path::new("/run/systemd/resolve/io.systemd.Resolve").exists() {
+        return true;
+    }
+    if command_exists("systemctl") {
+        return run("systemctl", &["is-active", "--quiet", "systemd-resolved"]);
+    }
+    false
+}
+
+/// Whether nss-resolve is listed before dns in the hosts of `nsswitch.conf`.
+fn nss_resolve_ahead() -> bool {
+    let text = match std::fs::read_to_string("/etc/nsswitch.conf") {
+        Ok(t) => t,
+        Err(_) => return false,
+    };
+    for line in text.lines() {
+        let line = line.split('#').next().unwrap_or("");
+        let fields: Vec<&str> = line.split_ascii_whitespace().collect();
+        if fields.len() < 2 || fields[0] != "hosts:" {
+            continue;
+        }
+        for module in &fields[1..] {
+            match *module {
+                "dns" => return false,
+                "resolve" => return true,
+                _ => {}
+            }
+        }
+    }
+    false
+}
+
+/// Whether the stub of systemd-resolved (127.0.0.53) is in the `resolv.conf`.
+fn stub_in_resolv_conf(path: &Path) -> bool {
+    let text = match std::fs::read_to_string(path) {
+        Ok(t) => t,
+        Err(_) => return false,
+    };
+    for line in text.lines() {
+        let line = line.split('#').next().unwrap_or("");
+        let mut parts = line.split_ascii_whitespace();
+        if parts.next() == Some("nameserver") && parts.next() == Some("127.0.0.53") {
+            return true;
+        }
+    }
+    false
+}
+
+/// Whether the `resolvconf` of the system is the one of openresolv.
+fn resolvconf_is_open() -> bool {
+    let output = match Command::new("resolvconf")
+        .arg("--version")
+        .stdout(Stdio::Piped)
+        .stderr(Stdio::Piped)
+        .output()
+    {
+        Ok(o) => o,
+        Err(_) => return false,
+    };
+    String::from_utf8_lossy(&output.stdout).contains("openresolv")
+        || String::from_utf8_lossy(&output.stderr).contains("openresolv")
+}
+
+/// The path of the backup of the `resolv.conf` of the client.
+fn backup_path(path: &Path) -> PathBuf {
+    let mut backup = path.as_os_str().to_os_string();
+    backup.push(".original.thinnetbird");
+    PathBuf::from(backup)
+}
+
+/// The domains of the network for systemd-resolved and NetworkManager.
+///
+/// The search domains go as they are; the ones of the match only go with
+/// the `~` at the front, which asks for those names only. The `~.` of the
+/// root zone (route all) makes the resolver of the client the main one.
+fn domain_list(route_all: bool, groups: &[Group]) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for g in groups {
+        for d in &g.domains {
+            let d = d.trim_start_matches('.').trim_end_matches('.');
+            if d.is_empty() {
+                continue;
+            }
+            if g.search_enabled {
+                out.push(d.to_string());
+            } else {
+                out.push(format!("~{}", d));
+            }
+        }
+    }
+    if route_all {
+        out.push("~.".to_string());
+    }
+    out
+}
+
+/// The search domains of the groups and of the file, without duplicates and
+/// without the dot of the end, at most six.
+fn merge_search(groups: &[Group], original: &[String]) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for g in groups {
+        if !g.search_enabled {
+            continue;
+        }
+        for d in &g.domains {
+            let d = d.trim_start_matches('.').trim_end_matches('.');
+            if !d.is_empty() && !out.iter().any(|x| x == d) {
+                out.push(d.to_string());
+            }
+        }
+    }
+    for d in original {
+        let d = d.trim_end_matches('.');
+        if !d.is_empty() && !out.iter().any(|x| x == d) {
+            out.push(d.to_string());
+        }
+    }
+    out.truncate(6);
+    out
+}
+
+/// Whether a program of the system exists (its `--version` starts).
+fn command_exists(program: &str) -> bool {
+    Command::new(program)
+        .arg("--version")
+        .stdout(Stdio::Null)
+        .stderr(Stdio::Null)
+        .status()
+        .is_ok()
+}
+
+/// Runs a program of the system and says whether it finished well.
+fn run(program: &str, args: &[&str]) -> bool {
+    Command::new(program)
+        .args(args)
+        .stdout(Stdio::Null)
+        .stderr(Stdio::Null)
+        .status()
+        .map(|s| s.success())
+        .unwrap_or(false)
+}
+
+/// Runs a program of the system with something in its standard input.
+fn run_with_stdin(program: &str, args: &[&str], input: &str) -> bool {
+    let mut cmd = Command::new(program);
+    cmd.args(args)
+        .stdin(Stdio::Piped)
+        .stdout(Stdio::Null)
+        .stderr(Stdio::Null);
+    let mut child = match cmd.spawn() {
+        Ok(c) => c,
+        Err(_) => return false,
+    };
+    if let Some(stdin) = child.stdin.as_mut() {
+        let _ = stdin.write_all(input.as_bytes());
+    }
+    match child.wait_with_output() {
+        Ok(out) => out.status.success(),
+        Err(_) => false,
     }
 }

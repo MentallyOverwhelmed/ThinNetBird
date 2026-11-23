@@ -28,7 +28,7 @@ Minimal NetBird client. Each module is real code (not stubs):
 | `proc.rs` | Own process module (fork/exec via posix_spawn) |
 | `thread.rs` | Own threads (no backtrace trampoline) |
 | `state.rs` | State file management |
-| `rosenpass` | Not supported (removed) |
+| `rosenpass` | `--preshared-key` and the seed; the exchange is not implemented |
 | `portfwd.rs` | TCP port forwarding |
 | `socks.rs` | SOCKS5 proxy |
 | `oauth.rs` | OAuth 2.0 device authorization grant |
@@ -39,7 +39,7 @@ Minimal NetBird client. Each module is real code (not stubs):
 
 ```bash
 thinnetbird up              # connect to the network
-thinnetbird up --sync       # sync only, no tunnel
+TNB_SYNC=1 thinnetbird up   # sync only, no tunnel
 thinnetbird selftest        # check the cryptography
 thinnetbird peers           # list the peers
 thinnetbird version         # print the version

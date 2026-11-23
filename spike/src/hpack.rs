@@ -178,6 +178,12 @@ fn huffman_decode(raw: &[u8]) -> Result<String, String> {
         acc = (acc << 8) | byte as u64;
         nbits += 8;
         while nbits >= 5 {
+            // A code is at most 30 bits, so more than 56 bits in flight
+            // means the stream never matched and the shifts below would
+            // overflow a u64.
+            if nbits > 56 {
+                return Err("HPACK: huffman stream does not decode".into());
+            }
             let mut found = None;
             for len in 5..=30u32 {
                 if nbits < len {

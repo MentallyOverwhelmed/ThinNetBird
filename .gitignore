@@ -1,6 +1,8 @@
 # Build
 /target/
 /spike/target/
+/spike/target-loc/
+/spike/target-panic/
 /.zigwrap/
 /.docker-test/
 /.cache/
@@ -20,3 +22,4 @@ dist/
 /release/
 /.release-test/
 build-out/
+/build-test/

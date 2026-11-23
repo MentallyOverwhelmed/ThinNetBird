@@ -75,6 +75,53 @@ fn chacha20_block(key: &[u8; KEY_SIZE], counter: u32, nonce: &[u8; NONCE_SIZE]) 
     out
 }
 
+/// The block of HChaCha20: the same rounds as ChaCha20 without the final
+/// addition and with the output taken from the first and the last words.
+///
+/// It is the first half of XChaCha20: the 16-byte nonce derives a subkey.
+fn hchacha20(key: &[u8; KEY_SIZE], nonce: &[u8; 16]) -> [u8; 32] {
+    let mut state = [0u32; 16];
+    state[0] = 0x6170_7865;
+    state[1] = 0x3320_646e;
+    state[2] = 0x7962_2d32;
+    state[3] = 0x6b20_6574;
+    for i in 0..8 {
+        state[4 + i] = u32::from_le_bytes([
+            key[i * 4],
+            key[i * 4 + 1],
+            key[i * 4 + 2],
+            key[i * 4 + 3],
+        ]);
+    }
+    for i in 0..4 {
+        state[12 + i] = u32::from_le_bytes([
+            nonce[i * 4],
+            nonce[i * 4 + 1],
+            nonce[i * 4 + 2],
+            nonce[i * 4 + 3],
+        ]);
+    }
+    let mut work = state;
+    for _ in 0..10 {
+        quarter_round(&mut work, 0, 4, 8, 12);
+        quarter_round(&mut work, 1, 5, 9, 13);
+        quarter_round(&mut work, 2, 6, 10, 14);
+        quarter_round(&mut work, 3, 7, 11, 15);
+        quarter_round(&mut work, 0, 5, 10, 15);
+        quarter_round(&mut work, 1, 6, 11, 12);
+        quarter_round(&mut work, 2, 7, 8, 13);
+        quarter_round(&mut work, 3, 4, 9, 14);
+    }
+    let mut out = [0u8; 32];
+    for i in 0..4 {
+        out[i * 4..i * 4 + 4].copy_from_slice(&work[i].to_le_bytes());
+    }
+    for i in 0..4 {
+        out[16 + i * 4..16 + i * 4 + 4].copy_from_slice(&work[12 + i].to_le_bytes());
+    }
+    out
+}
+
 /// The keystream of ChaCha20 applied to the data.
 ///
 /// The counter is the number of blocks that have gone before.
@@ -356,6 +403,32 @@ pub fn open(
     Some(pt)
 }
 
+/// The size of the nonce of XChaCha20.
+pub const NONCE_SIZE_X: usize = 24;
+
+/// Encrypts the text with XChaCha20Poly1305: the 24-byte nonce derives a
+/// subkey with HChaCha20 and the rest is ChaCha20Poly1305.
+pub fn seal_x(key: &[u8; KEY_SIZE], nonce: &[u8; NONCE_SIZE_X], aad: &[u8], text: &[u8]) -> Vec<u8> {
+    let mut subkey = [0u8; KEY_SIZE];
+    let n0: &[u8; 16] = nonce[..16].try_into().unwrap();
+    subkey.copy_from_slice(&hchacha20(key, n0));
+    // The 12-byte nonce of the inner cipher: four zeros and the rest of the
+    // 24-byte nonce.
+    let mut n12 = [0u8; NONCE_SIZE];
+    n12[4..].copy_from_slice(&nonce[16..]);
+    seal(&subkey, &n12, aad, text)
+}
+
+/// Opens the text with XChaCha20Poly1305. `None` when the tag does not match.
+pub fn open_x(key: &[u8; KEY_SIZE], nonce: &[u8; NONCE_SIZE_X], aad: &[u8], sealed: &[u8]) -> Option<Vec<u8>> {
+    let mut subkey = [0u8; KEY_SIZE];
+    let n0: &[u8; 16] = nonce[..16].try_into().unwrap();
+    subkey.copy_from_slice(&hchacha20(key, n0));
+    let mut n12 = [0u8; NONCE_SIZE];
+    n12[4..].copy_from_slice(&nonce[16..]);
+    open(&subkey, &n12, aad, sealed)
+}
+
 /// Compares two arrays without the time of the comparison depending on
 /// the data.
 fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
@@ -398,6 +471,33 @@ mod tests {
         assert_eq!(opened, text);
         ours[0] ^= 1;
         assert!(super::open(&key, &nonce, aad, &ours).is_none());
+    }
+
+    /// The XChaCha20 AEAD, against the Rust library (the Go client uses
+    /// `chacha20poly1305.NewX`).
+    #[test]
+    fn the_x_aead_against_the_library() {
+        use chacha20poly1305::aead::{Aead, KeyInit, Payload};
+
+        let key = [0x37u8; 32];
+        let nonce = [
+            0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, 0x09, 0x0a, 0x0b, 0x0c, 0x0d, 0x0e,
+            0x0f, 0x10, 0x11, 0x12, 0x13, 0x14, 0x15, 0x16, 0x17, 0x18,
+        ];
+        let text = b"the text of the x tag";
+        let aad = b"the data of the x tag";
+
+        let mut ours = super::seal_x(&key, &nonce, aad, text);
+        let cipher = chacha20poly1305::XChaCha20Poly1305::new((&key).into());
+        let theirs = cipher
+            .encrypt((&nonce).into(), Payload { msg: text, aad })
+            .unwrap();
+        assert_eq!(ours, theirs);
+
+        let opened = super::open_x(&key, &nonce, aad, &ours).unwrap();
+        assert_eq!(opened, text);
+        ours[0] ^= 1;
+        assert!(super::open_x(&key, &nonce, aad, &ours).is_none());
     }
 
     /// The tag, against the Rust library.

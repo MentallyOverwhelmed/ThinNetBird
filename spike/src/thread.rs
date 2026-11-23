@@ -69,6 +69,104 @@ where
     }
 }
 
+/// A thread the client can wait for, the way the official waits for its
+/// goroutines with a WaitGroup and a deadline (`shutdownWg`).
+///
+/// The thread is still detached: the token only reports when its work
+/// returned, so a teardown can wait for it without keeping the thread alive.
+pub struct Joined {
+    done: std::sync::mpsc::Receiver<()>,
+}
+
+impl Joined {
+    /// Waits up to `timeout` for the thread to end.
+    ///
+    /// Returns `false` when the deadline passed with the thread still running,
+    /// which the caller reports the way the official warns on a shutdown that
+    /// exceeded its bound.
+    pub fn wait_timeout(&self, timeout: std::time::Duration) -> bool {
+        self.done.recv_timeout(timeout).is_ok()
+    }
+}
+
+/// Starts a named thread that the caller can wait for.
+pub fn spawn_named_tracked<F>(name: &'static str, f: F) -> Joined
+where
+    F: FnOnce() + Send + 'static,
+{
+    let (done, wait) = std::sync::mpsc::channel();
+    spawn_named(name, move || {
+        f();
+        // Closes the channel when the work returns, which frees the waiter.
+        let _ = done.send(());
+    });
+    Joined { done: wait }
+}
+
+/// A cancellation flag shared with the reader threads.
+///
+/// The counterpart of the `context` the official cancels before it tears the
+/// engine down (`e.cancel()` of `Stop`, before `stopLocked`): a reader that is
+/// sleeping in its backoff wakes at once instead of holding the teardown for
+/// the whole delay. The official gets the same effect by closing the
+/// connection, which a reader blocked in `Read` sees as an error; here the
+/// readers that sleep do not block in the kernel, so a flag wakes them.
+pub struct Stop {
+    flag: std::sync::Mutex<bool>,
+    cv: std::sync::Condvar,
+}
+
+impl Stop {
+    /// A flag that starts untripped.
+    pub fn new() -> std::sync::Arc<Stop> {
+        std::sync::Arc::new(Stop {
+            flag: std::sync::Mutex::new(false),
+            cv: std::sync::Condvar::new(),
+        })
+    }
+
+    /// Trips the flag and wakes every waiter.
+    pub fn trip(&self) {
+        if let Ok(mut guard) = self.flag.lock() {
+            *guard = true;
+            self.cv.notify_all();
+        }
+    }
+
+    /// Whether the flag was tripped.
+    pub fn tripped(&self) -> bool {
+        self.flag.lock().map(|g| *g).unwrap_or(true)
+    }
+
+    /// Sleeps for `d`, or less when the flag is tripped.
+    pub fn sleep(&self, d: std::time::Duration) {
+        let mut guard = match self.flag.lock() {
+            Ok(g) => g,
+            Err(_) => return,
+        };
+        if *guard {
+            return;
+        }
+        let deadline = std::time::Instant::now() + d;
+        loop {
+            let now = std::time::Instant::now();
+            if now >= deadline {
+                return;
+            }
+            match self.cv.wait_timeout(guard, deadline - now) {
+                Ok((g, _)) => {
+                    guard = g;
+                    if *guard {
+                        return;
+                    }
+                }
+                // The lock is poisoned: the client is going down.
+                Err(_) => return,
+            }
+        }
+    }
+}
+
 /// The function that the thread runs.
 extern "C" fn trampoline(raw: *mut c_void) -> *mut c_void {
     let task = unsafe { Box::from_raw(raw as *mut Task) };
@@ -98,7 +196,7 @@ fn set_name_directly(name: &std::ffi::CString) {
         }
         let bytes = name.as_bytes();
         let n = libc::write(fd, bytes.as_ptr() as *const libc::c_void, bytes.len());
-        if n < 0 && std::env::var("TNB_DEBUG_THREAD").is_ok() {
+        if n < 0 && crate::debug::on("THREAD") {
             eprintln!("thread: the name was not written: {}", std::io::Error::last_os_error());
         }
         libc::close(fd);

@@ -63,12 +63,18 @@ impl Tunnel {
     }
 
     /// Configures a peer of the tunnel.
+    ///
+    /// `preshared_key` is the account key of `--preshared-key` or the
+    /// Rosenpass seed, when the peer has one. The kernel module takes it as
+    /// an attribute of the peer; the userspace device mixes it into the
+    /// handshake.
     pub fn set_peer(
         &mut self,
         public: &[u8; 32],
         allowed: &[AllowedIp],
         endpoint: Option<SocketAddr>,
         keepalive: u16,
+        preshared_key: Option<[u8; 32]>,
     ) -> Result<(), String> {
         match self {
             Tunnel::Kernel {
@@ -91,6 +97,7 @@ impl Tunnel {
                         allowed_ips: ips,
                         endpoint,
                         keepalive,
+                        preshared_key,
                     }],
                 )
                 .map_err(|e| format!("set_peers: {}", e))
@@ -100,8 +107,43 @@ impl Tunnel {
                 peer.allowed_ips = allowed.to_vec();
                 peer.endpoint = endpoint;
                 peer.keepalive = keepalive > 0;
+                peer.preshared_key = preshared_key.unwrap_or([0u8; 32]);
                 Ok(())
             }
+        }
+    }
+
+    /// Sets only the pre-shared key of one peer, the `SetPresharedKey` of the
+    /// official client. The allowed IPs and the endpoint are not touched.
+    ///
+    /// `update_only` skips the write when the peer is not configured, the way
+    /// the WireGuard `UPDATE_ONLY` flag and the userspace `UpdateOnly` do.
+    pub fn set_preshared_key(
+        &mut self,
+        public: &[u8; 32],
+        psk: &[u8; 32],
+        update_only: bool,
+    ) -> Result<(), String> {
+        match self {
+            Tunnel::Kernel { layout, iface, .. } => {
+                crate::netlink::set_preshared_key(*layout, iface, public, psk, update_only)
+                    .map_err(|e| format!("set_preshared_key: {}", e))
+            }
+            Tunnel::Userspace { device, .. } => match device.peers.get_mut(public) {
+                Some(peer) => {
+                    peer.preshared_key = *psk;
+                    Ok(())
+                }
+                // `UpdateOnly`: a peer that is not configured stays that way.
+                None => {
+                    if update_only {
+                        Ok(())
+                    } else {
+                        device.add_peer(*public).preshared_key = *psk;
+                        Ok(())
+                    }
+                }
+            },
         }
     }
 
@@ -114,6 +156,14 @@ impl Tunnel {
             // The module of the kernel owns the socket of the tunnel.
             Tunnel::Kernel { .. } => None,
             Tunnel::Userspace { device, tun } => {
+                if crate::debug::on("WG") {
+                    eprintln!(
+                        "  wg recv type={} len={} from={}",
+                        data.first().copied().unwrap_or(0),
+                        data.len(),
+                        from
+                    );
+                }
                 if data.len() < 4 {
                     return None;
                 }
@@ -129,6 +179,11 @@ impl Tunnel {
                         Some((from, response))
                     }
                     b if b == noise::MESSAGE_RESPONSE as u8 => {
+                        // The receiver index sits at byte 8: a datagram
+                        // shorter than that has no response to read.
+                        if data.len() < 12 {
+                            return None;
+                        }
                         let receiver =
                             u32::from_le_bytes([data[8], data[9], data[10], data[11]]);
                         let peer = match device.consume_response(data, receiver) {
@@ -150,6 +205,14 @@ impl Tunnel {
                             .map(|p| p.allows(&source))
                             .unwrap_or(false);
                         if allowed {
+                            // WireGuard moves the endpoint of a peer to the
+                            // source of the last authenticated packet, so a
+                            // peer that switches between a direct path and the
+                            // relay keeps sending its answers back the same
+                            // way.
+                            if let Some(p) = device.peers.get_mut(&peer) {
+                                p.endpoint = Some(from);
+                            }
                             let _ = tun.write(&plain);
                         }
                         None
@@ -173,6 +236,16 @@ impl Tunnel {
             // The module of the kernel sends the packet itself.
             Tunnel::Kernel { .. } => None,
             Tunnel::Userspace { device, .. } => {
+                if crate::debug::on("WG") {
+                    let p = device.peer(peer);
+                    eprintln!(
+                        "  wg encrypt peer={} known={} endpoint={:?} up={}",
+                        crate::nacl::base64_encode(peer),
+                        p.is_some(),
+                        p.and_then(|p| p.endpoint),
+                        p.map(|p| p.is_up()).unwrap_or(false)
+                    );
+                }
                 let endpoint = device.peer(peer).and_then(|p| p.endpoint)?;
                 if let Some(encrypted) = device.encrypt(peer, packet) {
                     return Some((endpoint, encrypted));
@@ -200,12 +273,29 @@ impl Tunnel {
         match self {
             Tunnel::Kernel { .. } => Ok(None),
             Tunnel::Userspace { tun, .. } => {
-                let n = tun.read(buf)?;
+                let n = match tun.read(buf) {
+                    Ok(n) => n,
+                    Err(e) => {
+                        if crate::debug::on("WG") && e.kind() != std::io::ErrorKind::WouldBlock {
+                            eprintln!("  wg tun read error kind={:?} ({})", e.kind(), e);
+                        }
+                        return Err(e);
+                    }
+                };
                 if n == 0 {
                     return Ok(None);
                 }
                 let packet = buf[..n].to_vec();
                 let dest = destination_of(&packet);
+                if crate::debug::on("WG") {
+                    eprintln!(
+                        "  wg tun read n={} first=0x{:02x} dest={:?} tun={}",
+                        n,
+                        packet[0],
+                        dest,
+                        tun.name
+                    );
+                }
                 Ok(dest.map(|d| (packet, d)))
             }
         }
@@ -222,42 +312,117 @@ impl Tunnel {
                 .collect(),
         }
     }
+
+    /// The time of the last handshake of every peer, in seconds since the
+    /// epoch.
+    ///
+    /// `None` means the peer never handshaked. It is the input of the
+    /// watchdog: a peer whose handshake does not advance has a dead tunnel,
+    /// whatever the state of the ICE negotiation is (`wg_watcher.go`).
+    pub fn handshake_epochs(&self) -> Vec<([u8; 32], Option<i64>)> {
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs() as i64)
+            .unwrap_or(0);
+        match self {
+            Tunnel::Kernel { layout, iface, .. } => {
+                match crate::netlink::peer_handshakes(*layout, iface) {
+                    Ok(peers) => peers
+                        .into_iter()
+                        .map(|(k, secs)| {
+                            // Zero means "never": the kernel never reports a
+                            // handshake at the epoch.
+                            if secs <= 0 || secs > now {
+                                (k, None)
+                            } else {
+                                (k, Some(secs))
+                            }
+                        })
+                        .collect(),
+                    Err(_) => Vec::new(),
+                }
+            }
+            Tunnel::Userspace { device, .. } => device
+                .peers
+                .values()
+                .map(|p| {
+                    let epoch = p
+                        .last_handshake
+                        .map(|t| now.saturating_sub(t.elapsed().as_secs() as i64));
+                    (p.public, epoch.filter(|s| *s > 0))
+                })
+                .collect(),
+        }
+    }
 }
 
 /// The source of a packet of the network.
 fn source_of(packet: &[u8]) -> Option<IpAddr> {
-    if packet.len() < 16 {
-        return None;
-    }
-    let version = packet[0] >> 4;
-    if version == 4 {
-        let mut ip = [0u8; 4];
-        ip.copy_from_slice(&packet[12..16]);
-        Some(IpAddr::from(ip))
-    } else if version == 6 {
-        let mut ip = [0u8; 16];
-        ip.copy_from_slice(&packet[8..24]);
-        Some(IpAddr::from(ip))
-    } else {
-        None
+    match *packet.first()? >> 4 {
+        4 if packet.len() >= 16 => {
+            let mut ip = [0u8; 4];
+            ip.copy_from_slice(&packet[12..16]);
+            Some(IpAddr::from(ip))
+        }
+        6 if packet.len() >= 24 => {
+            let mut ip = [0u8; 16];
+            ip.copy_from_slice(&packet[8..24]);
+            Some(IpAddr::from(ip))
+        }
+        _ => None,
     }
 }
 
 /// The destination of a packet of the network.
 fn destination_of(packet: &[u8]) -> Option<IpAddr> {
-    if packet.len() < 16 {
-        return None;
+    match *packet.first()? >> 4 {
+        4 if packet.len() >= 20 => {
+            let mut ip = [0u8; 4];
+            ip.copy_from_slice(&packet[16..20]);
+            Some(IpAddr::from(ip))
+        }
+        6 if packet.len() >= 40 => {
+            let mut ip = [0u8; 16];
+            ip.copy_from_slice(&packet[24..40]);
+            Some(IpAddr::from(ip))
+        }
+        _ => None,
     }
-    let version = packet[0] >> 4;
-    if version == 4 {
-        let mut ip = [0u8; 4];
-        ip.copy_from_slice(&packet[16..20]);
-        Some(IpAddr::from(ip))
-    } else if version == 6 {
-        let mut ip = [0u8; 16];
-        ip.copy_from_slice(&packet[24..40]);
-        Some(IpAddr::from(ip))
-    } else {
-        None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ipv4_source_is_read() {
+        let mut p = [0u8; 20];
+        p[0] = 0x45;
+        p[12..16].copy_from_slice(&[100, 64, 0, 1]);
+        assert_eq!(source_of(&p), Some(IpAddr::from([100, 64, 0, 1])));
+    }
+
+    #[test]
+    fn short_ipv6_source_is_none() {
+        // Version 6 needs 24 bytes for the source; 20 is not enough.
+        let mut p = [0u8; 20];
+        p[0] = 0x60;
+        assert_eq!(source_of(&p), None);
+    }
+
+    #[test]
+    fn ipv4_destination_is_read() {
+        let mut p = [0u8; 40];
+        p[0] = 0x45;
+        p[16..20].copy_from_slice(&[10, 0, 0, 9]);
+        assert_eq!(destination_of(&p), Some(IpAddr::from([10, 0, 0, 9])));
+    }
+
+    #[test]
+    fn short_ipv6_destination_is_none() {
+        // Version 6 needs 40 bytes for the destination; 24 is not enough.
+        let mut p = [0u8; 24];
+        p[0] = 0x60;
+        assert_eq!(destination_of(&p), None);
     }
 }

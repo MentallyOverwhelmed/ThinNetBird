@@ -234,9 +234,35 @@ impl<S: Read + Write> H2Conn<S> {
         self.stream.flush()
     }
 
+    /// Replenishes the flow-control windows for `len` bytes received on a
+    /// stream.
+    ///
+    /// HTTP/2 flow control is per connection *and* per stream, and the
+    /// connection-level window alone is not enough: the stream window is
+    /// independent, so a stream whose window is never replenished starves
+    /// after the initial 64 KiB and the server can no longer send on it,
+    /// although the connection stays healthy and answers PINGs. That is a
+    /// silent stall of exactly the kind the receive watchdog of the signal
+    /// client exists to notice.
+    ///
+    /// `end_stream` marks a stream that just closed: a WINDOW_UPDATE on a
+    /// closed stream is not useful and is left out.
+    fn ack_data(&mut self, stream_id: u32, len: usize, end_stream: bool) -> Result<(), H2Error> {
+        if len == 0 {
+            return Ok(());
+        }
+        let inc = (len as u32).to_be_bytes();
+        write_frame(&mut self.stream, FRAME_WINDOW_UPDATE, 0, 0, &inc)?;
+        if !end_stream {
+            write_frame(&mut self.stream, FRAME_WINDOW_UPDATE, 0, stream_id, &inc)?;
+        }
+        self.stream.flush()?;
+        Ok(())
+    }
+
     /// Reads the response headers of an open stream (without consuming the
     /// rest of the stream). Used for the signal server registration.
-    pub fn read_response_headers(&mut self, stream_id: u32) -> Result<Vec<(String, String)>, H2Error> {
+    pub fn read_response_headers(&mut self, _stream_id: u32) -> Result<Vec<(String, String)>, H2Error> {
         let mut headers = Vec::new();
         let mut block: Vec<u8> = Vec::new();
         loop {
@@ -245,13 +271,7 @@ impl<S: Read + Write> H2Conn<S> {
                 FRAME_HEADERS | FRAME_CONTINUATION => {
                     let mut data = payload.as_slice();
                     if ty == FRAME_HEADERS {
-                        if flags & FLAG_PADDED != 0 {
-                            let pad = data[0] as usize;
-                            data = &data[1..data.len() - pad];
-                        }
-                        if flags & FLAG_PRIORITY != 0 {
-                            data = &data[5..];
-                        }
+                        data = strip_padding(data, flags, true)?;
                     }
                     block.extend_from_slice(data);
                     if flags & FLAG_END_HEADERS != 0 {
@@ -283,7 +303,6 @@ impl<S: Read + Write> H2Conn<S> {
         }
         #[allow(unreachable_code)]
         {
-            let _ = stream_id;
             Ok(headers)
         }
     }
@@ -318,16 +337,9 @@ impl<S: Read + Write> H2Conn<S> {
             match ty {
                 FRAME_DATA => {
                     let mut data = payload.as_slice();
-                    if flags & FLAG_PADDED != 0 {
-                        let pad = data[0] as usize;
-                        data = &data[1..data.len() - pad];
-                    }
+                    data = strip_padding(data, flags, false)?;
                     self.msgbuf.entry(id).or_default().extend_from_slice(data);
-                    if !payload.is_empty() {
-                        let inc = (payload.len() as u32).to_be_bytes();
-                        write_frame(&mut self.stream, FRAME_WINDOW_UPDATE, 0, 0, &inc)?;
-                        self.stream.flush()?;
-                    }
+                    self.ack_data(id, payload.len(), flags & FLAG_END_STREAM != 0)?;
                     if flags & FLAG_END_STREAM != 0 {
                         // A closed stream must not keep its buffer: nothing reads
                         // it again and this map has no other cleanup.
@@ -339,13 +351,7 @@ impl<S: Read + Write> H2Conn<S> {
                     // Trailers: if grpc-status != 0 arrives, there is an error.
                     let mut block = payload.as_slice();
                     if ty == FRAME_HEADERS {
-                        if flags & FLAG_PADDED != 0 {
-                            let pad = block[0] as usize;
-                            block = &block[1..block.len() - pad];
-                        }
-                        if flags & FLAG_PRIORITY != 0 {
-                            block = &block[5..];
-                        }
+                        block = strip_padding(block, flags, true)?;
                     }
                     if flags & FLAG_END_HEADERS != 0 {
                         if let Ok(h) = self.decoder.decode(block) {
@@ -406,19 +412,19 @@ impl<S: Read + Write> H2Conn<S> {
                     FRAME_HEADERS | FRAME_CONTINUATION | FRAME_DATA | FRAME_RST_STREAM
                 )
             {
+                // A late frame of a stream that was cancelled: its own window
+                // went away with the stream, but the connection-level window
+                // still has to be replenished or the whole connection stalls.
+                if ty == FRAME_DATA {
+                    self.ack_data(id, payload.len(), true)?;
+                }
                 continue;
             }
             match ty {
                 FRAME_HEADERS | FRAME_CONTINUATION => {
                     let mut data = payload.as_slice();
                     if ty == FRAME_HEADERS {
-                        if flags & FLAG_PADDED != 0 {
-                            let pad = data[0] as usize;
-                            data = &data[1..data.len() - pad];
-                        }
-                        if flags & FLAG_PRIORITY != 0 {
-                            data = &data[5..];
-                        }
+                        data = strip_padding(data, flags, true)?;
                     }
                     block.extend_from_slice(data);
                     if flags & FLAG_END_HEADERS != 0 {
@@ -440,16 +446,9 @@ impl<S: Read + Write> H2Conn<S> {
                 }
                 FRAME_DATA => {
                     let mut data = payload.as_slice();
-                    if flags & FLAG_PADDED != 0 {
-                        let pad = data[0] as usize;
-                        data = &data[1..data.len() - pad];
-                    }
+                    data = strip_padding(data, flags, false)?;
                     body.extend_from_slice(data);
-                    if !payload.is_empty() {
-                        let inc = (payload.len() as u32).to_be_bytes();
-                        write_frame(&mut self.stream, FRAME_WINDOW_UPDATE, 0, 0, &inc)?;
-                        self.stream.flush()?;
-                    }
+                    self.ack_data(stream_id, payload.len(), flags & FLAG_END_STREAM != 0)?;
                     if flags & FLAG_END_STREAM != 0 {
                         break;
                     }
@@ -475,7 +474,7 @@ impl<S: Read + Write> H2Conn<S> {
                 _ => {}
             }
         }
-        if std::env::var("TNB_DEBUG_H2").is_ok() {
+        if crate::debug::on("H2") {
             eprintln!("h2 status: {}", resp_headers_debug(&headers, &trailers).join(", "));
             eprintln!(
                 "h2 body ({} bytes): {}",
@@ -539,6 +538,32 @@ impl<S: Read + Write> H2Conn<S> {
         self.inbuf.extend_from_slice(&tmp[..n]);
         Ok(())
     }
+}
+
+/// Removes the padding and the priority fields of a frame the server sent.
+///
+/// The flags and the payload come from the server, which is not trusted: a
+/// pad length that does not fit in the payload, or a priority flag on a
+/// payload shorter than its five bytes, is a protocol error, never a panic.
+fn strip_padding(data: &[u8], flags: u8, priority: bool) -> Result<&[u8], H2Error> {
+    let mut data = data;
+    if flags & FLAG_PADDED != 0 {
+        let pad = match data.first() {
+            Some(&pad) => pad as usize,
+            None => return Err(H2Error::Protocol("padded frame without a payload".into())),
+        };
+        if pad + 1 > data.len() {
+            return Err(H2Error::Protocol("padding longer than the frame".into()));
+        }
+        data = &data[1..data.len() - pad];
+    }
+    if priority && flags & FLAG_PRIORITY != 0 {
+        if data.len() < 5 {
+            return Err(H2Error::Protocol("priority field shorter than 5 bytes".into()));
+        }
+        data = &data[5..];
+    }
+    Ok(data)
 }
 
 fn write_frame<W: Write>(
@@ -626,3 +651,42 @@ pub fn first_message(body: &[u8]) -> Option<&[u8]> {
 
 /// TLS + HTTP/2 connection to the management server.
 pub type MgmtConn = H2Conn<crate::tls::TlsStream>;
+
+impl H2Conn<crate::tls::TlsStream> {
+    /// Sets the time a read waits for the server.
+    ///
+    /// A connection that waits for ever cannot notice that the server is gone
+    /// nor check a stop flag, so the reader threads that have to react to both
+    /// put a bound on the wait.
+    pub fn set_read_timeout(&self, timeout: Option<std::time::Duration>) -> io::Result<()> {
+        self.stream.set_read_timeout(timeout)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn padding_is_stripped_from_a_frame() {
+        // Pad length 2, two bytes of content, two bytes of padding.
+        let data = [2u8, b'a', b'b', 0, 0];
+        assert_eq!(strip_padding(&data, FLAG_PADDED, false).unwrap(), b"ab");
+    }
+
+    #[test]
+    fn empty_padded_frame_is_refused() {
+        assert!(strip_padding(&[], FLAG_PADDED, false).is_err());
+    }
+
+    #[test]
+    fn padding_longer_than_the_frame_is_refused() {
+        // Declares five bytes of padding in a two byte payload.
+        assert!(strip_padding(&[5u8, 0], FLAG_PADDED, false).is_err());
+    }
+
+    #[test]
+    fn short_priority_field_is_refused() {
+        assert!(strip_padding(&[0u8; 3], FLAG_PRIORITY, true).is_err());
+    }
+}
