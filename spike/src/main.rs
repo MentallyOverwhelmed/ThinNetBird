@@ -13,6 +13,7 @@
 //! ```
 
 pub mod blake2;
+pub mod blake2b;
 pub mod cipher;
 
 // --------------------------------------------------------------- allocator ---
@@ -67,6 +68,7 @@ pub mod cli;
 pub mod dns;
 pub mod client;
 pub mod conn;
+pub mod debug;
 pub mod firewall;
 pub mod h2;
 pub mod hash;
@@ -81,9 +83,12 @@ pub mod oauth;
 pub mod portfwd;
 pub mod socks;
 pub mod netlink;
+pub mod netmon;
 pub mod relay;
 pub mod resolve;
+pub mod rosenpass;
 pub mod proc;
+pub mod selector;
 pub mod thread;
 pub mod sha1;
 pub mod signal;
@@ -108,6 +113,7 @@ pub mod sigpb {
 
 use std::sync::mpsc;
 use std::time::Duration;
+use std::time::Instant;
 
 use cli::Cli;
 use state::State;
@@ -151,13 +157,14 @@ fn main() {
         "logout" | "deregister" => cmd_logout(&c),
         "peers" => cmd_peers(&c),
         "expose" => cmd_expose(&c),
+        "networks" | "routes" => cmd_networks(&c),
         "selftest" => cmd_selftest(),
         "version" => println!("thinnetbird {}", VERSION),
-        "help" | "--help" | "-h" => cli::usage(),
-        _ => {
-            cli::usage();
-            std::process::exit(2);
-        }
+        "help" => cli::usage(),
+        // No command, or a command ThinNetBird does not run yet: its help,
+        // with success (a command without a Run prints its help in cobra).
+        // An unknown command never reaches here: `Cli::parse` refuses it.
+        _ => print_help(&c),
     }
 }
 
@@ -165,9 +172,25 @@ fn main() {
 fn print_help(c: &Cli) {
     match (c.command.as_str(), c.subcommand.as_str()) {
         ("up", _) => cli::usage_up(),
+        ("down", _) => cli::usage_down(),
         ("status", _) => cli::usage_status(),
+        ("peers", _) => cli::usage_status(),
+        ("login", _) => cli::usage_login(),
         ("logout", _) | ("deregister", _) => cli::usage_deregister(),
         ("expose", _) => cli::usage_expose(),
+        ("networks", _) | ("routes", _) => cli::usage_networks(),
+        ("posture", _) => cli::usage_posture(),
+        ("debug", "cpu") => cli::usage_debug_cpu(),
+        ("debug", "log") => cli::usage_debug_log(),
+        ("debug", "capture") => cli::usage_debug_capture(),
+        ("debug", _) => cli::usage_debug(),
+        ("state", _) => cli::usage_state(),
+        ("service", _) => cli::usage_service(),
+        ("profile", _) => cli::usage_profile(),
+        ("ssh", _) => cli::usage_ssh(),
+        ("completion", _) => cli::usage_completion(),
+        ("kubernetes", _) => cli::usage_kubernetes(),
+        ("version", _) => cli::usage_version(),
         _ => cli::usage(),
     }
 }
@@ -246,7 +269,7 @@ fn cmd_selftest() {
 
 /// Logs in and syncs with the management server, and goes.
 ///
-/// It is what the flag `--sync` asks for: the state of the network, with
+/// It is what the `TNB_SYNC` variable asks for: the state of the network, with
 /// no tunnel and no signal.
 fn sync_only(host: &str, setup_key: &str, hostname: &str, state_path: &std::path::Path) {
     let key = match mgmt::MgmtClient::resolve_key() {
@@ -298,7 +321,7 @@ fn sync_only(host: &str, setup_key: &str, hostname: &str, state_path: &std::path
 
 /// Resolves a name and prints the addresses, for the debug.
 fn options(c: &Cli) -> client::Options {
-    let mut o = client::Options {
+    let o = client::Options {
         tun_fd: None,
         interface: c.flag_or("interface-name", "thinwg0"),
         mtu: c.flag("mtu").and_then(|v| v.parse().ok()).unwrap_or(0),
@@ -307,28 +330,50 @@ fn options(c: &Cli) -> client::Options {
             .and_then(|v| v.parse().ok())
             .unwrap_or(0),
         disable_dns: c.has("disable-dns"),
-        userspace: c.has("userspace"),
         disable_firewall: c.has("disable-firewall"),
         disable_ipv6: c.has("disable-ipv6"),
         disable_client_routes: c.has("disable-client-routes"),
         disable_server_routes: c.has("disable-server-routes"),
         block_inbound: c.has("block-inbound"),
         block_lan_access: c.has("block-lan-access"),
-        ssh: c.has("ssh") || c.has("allow-server-ssh"),
+        ssh: c.has("allow-server-ssh"),
         allow_server_ssh: c.has("allow-server-ssh"),
         disable_ssh_auth: c.has("disable-ssh-auth"),
-        exit_node: c.has("exit-node"),
-        routing: c.has("routing"),
-        relay: c.has("relay"),
-        port_forwarding: c.has("port-forwarding"),
-        lazy_connection: c.has("lazy-connection") || c.has("lazy-connections"),
+        lazy_connection: c.has("enable-lazy-connection"),
+        // The official enables the network monitor by default on Windows and
+        // macOS only (`profilemanager`); on Linux it is off unless `-N` or
+        // `--network-monitor=true` asks for it.
+        network_monitor: c
+            .flag("network-monitor")
+            .map(|v| v != "false")
+            .unwrap_or(false),
+        preshared_key: parse_preshared_key(c.flag("preshared-key")),
+        enable_rosenpass: c.has("enable-rosenpass"),
+        rosenpass_permissive: c.has("rosenpass-permissive"),
+        state_path: c.state_path(),
     };
-    // The interface name is also accepted with the short name of the
-    // original client.
-    if let Some(v) = c.flag("interface") {
-        o.interface = v.to_string();
-    }
     o
+}
+
+/// Parses the `--preshared-key` of the account: a base64 WireGuard key of
+/// 32 bytes. An invalid key is fatal, the way the official client refuses to
+/// connect with one (`wgtypes.ParseKey`).
+fn parse_preshared_key(v: Option<&str>) -> Option<[u8; 32]> {
+    let v = v?;
+    if v.is_empty() {
+        return None;
+    }
+    match crate::mgmt::base64_decode(v) {
+        Some(bytes) if bytes.len() == 32 => {
+            let mut key = [0u8; 32];
+            key.copy_from_slice(&bytes);
+            Some(key)
+        }
+        _ => {
+            eprintln!("Error: invalid preshared key: a 32-byte base64 key is expected");
+            std::process::exit(1);
+        }
+    }
 }
 
 /// The management server and the setup key of the command line.
@@ -357,8 +402,8 @@ fn cmd_up(c: &Cli) {
     // handler only records the request: the loop of the client sees it within
     // 100 ms and runs the same cleanup it runs when it ends by itself.
     unsafe {
-        libc::signal(libc::SIGTERM, on_stop_signal as libc::sighandler_t);
-        libc::signal(libc::SIGINT, on_stop_signal as libc::sighandler_t);
+        libc::signal(libc::SIGTERM, on_stop_signal as *const () as libc::sighandler_t);
+        libc::signal(libc::SIGINT, on_stop_signal as *const () as libc::sighandler_t);
     }
     let (host, setup_key) = credentials(c);
     let hostname = c
@@ -367,18 +412,25 @@ fn cmd_up(c: &Cli) {
         .or_else(|| std::env::var("NB_HOSTNAME").ok())
         .unwrap_or_else(|| "thinnetbird".to_string());
     let opts = options(c);
-    // Default: no limit.  See the note where `run_for` is built.
-    let duration: u64 = c
-        .flag("duration")
+    // Default: no limit.  See the note where `run_for` is built. This is a
+    // test hook of ThinNetBird, not a flag of the official client, so it is
+    // read from the environment.
+    let duration: u64 = std::env::var("TNB_DURATION")
+        .ok()
         .and_then(|d| d.parse().ok())
         .unwrap_or(0);
 
     // The sync and nothing more: the login and the map of the network,
-    // without the tunnel. It is what the flag --sync asks for.
-    if c.has("sync") {
+    // without the tunnel. A debug hook of ThinNetBird, read from the
+    // environment.
+    if std::env::var("TNB_SYNC").is_ok() {
         sync_only(&host, &setup_key, &hostname, &c.state_path());
         return;
     }
+
+    // A run that died without restoring the host is undone here, before the
+    // tunnel of this one is built (`RestoreResidualState` of the official).
+    cleanup_residual(&c.state_path());
 
     // The identity: NB_PRIVATE_KEY restores the key of a peer that is
     // already registered (the setup key is single use, a new registration
@@ -408,17 +460,19 @@ fn cmd_up(c: &Cli) {
     // per boot).  The saved identity is kept until the peer is removed from the
     // network, and the backoff keeps a failing endpoint from being hammered
     // (the client used to retry every 5 s with no limit).
+    //
+    // The retry never gives up: the official client reconnects for months
+    // (`MaxElapsedTime`), and a temporary failure of the management endpoint
+    // must not leave the host without its tunnel for ever.
     let mut failures: u32 = 0;
-    // How many times this process has reconnected.  Each one leaves threads of
-    // the previous session behind, so after a few the process is replaced.
     let mut reconnects: u32 = 0;
     loop {
         if failures > 0 {
-            let wait = std::cmp::min(60, 5 * u64::from(failures));
-            eprintln!("reconnecting in {}s", wait);
-            std::thread::sleep(std::time::Duration::from_secs(wait));
+            let wait = client::top_reconnect_delay(failures);
+            eprintln!("reconnecting in {} ms", wait.as_millis());
+            std::thread::sleep(wait);
         }
-        let mut c2 = match client::up(
+        let (mut c2, mut joined) = match client::up(
             &host,
             &setup_key,
             &hostname,
@@ -426,7 +480,7 @@ fn cmd_up(c: &Cli) {
             peer_key.clone(),
             restored,
         ) {
-            Ok(c) => c,
+            Ok((c, j)) => (c, j),
             Err(e) => {
                 eprintln!("up failed: {}", e);
                 failures = failures.saturating_add(1);
@@ -456,13 +510,24 @@ fn cmd_up(c: &Cli) {
         if let Err(e) = state::save_key(&c.state_path(), &key_b64) {
             eprintln!("  could not save the key: {}", e);
         }
+        // The record of what this run changed on the host, so a run that dies
+        // without cleaning up is undone by the next one
+        // (`RestoreResidualState` of the official client).
+        save_host_state(&c2, &c.state_path());
 
         // Signal reader thread (second connection, as the official client does).
-        let events = client::spawn_signal_reader(
+        // The probe sender is the writer of the main signal client: the
+        // watchdog of the reader sends a heartbeat to itself, which the server
+        // routes back to exercise the receive path.
+        let (events, signal_joined) = client::spawn_signal_reader(
             &c2.signal_host.clone(),
             c2.signal_port,
             c2.mgmt_key.clone(),
+            c2.signal.sender(),
+            c2.control.clone(),
+            c2.stop.clone(),
         );
+        joined.push(signal_joined);
 
         // Lazy connections: do not send offers to the peers at startup.
         if !c2.options.lazy_connection {
@@ -478,8 +543,10 @@ fn cmd_up(c: &Cli) {
 
         // Port forwarding: a local port is forwarded to a remote address
         // through the tunnel. The specification has the form
-        // `local_port:remote_host:remote_port`.
-        if let Some(spec) = c.flag("local-port-forwarding") {
+        // `local_port:remote_host:remote_port`. It is an extra of
+        // ThinNetBird, not a flag of the official client, so it is read from
+        // the environment.
+        if let Ok(spec) = std::env::var("TNB_PORT_FORWARD") {
             for s in spec.split(',') {
                 let s = s.trim();
                 if s.is_empty() {
@@ -491,8 +558,10 @@ fn cmd_up(c: &Cli) {
             }
         }
 
-        // SOCKS5 proxy: a local proxy that forwards through the tunnel.
-        if let Some(port) = c.flag("socks") {
+        // SOCKS5 proxy: a local proxy that forwards through the tunnel. The
+        // official client exposes it through the same environment variable,
+        // so the surface stays the one of the official client.
+        if let Ok(port) = std::env::var("NB_SOCKS5_LISTENER_PORT") {
             if let Ok(p) = port.parse::<u16>() {
                 if let Err(e) = crate::socks::start(p) {
                     eprintln!("  {}", e);
@@ -538,13 +607,26 @@ fn cmd_up(c: &Cli) {
         } else {
             Some(Duration::from_secs(duration))
         };
+        // The network monitor, when asked for: it watches the underlay default
+        // route and lets the client renegotiate instead of tearing the tunnel
+        // down. It is off on Linux unless `-N` enables it.
+        let netmon_events = if opts.network_monitor {
+            Some(netmon::spawn())
+        } else {
+            None
+        };
         client::run(
             &mut c2,
             events,
             relay_events,
+            netmon_events,
             run_for,
             Some(Box::new(move |c: &client::Client| {
                 write_state(c, &host, &opts, &state_path_for_closure);
+                // The record of the host changes is refreshed as the map
+                // changes (a peer that starts serving routes), the way the
+                // official persists its state every ten seconds.
+                save_host_state(c, &state_path_for_closure);
             })),
         );
         let _ = &state_path;
@@ -553,19 +635,26 @@ fn cmd_up(c: &Cli) {
         // The resources of the client are released: the SSH server, the
         // firewall rules and the routes of the tunnel.
         sshd::stop();
+        // The DNS of the data plane is restored **before** the interface goes
+        // down, the order of the official teardown (`stopDNSForwarder` +
+        // `stopDNSServer` of `stopLocked`), so no lookup is sent to a resolver
+        // that is already gone.
+        c2.stop_dataplane_dns();
+        // The networks that this peer served for the others go first: the
+        // masquerade, the route ACLs and the forwarding.
+        firewall::teardown_router();
         if !disable_firewall {
             firewall::flush_firewall();
         }
         firewall::flush_routes(&c2.iface);
-        // The rule and the table of the exit node go away with the client.
-        firewall::remove_rule(
-            firewall::FW_MARK,
-            firewall::ROUTE_TABLE,
-            firewall::RULE_PRIORITY,
-        );
-        firewall::flush_table(firewall::ROUTE_TABLE);
+        // The rules, the table and the sysctls of the tunnel go away with the
+        // client.
+        firewall::cleanup_routing();
         let _ = netlink::delete_interface(&c2.iface);
         State::remove(&c.state_path());
+        // The host is clean again: the record of its changes is dropped with
+        // the other resources.
+        state::HostState::remove(&c.state_path());
 
         // A stop was asked for: the resources are released above and the
         // process ends here instead of reconnecting.
@@ -574,21 +663,123 @@ fn cmd_up(c: &Cli) {
             return;
         }
 
+        // The threads of this session are given the bound of the official
+        // client to end before the tunnel is rebuilt (`waitWithContext` over
+        // `calculateShutdownTimeout`): the readers stop when their channel is
+        // dropped, and a reader sleeping in its backoff is waited for here
+        // instead of being left behind.
+        let peer_count = c2.peers.len();
+        // Dropping the client trips the cancellation flag of the session, so a
+        // reader that is sleeping in its backoff wakes and ends instead of
+        // holding the teardown for the whole delay (`e.cancel()` of the
+        // official `Stop`, run before `stopLocked`).
+        drop(c2);
+        // One deadline for every thread, the way `waitWithContext` waits on the
+        // whole `shutdownWg` (`calculateShutdownTimeout` of the official), and
+        // not one per thread.
+        let deadline = Instant::now() + shutdown_timeout(peer_count);
+        for token in &joined {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if !token.wait_timeout(remaining) {
+                eprintln!("shutdown timeout: a thread of the session is still running");
+                break;
+            }
+        }
+
         // Reconnect after a failure or a closed stream.
         //
-        // Each reconnection leaves behind the threads of the previous session
-        // (the sockets belong to the TLS library, so they are not closed with
-        // the client), and every one of them costs its stack: measured on the
-        // router, +3 threads and ~0.5 MB of RSS per reconnect.  After a few the
-        // process is replaced instead, and stage2 starts a clean one within a
-        // minute.
+        // The streams (management and signal) reconnect in place, so a
+        // reconnection here means the data plane failed and has to be rebuilt.
+        // The rebuild cancels the reader threads of the old session and waits
+        // for them with the bound above; a reader blocked in a kernel read of a
+        // socket of the TLS library is not interruptible from here, so a
+        // session that is torn down mid-read can still hold one thread until
+        // the socket times out. The official client never gives up either, so
+        // this one keeps trying with its backoff instead of exiting.
         reconnects += 1;
-        if reconnects >= 3 {
-            eprintln!("too many reconnections, exiting for the supervisor to restart a clean client");
-            std::process::exit(0);
-        }
+        eprintln!("reconnection {}: rebuilding the tunnel", reconnects);
         std::thread::sleep(std::time::Duration::from_secs(5));
     }
+}
+
+/// The bound of the teardown of a session (`calculateShutdownTimeout` of the
+/// official client): ten seconds plus a tenth of a second per peer, capped at
+/// thirty seconds.
+fn shutdown_timeout(peers: usize) -> Duration {
+    let per_peer = Duration::from_millis(100 * peers as u64);
+    (Duration::from_secs(10) + per_peer).min(Duration::from_secs(30))
+}
+
+/// Writes the record of what this run changed on the host.
+///
+/// The record is read by the next start to undo a dirty shutdown: the sysctls
+/// this run changed (the routing and the forwarding ones) and the tables,
+/// routes and rules it created.
+fn save_host_state(c: &client::Client, state_path: &std::path::Path) {
+    let mut sysctls = firewall::saved_sysctls();
+    sysctls.extend(firewall::saved_forwarding());
+    let dns = c.resolv_conf.as_ref().map(|r| {
+        let (manager, iface, path) = r.journal();
+        state::DnsState {
+            manager: manager.to_string(),
+            iface,
+            path,
+        }
+    });
+    let host = state::HostState {
+        interface: c.iface.clone(),
+        sysctls,
+        firewall: !c.options.disable_firewall,
+        router: c.is_router(),
+        routing: true,
+        dns,
+    };
+    if let Err(e) = host.save(state_path) {
+        eprintln!("  could not save the host state: {}", e);
+    }
+}
+
+/// Undoes the host changes that a previous run left behind, before this one
+/// starts.
+///
+/// The counterpart of `RestoreResidualState` of the official client: a run
+/// that died without restoring the sysctls or without removing its tables
+/// leaves them for the next start to clean.
+fn cleanup_residual(state_path: &std::path::Path) {
+    let host = match state::HostState::load(state_path) {
+        Some(h) => h,
+        None => return,
+    };
+    eprintln!("cleaning up the state of a previous run");
+    if host.router {
+        firewall::teardown_router();
+    }
+    if host.firewall {
+        firewall::flush_firewall();
+    }
+    // The host may still be pointed at the resolver of the dead run: the
+    // manager that owns its DNS is asked to revert, the counterpart of
+    // `restoreUncleanShutdownDNS` of the official client.
+    if let Some(dns) = &host.dns {
+        crate::dns::restore_unclean(&dns.manager, &dns.iface, &dns.path);
+    }
+    // The redirect of the DNS of the host outlives a killed run the same way:
+    // its table points at a resolver that is gone, so every lookup of the host
+    // would be sent to a closed port. It is removed here, before the file of
+    // the resolver is written again.
+    let _ = firewall::remove_output_dnat();
+    if !host.interface.is_empty() {
+        firewall::flush_routes(&host.interface);
+    }
+    if host.routing {
+        firewall::cleanup_routing();
+    }
+    // The sysctls are restored last, as `cleanup_routing` does, so a table that
+    // still needed the mark is flushed while the setting is still in place.
+    if !host.sysctls.is_empty() {
+        firewall::restore_saved_sysctls(&host.sysctls);
+    }
+    state::HostState::remove(state_path);
 }
 
 /// Writes the state file of a connected client.
@@ -615,15 +806,18 @@ fn write_state(
         peers: cli::peer_states(&c.peers, &c.connected_peers()),
         connected: true,
         ssh_enabled: opts.ssh,
-        exit_node: opts.exit_node,
+        // The exit node, the routing and the relay follow the map and the
+        // options, not a flag of their own.
+        exit_node: false,
         firewall: !opts.disable_firewall,
-        routing: opts.routing,
-        port_forwarding: opts.port_forwarding,
-        relay: opts.relay,
+        routing: !opts.disable_client_routes,
+        port_forwarding: false,
+        relay: !c.relay_urls.is_empty(),
         log_level: String::new(),
         cpu_profile: false,
         persistence: true,
         selected_networks: Vec::new(),
+        networks: c.networks_inventory(),
         profiles: Vec::new(),
         service_disable_networks: false,
         service_disable_profiles: false,
@@ -637,18 +831,276 @@ fn write_state(
     }
 }
 
+/// The `networks` command: list, select or deselect the networks of the map.
+///
+/// The official client is a daemon and the command talks to it through a unix
+/// socket; here the client persists the networks of its last map and its
+/// selection, and the command reads and writes those files.
+fn cmd_networks(c: &Cli) {
+    if c.has("help") {
+        cli::usage_networks();
+        return;
+    }
+    match c.subcommand.as_str() {
+        "list" | "ls" => networks_list(c),
+        "select" => networks_select(c),
+        "deselect" => networks_deselect(c),
+        _ => cli::usage_networks(),
+    }
+}
+
+/// The networks of the last map, the selector and the selector file.
+fn networks_state(
+    c: &Cli,
+) -> (
+    Vec<state::NetworkEntry>,
+    selector::RouteSelector,
+    std::path::PathBuf,
+) {
+    let path = selector::path(&c.state_path());
+    let sel = selector::RouteSelector::load(&path);
+    let nets = State::load(&c.state_path())
+        .map(|s| s.networks)
+        .unwrap_or_default();
+    (nets, sel, path)
+}
+
+/// `networks list`: the networks of the map and their selection state
+/// (`printNetworks` of the official client).
+fn networks_list(c: &Cli) {
+    let (nets, sel, _) = networks_state(c);
+    if nets.is_empty() {
+        println!("No networks available.");
+        return;
+    }
+    println!("Available Networks:");
+    for n in &nets {
+        // A v6 exit pair is hidden: its v4 entry carries its range.
+        if n.hidden {
+            continue;
+        }
+        // An explicit user selection in the selector file wins; otherwise the
+        // effective state that the running client last wrote is reported. That
+        // state already carries the exit-node reconciliation (at most one exit
+        // node active), which the file alone cannot reproduce because it does
+        // not know management's `SkipAutoApply`. With no client running the
+        // entry keeps its recorded value, which defaults to selected.
+        let status = if sel.is_deselect_all() {
+            "Not Selected"
+        } else if sel.has_user_selection(&n.id) {
+            if sel.is_selected(&n.id) {
+                "Selected"
+            } else {
+                "Not Selected"
+            }
+        } else if n.selected {
+            "Selected"
+        } else {
+            "Not Selected"
+        };
+        if !n.domains.is_empty() {
+            println!(
+                "\n  - ID: {}\n    Domains: {}\n    Status: {}",
+                n.id,
+                n.domains.join(", "),
+                status
+            );
+            if n.resolved.is_empty() {
+                println!("    Resolved IPs: -");
+            } else {
+                println!("    Resolved IPs:");
+                for (d, ips) in &n.resolved {
+                    println!("      [{}]: {}", d, ips.join(", "));
+                }
+            }
+        } else {
+            println!(
+                "\n  - ID: {}\n    Network: {}\n    Status: {}",
+                n.id, n.network, status
+            );
+        }
+    }
+}
+
+/// The text of the `multierror` package with the format of the official
+/// client (`client/errors/errors.go`): a header and one tab-asterisk line per
+/// error, without the trailing blank line of the default format.
+fn multierror_text(errors: &[String]) -> String {
+    if errors.len() == 1 {
+        return format!("1 error occurred:\n\t* {}", errors[0]);
+    }
+    let points: Vec<String> = errors.iter().map(|e| format!("* {}", e)).collect();
+    format!(
+        "{} errors occurred:\n\t{}",
+        errors.len(),
+        points.join("\n\t")
+    )
+}
+
+/// The error of every route that is not in the map (`route '<id>' is not
+/// available`).
+fn unavailable_errors(ids: &[String]) -> Vec<String> {
+    ids.iter()
+        .map(|id| format!("route '{}' is not available", id))
+        .collect()
+}
+
+/// `networks select`: selects routes by NetID, or `all`.
+fn networks_select(c: &Cli) {
+    if c.args.len() < 2 {
+        eprintln!("Error: requires at least 1 arg(s), only received 0");
+        std::process::exit(1);
+    }
+    let ids: Vec<String> = c.args[1..].to_vec();
+    let (nets, mut sel, path) = networks_state(c);
+    let all: Vec<String> = nets.iter().map(|n| n.id.clone()).collect();
+
+    if ids.len() == 1 && ids[0] == "all" {
+        sel.select_all();
+        if let Err(e) = sel.save(&path) {
+            eprintln!("could not save the selection: {}", e);
+        }
+        println!("Networks selected successfully.");
+        return;
+    }
+
+    let ids = expand_v6_exit_pairs(ids, &nets);
+    let unavailable = sel.select_routes(&ids, c.has("append"), &all);
+    // The exit nodes are mutually exclusive: a selection that activates one
+    // deselects every other.
+    if request_activates_exit_node(&ids, &nets) {
+        let others = other_exit_ids(&nets, &ids);
+        let _ = sel.deselect_routes(&others, &all);
+    }
+    if let Err(e) = sel.save(&path) {
+        eprintln!("could not save the selection: {}", e);
+    }
+    if !unavailable.is_empty() {
+        // The official daemon wraps the error twice (`select routes` inside
+        // the multierror of the route manager) and formats it with the
+        // `client/errors.formatError` of `hashicorp/go-multierror`.
+        let inner = multierror_text(&unavailable_errors(&unavailable));
+        eprintln!(
+            "Error: failed to select networks: {}",
+            multierror_text(&[format!("select routes: {}", inner)])
+        );
+        std::process::exit(1);
+    }
+    println!("Networks selected successfully.");
+}
+
+/// `networks deselect`: deselects routes by NetID, or `all`.
+fn networks_deselect(c: &Cli) {
+    if c.args.len() < 2 {
+        eprintln!("Error: requires at least 1 arg(s), only received 0");
+        std::process::exit(1);
+    }
+    let ids: Vec<String> = c.args[1..].to_vec();
+    let (nets, mut sel, path) = networks_state(c);
+    let all: Vec<String> = nets.iter().map(|n| n.id.clone()).collect();
+
+    if ids.len() == 1 && ids[0] == "all" {
+        sel.deselect_all_routes();
+    } else {
+        let ids = expand_v6_exit_pairs(ids, &nets);
+        let unavailable = sel.deselect_routes(&ids, &all);
+        if !unavailable.is_empty() {
+            if let Err(e) = sel.save(&path) {
+                eprintln!("could not save the selection: {}", e);
+            }
+            eprintln!(
+                "Error: failed to deselect networks: deselect routes: {}",
+                multierror_text(&unavailable_errors(&unavailable))
+            );
+            std::process::exit(1);
+        }
+    }
+    if let Err(e) = sel.save(&path) {
+        eprintln!("could not save the selection: {}", e);
+    }
+    println!("Networks deselected successfully.");
+}
+
+/// The network of an entry.
+fn network_entry<'a>(
+    nets: &'a [state::NetworkEntry],
+    id: &str,
+) -> Option<&'a state::NetworkEntry> {
+    nets.iter().find(|n| n.id == id)
+}
+
+/// Whether a network range contains the prefix.
+///
+/// The v4 entry of an exit pair carries its merged range, e.g.
+/// `"0.0.0.0/0, ::/0"`, so every comma-separated component is checked; the
+/// official compares the raw `routesMap[id][0].Network` instead.
+fn network_has(network: &str, prefix: &str) -> bool {
+    network.split(',').any(|p| p.trim() == prefix)
+}
+
+/// Whether the NetID is an exit node (a default route).
+fn is_exit_id(nets: &[state::NetworkEntry], id: &str) -> bool {
+    network_entry(nets, id)
+        .map(|n| network_has(&n.network, "0.0.0.0/0") || network_has(&n.network, "::/0"))
+        .unwrap_or(false)
+}
+
+/// Appends the paired "-v6" exit node of every v4 exit node in the request
+/// (`ExpandV6ExitPairs`).
+fn expand_v6_exit_pairs(mut ids: Vec<String>, nets: &[state::NetworkEntry]) -> Vec<String> {
+    for id in ids.clone() {
+        if network_entry(nets, &id)
+            .map(|n| network_has(&n.network, "0.0.0.0/0"))
+            .unwrap_or(false)
+        {
+            let v6 = format!("{}-v6", id);
+            if nets
+                .iter()
+                .any(|n| n.id == v6 && network_has(&n.network, "::/0"))
+                && !ids.contains(&v6)
+            {
+                ids.push(v6);
+            }
+        }
+    }
+    ids
+}
+
+/// Whether a selection activates an exit node (`requestActivatesExitNode`).
+fn request_activates_exit_node(ids: &[String], nets: &[state::NetworkEntry]) -> bool {
+    ids.iter().any(|id| is_exit_id(nets, id))
+}
+
+/// Every exit node that is not in the request (`otherExitNodeIDs`).
+fn other_exit_ids(nets: &[state::NetworkEntry], requested: &[String]) -> Vec<String> {
+    nets.iter()
+        .filter(|n| network_has(&n.network, "0.0.0.0/0") || network_has(&n.network, "::/0"))
+        .map(|n| n.id.clone())
+        .filter(|id| !requested.contains(id))
+        .collect()
+}
+
 /// Disconnects from the network.
 fn cmd_down(c: &Cli) {
     let iface = c.flag_or("interface-name", "thinwg0");
-    let iface = c.flag("interface").unwrap_or(&iface).to_string();
     match netlink::delete_interface(&iface) {
         Ok(()) => println!("interface {} removed", iface),
         Err(e) => println!("could not remove {}: {}", iface, e),
     }
     sshd::stop();
+    // The record of a run that died without cleaning up is honoured here too:
+    // a `down` of another process has no memory of the sysctls that run
+    // changed, and the record is the only place where they are written down.
+    cleanup_residual(&c.state_path());
+    firewall::teardown_router();
     firewall::flush_firewall();
+    // The redirect of the DNS of the host is removed with the rest, so a
+    // `down` after a killed run does not leave the host without resolution.
+    let _ = firewall::remove_output_dnat();
     firewall::flush_routes(&iface);
+    firewall::cleanup_routing();
     State::remove(&c.state_path());
+    state::HostState::remove(&c.state_path());
 }
 
 /// Shows the status of the client.
@@ -771,6 +1223,11 @@ fn live_state(c: &Cli) -> Option<State> {
         cpu_profile: false,
         persistence: true,
         selected_networks: Vec::new(),
+        networks: client::networks_from_map(
+            &nm,
+            &selector::RouteSelector::load(&selector::path(&c.state_path())),
+            &Default::default(),
+        ),
         profiles: Vec::new(),
         service_disable_networks: false,
         service_disable_profiles: false,

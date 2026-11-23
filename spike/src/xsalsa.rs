@@ -11,7 +11,6 @@
 //! 32 bytes of the keystream give, as `secretbox.Seal` of Go does.
 
 use salsa20::cipher::{KeyIvInit, StreamCipher};
-use salsa20::hsalsa;
 use typenum::U32;
 
 /// The size of the key of the box.

@@ -26,7 +26,9 @@ OAuth device flow), brings up a real WireGuard interface in the kernel and
 establishes **peer-to-peer** tunnels with the other peers, including the
 ICE/STUN connectivity checks, the NAT traversal, the endpoint keepalive,
 the relay fallback, the DNS resolver, the exit node, the firewall rules,
-the port forwarding and the SOCKS5 proxy.
+the port forwarding, the SOCKS5 proxy and the **post-quantum exchange of
+Rosenpass** (McEliece 460896 + Kyber-512). It interoperates with the official
+client 0.83.1 (both ends program the same pre-shared key).
 
 ## Peer identity
 
@@ -59,31 +61,53 @@ The identity of a peer *is* its WireGuard private key, so the client keeps it in
 The official client occupies **41 MB** on x86_64: this one is **88×**
 smaller.
 
+> **Nota (2026-11-22).** Estas cifras son de la última pasada centrada en tamaño.
+> El árbol actual (con la paridad de ciclo de vida, el rol router completo, la
+> clave precompartida, el pool de envío del signal, el selector de redes y el
+> **intercambio post-cuántico de Rosenpass**) ocupa **825 528 B** (**806,2 KiB**)
+> en `x86_64` con el `musl-gcc` del banco de pruebas. Rosenpass añade ~74 KiB; la
+> vuelta a ≤512 KiB es una **pasada de tamaño pendiente** y no bloquea la paridad
+> funcional.
+
 ## Features
 
 - Management login (setup key or OAuth device flow)
 - Signal channel (offer/answer/candidates)
 - ICE connectivity checks (STUN + short-term credentials)
 - WireGuard handshake (kernel module) and userspace (TUN)
+- WireGuard pre-shared key (`--preshared-key`) and the **post-quantum exchange
+  of Rosenpass** (`--enable-rosenpass`, `--rosenpass-permissive`): McEliece
+  460896 + Kyber-512, verified against the official client 0.83.1
+- Route selector (`thinnetbird networks list|select|deselect`, also `routes`):
+  per-route selection persisted next to the state file, with the mutually
+  exclusive exit nodes of the official client
 - Peer-to-peer tunnels (0 % packet loss)
 - Exit node (with its own routing table)
 - Relay fallback
 - DNS resolver with domain-aware groups
 - Firewall rules from the network map (nftables + iptables)
 - Block LAN access
-- Port forwarding (`-L local:remote_host:remote_port`)
+- Port forwarding (`ssh -L`; on `up`, the `TNB_PORT_FORWARD` variable takes
+  `local:remote_host:remote_port` since the official `up` has no such flag)
 - Expose (TCP proxy on the overlay address)
-- SOCKS5 proxy (`--socks port`)
+- SOCKS5 proxy (the official `NB_SOCKS5_LISTENER_PORT` variable)
 - IPv6 dual-stack
 - Automatic reconnection with backoff
-- Lazy connections (`--lazy-connection`)
-- Key rotation on reconnect
+- Network monitor (`-N`): an underlay change renegotiates the path in place
+  instead of tearing the tunnel down; a lost P2P path moves to the relay
+- Ordered teardown with a bounded wait (DNS restored before the interface goes
+  down; readers cancelled and joined with a single deadline)
+- Host-state journal (`host-state.conf`): a process killed mid-session is undone
+  by the next `up` or by `down` (tables, routes, sysctls, the DNS redirect and
+  the host resolver itself)
+- Hardened parsers: malformed HTTP/2, HPACK, WireGuard or kernel replies are
+  rejected, never an abort (safe with `panic = "abort"` on the network path)
+- Lazy connections (server-controlled; `--enable-lazy-connection` is accepted)
 - Multiple profiles (`--profile name`)
-- Automatic key reuse (saved key file)
+- Automatic key reuse (saved key file); the key is never rotated on reconnect
 
 ## Not supported
 
-- Rosenpass post-quantum exchange (ML-KEM). No pre-shared key is used.
 - Expose with public URL (needs a management API not in the proto).
 - Multiple simultaneous interfaces.
 - Auto-update of the binary.
@@ -93,6 +117,8 @@ smaller.
 - **[docs/FEASIBILITY.md](docs/FEASIBILITY.md)**: size budget and decisions.
 - **[docs/PROTOCOL.md](docs/PROTOCOL.md)**: protocol to implement.
 - **[docs/RESULTS.md](docs/RESULTS.md)**: real measurements.
+- **[docs/PARITY-GAPS.md](docs/PARITY-GAPS.md)**: specification vs. implementation.
+- **[docs/REFACTOR-PLAN.md](docs/REFACTOR-PLAN.md)**: the plan of the refactor.
 
 ## Usage
 
@@ -103,11 +129,16 @@ thinnetbird up
 # Or with OAuth (interactive):
 thinnetbird up
 
-# With port forwarding:
-thinnetbird up -L 8080:localhost:80 --socks 1080
+# With port forwarding and a SOCKS5 proxy (the official variables):
+TNB_PORT_FORWARD=8080:localhost:80 NB_SOCKS5_LISTENER_PORT=1080 thinnetbird up
 
 # Block LAN access:
 thinnetbird up --block-lan-access
+
+# Manage the client routes (the official `netbird networks`, alias `routes`):
+thinnetbird networks list
+thinnetbird networks select all
+thinnetbird networks deselect tnb-router-lan
 
 # Multiple profiles:
 thinnetbird up --profile work

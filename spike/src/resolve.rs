@@ -320,15 +320,23 @@ mod tests {
     }
 }
 
-/// Connects to a server, trying the addresses of the name.
+/// Connects to a server, trying the addresses of the name, marking the
+/// socket before the connection.
 ///
-/// The first address that answers wins, as the resolver of the system
-/// does.
-pub fn connect(host: &str, port: u16) -> io::Result<std::net::TcpStream> {
+/// The mark has to be set *before* `connect` and not after: the route lookup
+/// of the first packet is what picks the table, so a socket marked once it is
+/// already open keeps the route it chose. A control-plane connection that
+/// reopens while an exit node is installed would otherwise be routed into the
+/// tunnel, which needs the very connection that is being opened.
+pub fn connect_marked(
+    host: &str,
+    port: u16,
+    mark: u32,
+) -> io::Result<std::net::TcpStream> {
     let addrs = resolve(host, port)?;
     let mut last = None;
     for addr in addrs {
-        match std::net::TcpStream::connect(addr) {
+        match tcp_connect(addr, mark) {
             Ok(socket) => return Ok(socket),
             Err(e) => last = Some(e),
         }
@@ -337,4 +345,81 @@ pub fn connect(host: &str, port: u16) -> io::Result<std::net::TcpStream> {
         { eprintln!("the name {} does not resolve", host);
           io::Error::new(io::ErrorKind::NotFound, "name does not resolve") }
     }))
+}
+
+/// Creates a TCP socket, sets its mark and connects it.
+///
+/// `TcpStream::connect` creates and connects the socket in one step, so there
+/// is no place to set `SO_MARK` first: the socket is built by hand here.
+fn tcp_connect(addr: SocketAddr, mark: u32) -> io::Result<std::net::TcpStream> {
+    use std::os::fd::FromRawFd;
+
+    const SO_MARK: libc::c_int = 36;
+
+    // The `sockaddr` of the destination, in the bytes the kernel reads.
+    let (domain, sa): (libc::c_int, Vec<u8>) = match addr {
+        SocketAddr::V4(a) => {
+            let mut sin: libc::sockaddr_in = unsafe { std::mem::zeroed() };
+            sin.sin_family = libc::AF_INET as libc::sa_family_t;
+            sin.sin_port = a.port().to_be();
+            sin.sin_addr.s_addr = u32::from_ne_bytes(a.ip().octets());
+            let bytes = unsafe {
+                std::slice::from_raw_parts(
+                    &sin as *const libc::sockaddr_in as *const u8,
+                    std::mem::size_of::<libc::sockaddr_in>(),
+                )
+            }
+            .to_vec();
+            (libc::AF_INET, bytes)
+        }
+        SocketAddr::V6(a) => {
+            let mut sin6: libc::sockaddr_in6 = unsafe { std::mem::zeroed() };
+            sin6.sin6_family = libc::AF_INET6 as libc::sa_family_t;
+            sin6.sin6_port = a.port().to_be();
+            sin6.sin6_addr = libc::in6_addr {
+                s6_addr: a.ip().octets(),
+            };
+            sin6.sin6_scope_id = a.scope_id();
+            let bytes = unsafe {
+                std::slice::from_raw_parts(
+                    &sin6 as *const libc::sockaddr_in6 as *const u8,
+                    std::mem::size_of::<libc::sockaddr_in6>(),
+                )
+            }
+            .to_vec();
+            (libc::AF_INET6, bytes)
+        }
+    };
+
+    unsafe {
+        let fd = libc::socket(domain, libc::SOCK_STREAM | libc::SOCK_CLOEXEC, 0);
+        if fd < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        if mark != 0 {
+            let rc = libc::setsockopt(
+                fd,
+                libc::SOL_SOCKET,
+                SO_MARK,
+                &mark as *const u32 as *const libc::c_void,
+                std::mem::size_of::<u32>() as libc::socklen_t,
+            );
+            if rc != 0 {
+                let e = io::Error::last_os_error();
+                libc::close(fd);
+                return Err(e);
+            }
+        }
+        let rc = libc::connect(
+            fd,
+            sa.as_ptr() as *const libc::sockaddr,
+            sa.len() as libc::socklen_t,
+        );
+        if rc != 0 {
+            let e = io::Error::last_os_error();
+            libc::close(fd);
+            return Err(e);
+        }
+        Ok(std::net::TcpStream::from_raw_fd(fd))
+    }
 }

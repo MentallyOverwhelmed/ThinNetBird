@@ -78,15 +78,23 @@ impl Tun {
                 libc::fcntl(file.as_raw_fd(), libc::F_SETFL, flags | libc::O_NONBLOCK);
             }
         }
+        let final_name = if actual.is_empty() {
+            name.to_string()
+        } else {
+            actual
+        };
+        if crate::debug::on("WG") {
+            eprintln!(
+                "tun: opened {} as fd={} (requested {})",
+                final_name,
+                file.as_raw_fd(),
+                name
+            );
+        }
         Ok(Tun {
             file,
-            name: if actual.is_empty() {
-                name.to_string()
-            } else {
-                actual
-            },
-        })
-    }
+            name: final_name,
+        })    }
 
     /// Builds a TUN from a file descriptor that the caller already owns.
     ///

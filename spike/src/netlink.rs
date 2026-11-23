@@ -230,22 +230,39 @@ fn open_netlink_proto(proto: libc::c_int) -> io::Result<i32> {
     {
         return Err(io::Error::last_os_error());
     }
-    Ok(fd)
-}
-
-pub fn recv_timeout(fd: i32, buf: &mut [u8], secs: u32) -> io::Result<usize> {
-    let tv = libc::timeval {
-        tv_sec: secs as _, // time_t: 32 bits on 32-bit musl, 64 on musl 1.2+
-        tv_usec: 0,
-    };
+    // The kernel splits a netlink dump into several messages at the socket
+    // receive buffer boundary, so a small buffer turns one device dump (all of
+    // its peers) into many messages.  A bigger buffer keeps the dump whole;
+    // the failure is not fatal, the caller merges the messages either way.
+    let bufsize: libc::c_int = 1 << 20;
     unsafe {
         libc::setsockopt(
             fd,
             libc::SOL_SOCKET,
-            libc::SO_RCVTIMEO,
-            &tv as *const libc::timeval as *const libc::c_void,
-            std::mem::size_of::<libc::timeval>() as libc::socklen_t,
+            libc::SO_RCVBUF,
+            &bufsize as *const libc::c_int as *const libc::c_void,
+            std::mem::size_of::<libc::c_int>() as libc::socklen_t,
         );
+    }
+    Ok(fd)
+}
+
+pub fn recv_timeout(fd: i32, buf: &mut [u8], secs: u32) -> io::Result<usize> {
+    // A bounded wait with `poll`, not `SO_RCVTIMEO`: a `setsockopt` that the
+    // kernel refused would leave `recv` blocking forever on the main loop.
+    let mut pfd = libc::pollfd {
+        fd,
+        events: libc::POLLIN,
+        revents: 0,
+    };
+    let timeout_ms = (secs as i32).saturating_mul(1000);
+    let ready = unsafe { libc::poll(&mut pfd, 1, timeout_ms) };
+    if ready < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    if ready == 0 {
+        // Timed out, reported the way a `SO_RCVTIMEO` expiry is.
+        return Err(io::Error::new(io::ErrorKind::WouldBlock, "recv timed out"));
     }
     let n = unsafe { libc::recv(fd, buf.as_mut_ptr() as *mut libc::c_void, buf.len(), 0) };
     if n < 0 {
@@ -257,7 +274,7 @@ pub fn recv_timeout(fd: i32, buf: &mut [u8], secs: u32) -> io::Result<usize> {
 /// Sends a message and returns the response.
 /// Sends a dump request and returns the payload of every message of the
 /// reply.
-fn send_dump(fd: i32, msg: &[u8], seq: u32) -> io::Result<Vec<Vec<u8>>> {
+fn send_dump(fd: i32, msg: &[u8], _seq: u32) -> io::Result<Vec<Vec<u8>>> {
     let mut addr: libc::sockaddr_nl = unsafe { std::mem::zeroed() };
     addr.nl_family = libc::AF_NETLINK as u16;
     let sent = unsafe {
@@ -289,6 +306,9 @@ fn send_dump(fd: i32, msg: &[u8], seq: u32) -> io::Result<Vec<Vec<u8>>> {
         let mtype = u16::from_ne_bytes([buf[4], buf[5]]);
         if mtype == 2 {
             // NLMSG_ERROR: the errno comes in the first 4 bytes.
+            if n < 20 {
+                break;
+            }
             let errno = i32::from_ne_bytes([buf[16], buf[17], buf[18], buf[19]]);
             if errno != 0 {
                 return Err(io::Error::from_raw_os_error(-errno));
@@ -305,6 +325,160 @@ fn send_dump(fd: i32, msg: &[u8], seq: u32) -> io::Result<Vec<Vec<u8>>> {
         }
     }
     Ok(out)
+}
+
+/// One `RTM_GETROUTE` lookup, as the control plane sees it.
+///
+/// Returns `(ifindex, gateway, preferred source)`; the gateway and the source
+/// are `Some` with the raw address bytes of the family (`4` or `16`).  A field
+/// the route does not carry is `None`, and `Ok(None)` means the lookup found
+/// no route at all (there is no default route, or the destination is
+/// unreachable).
+fn lookup_route(
+    family: u8,
+    dst_len: u8,
+    dst: &[u8],
+    mark: u32,
+) -> io::Result<Option<(u32, Option<Vec<u8>>, Option<Vec<u8>>)>> {
+    const RTM_GETROUTE: u16 = 26;
+    const NLMSG_ERROR: u16 = 2;
+    const RTA_DST: u16 = 1;
+    const RTA_OIF: u16 = 4;
+    const RTA_GATEWAY: u16 = 5;
+    const RTA_PREFSRC: u16 = 7;
+    const RTA_MARK: u16 = 16;
+
+    // rtmsg: family, dst_len, src_len, tos, table, protocol, scope, type (u8
+    // each), then flags (u32).
+    let mut payload = vec![family, dst_len, 0, 0, 0, 0, 0, 0];
+    payload.extend_from_slice(&0u32.to_ne_bytes());
+    payload.extend_from_slice(&nlattr(RTA_DST, dst));
+    payload.extend_from_slice(&nlattr(RTA_MARK, &mark.to_ne_bytes()));
+
+    let fd = Fd(open_netlink_route()?);
+    let seq = next_seq();
+    let mut msg = Vec::with_capacity(16 + payload.len());
+    msg.extend_from_slice(&((16 + payload.len()) as u32).to_ne_bytes());
+    msg.extend_from_slice(&RTM_GETROUTE.to_ne_bytes());
+    msg.extend_from_slice(&NLM_F_REQUEST.to_ne_bytes());
+    msg.extend_from_slice(&seq.to_ne_bytes());
+    msg.extend_from_slice(&0u32.to_ne_bytes());
+    msg.extend_from_slice(&payload);
+
+    let mut addr: libc::sockaddr_nl = unsafe { std::mem::zeroed() };
+    addr.nl_family = libc::AF_NETLINK as u16;
+    let sent = unsafe {
+        libc::sendto(
+            fd.0,
+            msg.as_ptr() as *const libc::c_void,
+            msg.len(),
+            0,
+            &addr as *const libc::sockaddr_nl as *const libc::sockaddr,
+            std::mem::size_of::<libc::sockaddr_nl>() as libc::socklen_t,
+        )
+    };
+    if sent < 0 {
+        return Err(io::Error::last_os_error());
+    }
+
+    let mut buf = vec![0u8; 4096];
+    let n = recv_timeout(fd.0, &mut buf, 2)?;
+    if n < 16 {
+        return Err(io::Error::new(io::ErrorKind::UnexpectedEof, "empty route reply"));
+    }
+    let mtype = u16::from_ne_bytes([buf[4], buf[5]]);
+    if mtype == NLMSG_ERROR {
+        if n < 20 {
+            return Ok(None);
+        }
+        let errno = i32::from_ne_bytes([buf[16], buf[17], buf[18], buf[19]]);
+        if errno == 0 {
+            return Ok(None);
+        }
+        // A destination without a route: the lookup fails with one of these.
+        let e = -errno;
+        if e == libc::ENETUNREACH || e == libc::ESRCH || e == libc::EHOSTUNREACH {
+            return Ok(None);
+        }
+        return Err(io::Error::from_raw_os_error(e));
+    }
+    // The rtmsg header (12 bytes) then the attributes.
+    let mut oif = 0u32;
+    let mut gw: Option<Vec<u8>> = None;
+    let mut src: Option<Vec<u8>> = None;
+    let mut off = 16 + 12;
+    while off + 4 <= n {
+        let alen = u16::from_ne_bytes([buf[off], buf[off + 1]]) as usize;
+        let atype = u16::from_ne_bytes([buf[off + 2], buf[off + 3]]) & 0x3fff;
+        if alen < 4 || off + alen > n {
+            break;
+        }
+        let aval = &buf[off + 4..off + alen];
+        match atype {
+            RTA_OIF if aval.len() >= 4 => {
+                oif = u32::from_ne_bytes([aval[0], aval[1], aval[2], aval[3]]);
+            }
+            RTA_GATEWAY => gw = Some(aval.to_vec()),
+            RTA_PREFSRC => src = Some(aval.to_vec()),
+            _ => {}
+        }
+        off += (alen + 3) & !3;
+    }
+    if oif == 0 {
+        return Ok(None);
+    }
+    Ok(Some((oif, gw, src)))
+}
+
+/// The default next hop of one address family, as the control plane sees it.
+///
+/// Replica of `underlayNextHop` (`networkmonitor/underlay_linux.go`): an
+/// `RTM_GETROUTE` lookup of a probe address that only the default route covers,
+/// carrying the mark of the control plane. The mark skips the routing table of
+/// the tunnel (`not from all fwmark 0x1bd00 lookup 7120`), so an exit node does
+/// not hide the physical default.
+///
+/// Returns `(ifindex, gateway)`; `gateway` is `Some` with the raw address bytes
+/// of the family (`4` or `16`), or `None` for an on-link default. `Ok(None)`
+/// means there is no default route of that family.
+pub fn default_next_hop(
+    family: u8,
+    probe: &[u8],
+    mark: u32,
+) -> io::Result<Option<(u32, Option<Vec<u8>>)>> {
+    Ok(lookup_route(family, 0, probe, mark)?.map(|(oif, gw, _src)| (oif, gw)))
+}
+
+/// The local address the kernel would use to reach `dst`, as the control plane
+/// sees it: the preferred source of the route, resolved with the mark so an
+/// exit node does not hide the physical address (`RTM_GETROUTE` + `RTA_PREFSRC`).
+///
+/// The client records it for every P2P peer, so a change of the underlay can
+/// tell whether the local end of the path is still configured
+/// (`p2pPathLost` of the official client).
+pub fn route_source(dst: std::net::IpAddr, mark: u32) -> io::Result<Option<std::net::IpAddr>> {
+    let (family, len, bytes) = match dst {
+        std::net::IpAddr::V4(a) => (libc::AF_INET as u8, 32, a.octets().to_vec()),
+        std::net::IpAddr::V6(a) => (libc::AF_INET6 as u8, 128, a.octets().to_vec()),
+    };
+    let (_, _, src) = match lookup_route(family, len, &bytes, mark)? {
+        Some(v) => v,
+        None => return Ok(None),
+    };
+    let src = match src {
+        Some(b) => b,
+        None => return Ok(None),
+    };
+    let ip = match src.len() {
+        4 => std::net::IpAddr::V4(std::net::Ipv4Addr::new(src[0], src[1], src[2], src[3])),
+        16 => {
+            let mut a = [0u8; 16];
+            a.copy_from_slice(&src);
+            std::net::IpAddr::V6(std::net::Ipv6Addr::from(a))
+        }
+        _ => return Ok(None),
+    };
+    Ok(Some(ip))
 }
 
 /// Sends a message and waits for the ACK. Returns the kernel errno if any.
@@ -348,13 +522,11 @@ fn send_and_wait(fd: i32, msg: &[u8], seq: u32) -> io::Result<i32> {
 }
 
 // Global sequence to correlate ACKs.
-static mut SEQ: u32 = 1;
+static SEQ: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(1);
 
 pub fn next_seq() -> u32 {
-    unsafe {
-        SEQ += 1;
-        SEQ
-    }
+    SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+        .wrapping_add(1)
 }
 
 /// Builds the genl message: nlh + genlmsghdr{cmd,version,res} + attrs.
@@ -414,7 +586,7 @@ fn wireguard_family_id() -> io::Result<u16> {
     let fd = match open_netlink() {
         Ok(n) => Fd(n),
         Err(e) => {
-            if std::env::var("TNB_DEBUG_NETLINK").is_ok() {
+            if crate::debug::on("NETLINK") {
                 eprintln!("GETFAMILY: open_netlink failed: {}", e);
             }
             return Err(e);
@@ -464,13 +636,13 @@ fn wireguard_family_id() -> io::Result<u16> {
     let n = match recv_timeout(fd.0, &mut rbuf, 2) {
         Ok(n) => n,
         Err(e) => {
-            if std::env::var("TNB_DEBUG_NETLINK").is_ok() {
+            if crate::debug::on("NETLINK") {
                 eprintln!("GETFAMILY: recv failed: {}", e);
             }
             return Err(e);
         }
     };
-    if std::env::var("TNB_DEBUG_NETLINK").is_ok() {
+    if crate::debug::on("NETLINK") {
         eprintln!("GETFAMILY resp {} bytes: {}", n, hex(&rbuf[..n.min(120)]));
     }
     if n < 20 {
@@ -534,7 +706,7 @@ pub fn create_interface(ifname: &str) -> io::Result<u32> {
     msg.extend_from_slice(&0u32.to_ne_bytes());
     msg.extend_from_slice(&payload);
 
-    if std::env::var("TNB_DEBUG_NETLINK").is_ok() {
+    if crate::debug::on("NETLINK") {
         eprintln!("RTM_NEWLINK {} bytes: {}", msg.len(), hex(&msg));
     }
     let mut addr: libc::sockaddr_nl = unsafe { std::mem::zeroed() };
@@ -562,6 +734,12 @@ pub fn create_interface(ifname: &str) -> io::Result<u32> {
     }
     let mtype = u16::from_ne_bytes([rbuf[4], rbuf[5]]);
     if mtype == 2 {
+        if n < 20 {
+            return Err(io::Error::new(
+                io::ErrorKind::UnexpectedEof,
+                "short rtnetlink error response",
+            ));
+        }
         let errno = i32::from_le_bytes([rbuf[16], rbuf[17], rbuf[18], rbuf[19]]);
         if errno != 0 {
             // EEXIST: the interface already exists (client restart). It is
@@ -656,6 +834,11 @@ pub fn device_attrs(layout: Layout, ifname: &str) -> io::Result<Vec<(u16, Vec<u8
     } else {
         genl_message_with(family, 0, seq, &attrs, NLM_F_REQUEST | NLM_F_DUMP)
     };
+    let mut merged: Vec<(u16, Vec<u8>)> = Vec::new();
+    // Whether the device of the message being read is the one asked for. A
+    // message that carries the interface name starts a device; a message
+    // without it continues the current one.
+    let mut ours = false;
     for reply in send_dump(fd.0, &msg, seq)? {
         // The generic netlink replies with a 4 byte header before the
         // attributes.
@@ -667,16 +850,23 @@ pub fn device_attrs(layout: Layout, ifname: &str) -> io::Result<Vec<(u16, Vec<u8
             reply
         };
         let parsed = parse_attrs(&body);
-        // The dump returns every device: pick ours.
-        if parsed.iter().any(|(_, v)| {
-            v.len() == ifname.len() + 1
-                && &v[..ifname.len()] == ifname.as_bytes()
-                && v[ifname.len()] == 0
-        }) {
-            return Ok(parsed);
+        if let Some((_, name)) = parsed.iter().find(|(ty, _)| *ty == layout.ifname) {
+            ours = name.len() == ifname.len() + 1
+                && name.starts_with(ifname.as_bytes())
+                && name[ifname.len()] == 0;
         }
+        if !ours {
+            continue;
+        }
+        // A large device dump is split over several messages, and the kernel
+        // does not repeat the interface name in the continuations, so every
+        // message of the device is merged. Returning only the first would hide
+        // the peers of the other parts, and a peer missing from the dump is
+        // read as "no handshake", which makes the watchdog tear down a live
+        // peer (`peer_handshakes`).
+        merged.extend(parsed);
     }
-    Ok(Vec::new())
+    Ok(merged)
 }
 
 /// Reads the private key of the device (if it has one).
@@ -726,6 +916,46 @@ pub fn device_peers(layout: Layout, ifname: &str) -> io::Result<Vec<Vec<(u16, Ve
     Ok(peers)
 }
 
+/// The last handshake of every peer of the device, in seconds since the
+/// epoch (0 when the peer never handshaked).
+///
+/// The watchdog of the client (`wg_watcher.go` of the official) uses it: a
+/// peer whose handshake does not advance is a peer whose tunnel is dead even
+/// if the ICE negotiation looks finished. The attribute of the handshake is
+/// a `__kernel_timespec` (16 bytes: seconds and nanoseconds) with the number
+/// of the current enumeration, which is also the one that reports the
+/// endpoint as 4; the old out-of-tree module uses another enumeration and
+/// does not report it, so there it is skipped (and the watchdog does not run
+/// for that peer).
+pub fn peer_handshakes(layout: Layout, ifname: &str) -> io::Result<Vec<([u8; 32], i64)>> {
+    const PEER_PUBLIC_KEY: u16 = 1;
+    const PEER_LAST_HANDSHAKE: u16 = 6;
+    // Only the current enumeration is understood.
+    if layout.peer_endpoint != 4 {
+        return Ok(Vec::new());
+    }
+    let mut out = Vec::new();
+    for peer in device_peers(layout, ifname)? {
+        let mut key = None;
+        let mut handshake = 0i64;
+        for (ty, val) in peer {
+            if ty == PEER_PUBLIC_KEY && val.len() >= 32 {
+                let mut k = [0u8; 32];
+                k.copy_from_slice(&val[..32]);
+                key = Some(k);
+            } else if ty == PEER_LAST_HANDSHAKE && val.len() >= 16 {
+                let mut secs = [0u8; 8];
+                secs.copy_from_slice(&val[..8]);
+                handshake = i64::from_ne_bytes(secs);
+            }
+        }
+        if let Some(k) = key {
+            out.push((k, handshake));
+        }
+    }
+    Ok(out)
+}
+
 /// Detects the netlink layout of the kernel module.
 ///
 /// The modules disagree on the attribute numbers and the ones they do not
@@ -745,6 +975,7 @@ pub fn detect_layout(
         )))],
         endpoint: Some(std::net::SocketAddr::from(([10, 99, 99, 99], 51820))),
         keepalive: 25,
+        preshared_key: None,
     };
     for layout in Layout::variants() {
         // The kernel rejects a listen port of zero, so the probe uses the
@@ -800,6 +1031,7 @@ pub fn detect_layout(
                 allowed_ips: Vec::new(),
                 endpoint: None,
                 keepalive: 0,
+                preshared_key: None,
             }],
         );
         return Ok(layout);
@@ -907,6 +1139,9 @@ pub struct Peer {
     pub allowed_ips: Vec<AllowedIp>,
     pub endpoint: Option<SocketAddr>,
     pub keepalive: u16,
+    /// The pre-shared key of the peer (`--preshared-key` or the Rosenpass
+    /// seed). `None` means the peer has none.
+    pub preshared_key: Option<[u8; 32]>,
 }
 
 /// Configures the peers of the interface.
@@ -929,6 +1164,12 @@ pub fn set_peers(layout: Layout, ifname: &str, peers: &[Peer]) -> io::Result<()>
                     layout.peer_keepalive,
                     &p.keepalive.to_le_bytes(),
                 ));
+            }
+            // The pre-shared key of the peer. The kernel module rejects a
+            // peer with a key different from the one of the other end, so a
+            // mismatch shows up as a tunnel that never handshakes.
+            if let Some(psk) = p.preshared_key {
+                one.extend_from_slice(&nlattr(layout.peer_preshared_key, &psk));
             }
             if layout.peer_flags != 0 {
                 // FLAGS: REPLACE_ALLOWEDIPS
@@ -955,6 +1196,50 @@ pub fn set_peers(layout: Layout, ifname: &str, peers: &[Peer]) -> io::Result<()>
             one.extend_from_slice(&nlattr_nested(layout.peer_allowed_ip, &ai));
             peers_attr.extend_from_slice(&nlattr_nested(0, &one));
         }
+        let mut attrs = Vec::new();
+        attrs.extend_from_slice(&nlattr(layout.ifname, &nul_str(ifname)));
+        attrs.extend_from_slice(&nlattr_nested(layout.peers, &peers_attr));
+        let seq = next_seq();
+        let msg = if layout.ynl {
+            ynl_message(NLMSG_WIREGUARD, seq, &attrs)
+        } else {
+            genl_message(family, CMD_SET_DEVICE, seq, &attrs)
+        };
+        match send_and_wait(fd.0, &msg, seq)? {
+            0 => Ok(()),
+            e => Err(io::Error::from_raw_os_error(e)),
+        }
+    })();
+    result
+}
+
+/// Sets only the pre-shared key of one peer, the `SetPresharedKey` of the
+/// official client.
+///
+/// The allowed IPs and the endpoint of the peer are not touched: the message
+/// carries the public key and the key alone. `update_only` skips the write
+/// when the peer is not configured (`WGPEER_F_UPDATE_ONLY`), the way the
+/// userspace configurer does.
+pub fn set_preshared_key(
+    layout: Layout,
+    ifname: &str,
+    public: &[u8; 32],
+    psk: &[u8; 32],
+    update_only: bool,
+) -> io::Result<()> {
+    let family = wireguard_family_id()?;
+    let fd = Fd(open_netlink()?);
+
+    let result = (|| -> io::Result<()> {
+        let mut one = Vec::new();
+        one.extend_from_slice(&nlattr(layout.peer_public_key, public));
+        one.extend_from_slice(&nlattr(layout.peer_preshared_key, psk));
+        // WGPEER_F_UPDATE_ONLY: do not create the peer when it is absent.
+        if update_only && layout.peer_flags != 0 {
+            one.extend_from_slice(&nlattr(layout.peer_flags, &4u32.to_le_bytes()));
+        }
+        let peers_attr = nlattr_nested(0, &one);
+
         let mut attrs = Vec::new();
         attrs.extend_from_slice(&nlattr(layout.ifname, &nul_str(ifname)));
         attrs.extend_from_slice(&nlattr_nested(layout.peers, &peers_attr));
@@ -1035,47 +1320,73 @@ pub fn parse_ip(s: &str) -> Option<IpAddr> {
     s.parse::<IpAddr>().ok()
 }
 
-// Policy rules (FIB rules): the exit node uses an inverted fwmark rule.
+// Policy rules (FIB rules): the routing of the official client uses two of
+// them per address family, and one of them is an inverted fwmark rule.
 // They are sent through netlink directly, because busybox `ip` (alpine,
-// openwrt) cannot express the inverted match (`not fwmark`).
+// openwrt) cannot express the inverted match (`not fwmark`) nor
+// `suppress_prefixlength`.
 const RTM_NEWRULE: u16 = 32;
 const RTM_DELRULE: u16 = 33;
 const FRA_PRIORITY: u16 = 6;
 const FRA_FWMARK: u16 = 10;
+const FRA_SUPPRESS_PREFIXLEN: u16 = 14;
 const FRA_TABLE: u16 = 15;
-const FRA_FWMASK: u16 = 16;
 const FR_ACT_TO_TBL: u8 = 1;
+/// `RTPROT_BOOT`: the protocol the official client puts in the rule header.
+const RTPROT_BOOT: u8 = 3;
 const FIB_RULE_INVERT: u32 = 2;
-/// AF_INET of the rule and the route families.
-const AF_INET_RULE: u8 = 2;
+/// The main table, which fits in the 8-bit field of the rule header.
+pub const RT_TABLE_MAIN: u32 = 254;
+/// Address families of the rules.
+pub const AF_INET_RULE: u8 = 2;
+pub const AF_INET6_RULE: u8 = 10;
+
+/// A policy rule (a FIB rule).
+pub struct Rule {
+    /// `AF_INET_RULE` or `AF_INET6_RULE`.
+    pub family: u8,
+    /// The table the rule looks the route up in.
+    pub table: u32,
+    /// Lower is tried first.
+    pub priority: u32,
+    /// `fwmark <mark>` when set. The official client leaves the mask out, so
+    /// the kernel compares the whole mark.
+    pub fwmark: Option<u32>,
+    /// Suppresses the routes with a prefix shorter than this.
+    pub suppress_prefixlen: Option<u32>,
+    /// Inverts the match (the `not` of the fwmark rule).
+    pub invert: bool,
+}
 
 /// Builds an RTM_NEW/DELRULE message: nlmsghdr + fib_rule_hdr + attributes.
 ///
-/// The action is FR_ACT_TO_TBL (route through the table). The selectors are
-/// empty, so every packet matches: the caller inverts the meaning with
-/// `FIB_RULE_INVERT` to make it "not fwmark <mark>".
-fn rule_message(
-    kind: u16,
-    flags: u16,
-    seq: u32,
-    mark: u32,
-    table: u32,
-    priority: u32,
-    invert: bool,
-) -> Vec<u8> {
+/// The action is FR_ACT_TO_TBL (route through the table). The selectors that
+/// are `None` are left out, so the rule matches every packet.
+fn rule_message(kind: u16, flags: u16, seq: u32, rule: &Rule) -> Vec<u8> {
     // fib_rule_hdr: family, dst_len, src_len, tos, table, res1, res2, action.
+    // The action of a lookup rule is FR_ACT_TO_TBL, which is the same value
+    // as RTN_UNICAST, the type the official client puts there.
     let mut hdr = [0u8; 12];
-    hdr[0] = AF_INET_RULE;
-    hdr[4] = table as u8;
+    hdr[0] = rule.family;
+    // A table above 255 does not fit in the 8-bit field of the header: it
+    // goes in FRA_TABLE. The official client only adds that attribute then.
+    hdr[4] = if rule.table <= 255 { rule.table as u8 } else { 0 };
+    hdr[5] = RTPROT_BOOT;
     hdr[7] = FR_ACT_TO_TBL;
-    let rule_flags = if invert { FIB_RULE_INVERT } else { 0 };
+    let rule_flags = if rule.invert { FIB_RULE_INVERT } else { 0 };
     hdr[8..12].copy_from_slice(&rule_flags.to_ne_bytes());
 
     let mut attrs = Vec::new();
-    attrs.extend_from_slice(&nlattr(FRA_PRIORITY, &priority.to_ne_bytes()));
-    attrs.extend_from_slice(&nlattr(FRA_FWMARK, &mark.to_ne_bytes()));
-    attrs.extend_from_slice(&nlattr(FRA_FWMASK, &u32::MAX.to_ne_bytes()));
-    attrs.extend_from_slice(&nlattr(FRA_TABLE, &table.to_ne_bytes()));
+    attrs.extend_from_slice(&nlattr(FRA_PRIORITY, &rule.priority.to_ne_bytes()));
+    if let Some(mark) = rule.fwmark {
+        attrs.extend_from_slice(&nlattr(FRA_FWMARK, &mark.to_ne_bytes()));
+    }
+    if let Some(suppress) = rule.suppress_prefixlen {
+        attrs.extend_from_slice(&nlattr(FRA_SUPPRESS_PREFIXLEN, &suppress.to_ne_bytes()));
+    }
+    if rule.table > 255 {
+        attrs.extend_from_slice(&nlattr(FRA_TABLE, &rule.table.to_ne_bytes()));
+    }
 
     let len = (16 + hdr.len() + attrs.len()) as u32;
     let mut m = Vec::with_capacity(len as usize);
@@ -1089,41 +1400,30 @@ fn rule_message(
     m
 }
 
-/// Installs the rule of the exit node: every packet that does not carry the
-/// mark looks the route table up (`not fwmark <mark> lookup <table>`).
-pub fn add_policy_rule(mark: u32, table: u32, priority: u32) -> io::Result<()> {
+/// Installs a policy rule. A rule that already exists is not an error: the
+/// routing is re-applied on every start.
+pub fn add_rule(rule: &Rule) -> io::Result<()> {
     let fd = Fd(open_netlink_route()?);
     let seq = next_seq();
     let msg = rule_message(
         RTM_NEWRULE,
         NLM_F_REQUEST | NLM_F_ACK | NLM_F_CREATE | NLM_F_EXCL,
         seq,
-        mark,
-        table,
-        priority,
-        true,
+        rule,
     );
     match send_and_wait(fd.0, &msg, seq) {
-        Ok(0) => Ok(()),
+        Ok(0) | Ok(17) => Ok(()), // 17 = EEXIST
         Ok(e) => Err(io::Error::from_raw_os_error(e)),
         Err(e) => Err(e),
     }
 }
 
-/// Removes the rule of the exit node. A missing rule is not an error: the
-/// cleanup runs even when nothing was installed.
-pub fn del_policy_rule(mark: u32, table: u32, priority: u32) -> io::Result<()> {
+/// Removes a policy rule. A missing rule is not an error: the cleanup runs
+/// even when nothing was installed.
+pub fn del_rule(rule: &Rule) -> io::Result<()> {
     let fd = Fd(open_netlink_route()?);
     let seq = next_seq();
-    let msg = rule_message(
-        RTM_DELRULE,
-        NLM_F_REQUEST | NLM_F_ACK,
-        seq,
-        mark,
-        table,
-        priority,
-        true,
-    );
+    let msg = rule_message(RTM_DELRULE, NLM_F_REQUEST | NLM_F_ACK, seq, rule);
     match send_and_wait(fd.0, &msg, seq) {
         Ok(0) | Ok(2) => Ok(()), // 2 = ENOENT
         Ok(e) => Err(io::Error::from_raw_os_error(e)),

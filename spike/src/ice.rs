@@ -255,9 +255,13 @@ pub fn interface_addresses() -> Vec<(String, IpAddr)> {
             let ifa = &*cur;
             if !ifa.addr.is_null() {
                 let family = (*ifa.addr).sa_family as i32;
-                let name = std::ffi::CStr::from_ptr(ifa.name)
-                    .to_string_lossy()
-                    .into_owned();
+                let name = if ifa.name.is_null() {
+                    String::new()
+                } else {
+                    std::ffi::CStr::from_ptr(ifa.name)
+                        .to_string_lossy()
+                        .into_owned()
+                };
                 if family == libc::AF_INET {
                     let sa = ifa.addr as *const libc::sockaddr_in;
                     let ip = Ipv4Addr::from(u32::from_be((*sa).sin_addr.s_addr));
@@ -300,6 +304,13 @@ pub struct IceSession {
     pub remote_candidates: Vec<Candidate>,
     pub pending: Vec<PendingCheck>,
     pub selected: Option<SocketAddr>,
+    /// When the selected address last answered a check. A peer can be
+    /// reachable at several of its addresses at once, and every answered
+    /// check would otherwise move the tunnel to a different one: measured on
+    /// the client, 372 endpoint changes in 180 s, each one reconfiguring the
+    /// routes of the peer. The selected address keeps the path while it
+    /// answers, like the nominated pair of the official ICE agent.
+    pub selected_at: Option<std::time::Instant>,
     /// Peer reflexive candidates discovered from incoming checks.
     pub reflexive: Vec<Candidate>,
 }
@@ -316,6 +327,7 @@ impl IceSession {
             remote_candidates: Vec::new(),
             pending: Vec::new(),
             selected: None,
+            selected_at: None,
             reflexive: Vec::new(),
         }
     }
@@ -362,6 +374,12 @@ impl IceSession {
         // Use the peer's WireGuard listen port for the check, since NetBird
         // peers only respond to STUN on their WireGuard listen port.
         let check_port = self.peer_wg_port.unwrap_or(c.port);
+        if crate::debug::on("ICE") {
+            eprintln!(
+                "  ice check dest={}:{} cand_port={} peer_wg_port={:?}",
+                c.address, check_port, c.port, self.peer_wg_port
+            );
+        }
         let mut tx_id = [0u8; 12];
         unsafe {
             libc::getrandom(tx_id.as_mut_ptr() as *mut libc::c_void, 12, 0);
@@ -377,7 +395,7 @@ impl IceSession {
             c.priority,
             controlling,
         );
-        if std::env::var("TNB_DEBUG_STUN").is_ok() {
+        if crate::debug::on("STUN") {
             eprintln!(
                 "  check to {}:{} (candidate port {}) ufrag={} pwd={} controlling={} peer_controlling=none mirror={} hex={}",
                 c.address,
@@ -412,6 +430,11 @@ impl IceSession {
     }
 
     /// Handles a response: returns the selected address when a check succeeds.
+    ///
+    /// The path is sticky: once an address answers, another one only replaces
+    /// it after the selected one has been silent for `SELECTED_STALE`. Without
+    /// it every round of checks selected a different reachable address of the
+    /// same peer, and the tunnel endpoint moved with it.
     pub fn on_response(&mut self, msg: &stun::StunMessage) -> Option<SocketAddr> {
         let idx = self
             .pending
@@ -420,7 +443,47 @@ impl IceSession {
         let check = self.pending.remove(idx);
         // The pair works: the remote endpoint is the candidate we checked.
         let addr = check.candidate.socket_addr();
+        let now = std::time::Instant::now();
+        if let Some(selected) = self.selected {
+            if selected == addr {
+                self.selected_at = Some(now);
+                return Some(addr);
+            }
+            // A different address: keep the current path while it answers.
+            if self
+                .selected_at
+                .map(|t| now.saturating_duration_since(t) < SELECTED_STALE)
+                .unwrap_or(false)
+            {
+                return None;
+            }
+        }
         self.selected = Some(addr);
+        self.selected_at = Some(now);
         Some(addr)
     }
+
+    /// How long the selected pair has been silent: the time since the selected
+    /// address last answered a check. `None` when no pair is selected.
+    ///
+    /// It is the `LastReceived` of the pair of the official ICE agent: a pair
+    /// that has not received anything for six seconds is disconnected
+    /// (`iceDisconnectedTimeoutDefault`) and is failed after twelve
+    /// (`disconnected + failed`).
+    pub fn selected_silence(&self, now: std::time::Instant) -> Option<std::time::Duration> {
+        self.selected_at.map(|t| now.saturating_duration_since(t))
+    }
+
+    /// Drops the selected pair, so a peer that answers again nominates from a
+    /// clean state (the `closeAgent` of the official renews the session).
+    pub fn reset_selected(&mut self) {
+        self.selected = None;
+        self.selected_at = None;
+    }
 }
+
+/// How long the selected address may stay silent before another one that
+/// answers may replace it. The checks are sent every two seconds, so this is
+/// three missed rounds: a lost packet does not move the tunnel, a path that is
+/// really gone does.
+const SELECTED_STALE: std::time::Duration = std::time::Duration::from_secs(6);

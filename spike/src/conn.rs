@@ -81,6 +81,9 @@ impl IceRunner {
         set_socket_mark(&socket, crate::firewall::FW_MARK);
         let local_socket_addr = socket.local_addr()?;
         let local_port = local_socket_addr.port();
+        if crate::debug::on("ICE") {
+            eprintln!("  ice: local_port={} wg_port={}", local_port, wg_port);
+        }
         let local_addr = match local_socket_addr.ip() {
             std::net::IpAddr::V4(v4) if v4.is_unspecified() => None,
             std::net::IpAddr::V6(v6) if v6.is_unspecified() => None,
@@ -95,6 +98,18 @@ impl IceRunner {
             loop {
                 match read_socket.recv_from(&mut buf) {
                     Ok((n, from)) => {
+                        if crate::debug::on("ICE") && !from.ip().is_loopback() {
+                            eprintln!("  ice recv {} bytes first=0x{:02x} from {}", n, buf[0], from);
+                        }
+                        if crate::debug::on("ICE")
+                            && n >= 4
+                            && buf[1] == 0
+                            && buf[2] == 0
+                            && buf[3] == 0
+                            && (1..=4).contains(&buf[0])
+                        {
+                            eprintln!("  ice recv WG {} bytes (type {}) from {}", n, buf[0], from);
+                        }
                         if events
                             .send(IceEvent::Datagram(buf[..n].to_vec(), from))
                             .is_err()
@@ -182,8 +197,23 @@ impl IceRunner {
         self.sessions.contains_key(peer)
     }
 
+    /// How long the selected pair of a peer has been silent, if it has one.
+    ///
+    /// `None` when the peer has no session or no pair has been selected yet.
+    pub fn selected_silence(&self, peer: &str, now: Instant) -> Option<Duration> {
+        self.sessions.get(peer).and_then(|s| s.selected_silence(now))
+    }
+
+    /// Drops the selected pair of a peer, so it nominates from a clean state.
+    pub fn reset_selected(&mut self, peer: &str) {
+        if let Some(s) = self.sessions.get_mut(peer) {
+            s.reset_selected();
+        }
+    }
+
     /// Finds the peer whose remote ufrag matches.
-    pub fn peer_by_remote_ufrag(&self, ufrag: &str) -> Option<String> {        self.sessions
+    pub fn peer_by_remote_ufrag(&self, ufrag: &str) -> Option<String> {
+        self.sessions
             .iter()
             .find(|(_, s)| {
                 s.remote_creds
@@ -192,6 +222,26 @@ impl IceRunner {
                     .unwrap_or(false)
             })
             .map(|(k, _)| k.clone())
+    }
+
+    /// The peer a connectivity check belongs to, from its USERNAME.
+    ///
+    /// The USERNAME of a check is the pair of ufrags of the session, but the
+    /// order depends on who wrote it: the official client puts the sender
+    /// first (`sender:receiver`), while others reverse it. The peer is the
+    /// component that is not our own ufrag, never a fixed position — taking
+    /// the second one made us look up our own ufrag, so the source of the
+    /// check was never learned as a peer reflexive candidate.
+    pub fn peer_by_check_username(&self, username: &str) -> Option<String> {
+        let (first, second) = username.split_once(':')?;
+        let remote = if first == self.creds.ufrag {
+            second
+        } else if second == self.creds.ufrag {
+            first
+        } else {
+            return None;
+        };
+        self.peer_by_remote_ufrag(remote)
     }
 
     /// Adds a remote candidate; returns true when it is new.
@@ -252,12 +302,37 @@ impl IceRunner {
             let session = match self.sessions.get_mut(&peer) {
                 Some(s) => s,
                 None => continue,
-            };            let candidates: Vec<Candidate> = session.remote_candidates.clone();
+            };
+            let candidates: Vec<Candidate> = session.remote_candidates.clone();
             for c in candidates {
                 if let Some(msg) = session.build_check(&c) {
                     if let Some(tx_id) = last_transaction_id(&msg) {
                         self.pending.insert(tx_id, (peer.clone(), now));
-                        let _ = self.socket.send_to(&msg, c.socket_addr());
+                        match self.socket.send_to(&msg, c.socket_addr()) {
+                            Ok(n) => {
+                                if crate::debug::on("ICE") {
+                                    eprintln!(
+                                        "  check sent {} bytes to {} (port {})",
+                                        n,
+                                        c.socket_addr(),
+                                        c.port
+                                    );
+                                }
+                            }
+                            Err(e) => {
+                                // A rule of the host may drop the check
+                                // (nft output drop makes sendto return
+                                // EPERM): expected in some benches, so it is
+                                // only printed with the ICE debug on.
+                                if crate::debug::on("ICE") {
+                                    eprintln!(
+                                        "  check send to {} failed: {}",
+                                        c.socket_addr(),
+                                        e
+                                    );
+                                }
+                            }
+                        }
                     }
                 }
             }
@@ -309,7 +384,7 @@ impl IceRunner {
             .clone()
             .unwrap_or_else(|| format!("{}:{}", self.creds.ufrag, remote_ufrag));
         let resp = stun::binding_success(&msg.tx_id, from, &mirror, &self.creds.pwd);
-        if std::env::var("TNB_DEBUG_STUN").is_ok() {
+        if crate::debug::on("STUN") {
             eprintln!(
                 "  answering check: username={} our_pwd={} remote_pwd={} resp={}",
                 username,
@@ -352,7 +427,27 @@ impl IceRunner {
 
     /// Sends a datagram from the ICE socket.
     pub fn send(&self, data: &[u8], to: SocketAddr) -> io::Result<usize> {
-        self.socket.send_to(data, to)
+        if crate::debug::on("ICE")
+            && data.len() >= 4
+            && data[1] == 0
+            && data[2] == 0
+            && data[3] == 0
+            && (1..=4).contains(&data[0])
+        {
+            eprintln!("  ice send WG {} bytes (type {}) to {}", data.len(), data[0], to);
+        }
+        match self.socket.send_to(data, to) {
+            Ok(n) => {
+                if crate::debug::on("ICE") {
+                    eprintln!("  ice send {} bytes to {}", n, to);
+                }
+                Ok(n)
+            }
+            Err(e) => {
+                eprintln!("  ice send {} bytes to {} failed: {}", data.len(), to, e);
+                Err(e)
+            }
+        }
     }
 
     /// Generates a new transaction id.
@@ -374,7 +469,6 @@ impl IceRunner {
 /// The mark tells the routing rules that the traffic does not go through
 /// the tunnel.
 pub fn set_socket_mark(socket: &UdpSocket, mark: u32) {
-    const SO_MARK: libc::c_int = 36;
     set_stream_mark(socket, mark);
 }
 
@@ -391,7 +485,7 @@ pub fn set_stream_mark(socket: &impl std::os::fd::AsRawFd, mark: u32) {
             std::mem::size_of::<u32>() as libc::socklen_t,
         )
     };
-    if rc != 0 && std::env::var("TNB_DEBUG_MARK").is_ok() {
+    if rc != 0 && crate::debug::on("MARK") {
         eprintln!("setsockopt(SO_MARK, {}) failed: errno {}", mark, std::io::Error::last_os_error().raw_os_error().unwrap_or(0));
     }
 }

@@ -293,15 +293,13 @@ impl Command {
                 // descriptors per piped stream for the life of the process --
                 // measured on the router: 30 pipe descriptors after a few
                 // hours, all of them from failed `nft --version` probes.
-                unsafe {
-                    if self.stdout == Stdio::Piped {
-                        libc::close(out_pipe[0]);
-                        libc::close(out_pipe[1]);
-                    }
-                    if self.stderr == Stdio::Piped {
-                        libc::close(err_pipe[0]);
-                        libc::close(err_pipe[1]);
-                    }
+                if self.stdout == Stdio::Piped {
+                    libc::close(out_pipe[0]);
+                    libc::close(out_pipe[1]);
+                }
+                if self.stderr == Stdio::Piped {
+                    libc::close(err_pipe[0]);
+                    libc::close(err_pipe[1]);
                 }
                 return Err(std::io::Error::from_raw_os_error(rc));
             }

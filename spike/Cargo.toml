@@ -21,6 +21,12 @@ salsa20 = { version = "0.10.2", default-features = false, features = ["std"] }
 generic-array = "0.14"
 typenum = "1.17"
 libc = "0.2"
+# The post-quantum exchange of Rosenpass: the static KEM is the Classic
+# McEliece 460896 of the `cunicu/circl` fork (vendored and adapted to the
+# 188-byte round-3 ciphertext), the ephemeral KEM is Kyber-512.
+classic-mceliece-rust = { path = "vendor/classic-mceliece-rust", features = ["mceliece460896"] }
+pqc_kyber = { version = "0.7", default-features = false, features = ["std", "kyber512"] }
+rand_core = { version = "0.6", default-features = false }
 
 [build-dependencies]
 prost-build = "0.13"

@@ -49,8 +49,42 @@ pub struct Peer {
     pub last_used: Instant,
     /// Whether the peer has to be kept awake.
     pub keepalive: bool,
+    /// The pre-shared key of the peer: the account key of `--preshared-key`
+    /// or the Rosenpass seed. All zeros when the peer has none, which is
+    /// what the handshake used before the key existed.
+    pub preshared_key: [u8; 32],
     /// The index of the message of this side.
     pub index: u32,
+}
+
+/// Whether a prefix contains an address.
+///
+/// The same comparison the kernel uses to give a peer the traffic of the
+/// addresses and the networks it owns (`allowedips`).
+fn prefix_contains(
+    ip: &std::net::IpAddr,
+    prefix: u8,
+    addr: &std::net::IpAddr,
+) -> bool {
+    match (ip, addr) {
+        (std::net::IpAddr::V4(a), std::net::IpAddr::V4(b)) => {
+            let mask = if prefix == 0 {
+                0
+            } else {
+                u32::MAX << (32 - prefix)
+            };
+            u32::from(*a) & mask == u32::from(*b) & mask
+        }
+        (std::net::IpAddr::V6(a), std::net::IpAddr::V6(b)) => {
+            let mask = if prefix == 0 {
+                0
+            } else {
+                u128::MAX << (128 - prefix)
+            };
+            u128::from(*a) & mask == u128::from(*b) & mask
+        }
+        _ => false,
+    }
 }
 
 impl Peer {
@@ -70,6 +104,7 @@ impl Peer {
             last_handshake: None,
             last_used: Instant::now(),
             keepalive: false,
+            preshared_key: [0u8; 32],
             index: 0,
         }
     }
@@ -82,25 +117,9 @@ impl Peer {
 
     /// The addresses the peer may use as the source.
     pub fn allows(&self, addr: &std::net::IpAddr) -> bool {
-        self.allowed_ips.iter().any(|(ip, prefix)| match (ip, addr) {
-            (std::net::IpAddr::V4(a), std::net::IpAddr::V4(b)) => {
-                let mask = if *prefix == 0 {
-                    0
-                } else {
-                    u32::MAX << (32 - *prefix)
-                };
-                u32::from(*a) & mask == u32::from(*b) & mask
-            }
-            (std::net::IpAddr::V6(a), std::net::IpAddr::V6(b)) => {
-                let mask = if *prefix == 0 {
-                    0
-                } else {
-                    u128::MAX << (128 - *prefix)
-                };
-                u128::from(*a) & mask == u128::from(*b) & mask
-            }
-            _ => false,
-        })
+        self.allowed_ips
+            .iter()
+            .any(|(ip, prefix)| prefix_contains(ip, *prefix, addr))
     }
 
     /// Whether the message that arrives is new.
@@ -187,13 +206,31 @@ impl Device {
     }
 
     /// The peer that may use the address as the source.
+    ///
+    /// A peer owns a set of prefixes, and more than one peer can own a prefix
+    /// that contains the address. The peer with the *longest* prefix that
+    /// contains it wins, exactly as the trie of the kernel decides it: an exit
+    /// node that routes `0.0.0.0/0` must not shadow the `192.168.0.0/16` of a
+    /// router for the addresses the router owns. Taking the first peer that
+    /// matched sent the traffic of the routed networks to the exit node.
     pub fn peer_by_address(&self, addr: &std::net::IpAddr) -> Option<&Peer> {
-        self.peers.values().find(|p| p.allows(addr))
+        let mut best: Option<(&Peer, u8)> = None;
+        for p in self.peers.values() {
+            for (ip, prefix) in &p.allowed_ips {
+                if prefix_contains(ip, *prefix, addr)
+                    && best.map(|(_, b)| *prefix > b).unwrap_or(true)
+                {
+                    best = Some((p, *prefix));
+                }
+            }
+        }
+        best.map(|(p, _)| p)
     }
 
     /// The peer that may use the address as the source, with its key.
     pub fn peer_by_address_mut(&mut self, addr: &std::net::IpAddr) -> Option<&mut Peer> {
-        self.peers.values_mut().find(|p| p.allows(addr))
+        let key = self.peer_by_address(addr).map(|p| p.public)?;
+        self.peers.get_mut(&key)
     }
 
     /// Builds the initiation with a fixed ephemeral key, for the tests.
@@ -215,6 +252,14 @@ impl Device {
         // The secret of the static keys, the one of the two sides.
         let static_static = noise::shared_secret(&self.private, peer_key)?;
         let peer_public = self.peers.get(peer_key).map(|p| p.public).unwrap_or(*peer_key);
+        if crate::debug::on("WG") {
+            eprintln!(
+                "  wg create_initiation self={} peer={} known={}",
+                crate::nacl::base64_encode(&self.public),
+                crate::nacl::base64_encode(&peer_public),
+                self.peers.contains_key(peer_key)
+            );
+        }
         let index = match self.index_test.take() {
             Some(i) => i,
             None => self.new_index(),
@@ -229,7 +274,7 @@ impl Device {
         hs.local_ephemeral = ephemeral_private;
         hs.local_index = index;
         hs.mix_hash(&peer_public);
-        let key = hs.mix_key(&ephemeral_public);
+        hs.mix_key(&ephemeral_public);
         hs.mix_hash(&ephemeral_public);
 
         // The static key of this side, encrypted.
@@ -274,7 +319,16 @@ impl Device {
     /// It returns the public key of the peer and the message of the
     /// response, ready to be sent.
     pub fn consume_initiation(&mut self, msg: &[u8]) -> Option<([u8; 32], Vec<u8>)> {
+        if crate::debug::on("WG") {
+            eprintln!(
+                "  wg consume_initiation self={}",
+                crate::nacl::base64_encode(&self.public)
+            );
+        }
         if msg.len() != INITIATION_SIZE {
+            if crate::debug::on("WG") {
+                eprintln!("  wg consume_initiation: bad length {}", msg.len());
+            }
             return None;
         }
         let mut ephemeral_public = [0u8; 32];
@@ -294,16 +348,29 @@ impl Device {
         hash = noise::blake2s(&buf);
 
         // The key of the chain and the key of the cipher.
-        let (mut chain_key, key) = noise::kdf2(&noise::initial_chain_key(), &ephemeral_public);
+        let (mut chain_key, _key) = noise::kdf2(&noise::initial_chain_key(), &ephemeral_public);
 
         // The static key of the peer, decrypted.
-        let ss = noise::shared_secret(&self.private, &ephemeral_public)?;
+        let ss = match noise::shared_secret(&self.private, &ephemeral_public) {
+            Some(s) => s,
+            None => {
+                if crate::debug::on("WG") {
+                    eprintln!("  wg consume_initiation: invalid ephemeral public");
+                }
+                return None;
+            }
+        };
         let (chain_key2, enc_key) = noise::kdf2(&chain_key, &ss);
         chain_key = chain_key2;
         let mut peer_public = [0u8; 32];
         match noise::open(&enc_key, &hash, static_enc) {
             Some(v) => peer_public.copy_from_slice(&v),
-            None => return None,
+            None => {
+                if crate::debug::on("WG") {
+                    eprintln!("  wg consume_initiation: static key does not open");
+                }
+                return None;
+            }
         }
 
         buf.clear();
@@ -312,10 +379,21 @@ impl Device {
         hash = noise::blake2s(&buf);
 
         // The static keys of the two sides.
-        let static_static = noise::shared_secret(&self.private, &peer_public)?;
+        let static_static = match noise::shared_secret(&self.private, &peer_public) {
+            Some(s) => s,
+            None => {
+                if crate::debug::on("WG") {
+                    eprintln!("  wg consume_initiation: invalid peer static key");
+                }
+                return None;
+            }
+        };
         let (chain_key2, enc_key) = noise::kdf2(&chain_key, &static_static);
         chain_key = chain_key2;
         if noise::open(&enc_key, &hash, &msg[88..116]).is_none() {
+            if crate::debug::on("WG") {
+                eprintln!("  wg consume_initiation: timestamp does not open");
+            }
             return None;
         }
         buf.clear();
@@ -332,7 +410,10 @@ impl Device {
             Some(k) => k,
             None => random_key(),
         };
-        let ephemeral_public = noise::public_key(&ephemeral_private);
+        // The ephemeral key of this side. The one of the peer is the outer
+        // `ephemeral_public`, read from the initiation: it is the one that
+        // goes into the shared secret of the two ephemeral keys.
+        let local_ephemeral_public = noise::public_key(&ephemeral_private);
 
         let mut hs = noise::Handshake::default();
         hs.hash = hash;
@@ -341,17 +422,22 @@ impl Device {
         hs.local_index = index;
         hs.remote_index = u32::from_le_bytes([msg[4], msg[5], msg[6], msg[7]]);
         hs.remote_ephemeral = ephemeral_public;
-        hs.mix_hash(&ephemeral_public);
-        let _ = hs.mix_key(&ephemeral_public);
+        hs.mix_hash(&local_ephemeral_public);
+        let _ = hs.mix_key(&local_ephemeral_public);
 
         let ss = noise::shared_secret(&ephemeral_private, &hs.remote_ephemeral)?;
         let _ = hs.mix_key(&ss);
         let ss = noise::shared_secret(&ephemeral_private, &peer_public)?;
         let _ = hs.mix_key(&ss);
 
-        // No pre-shared key: Rosenpass is not supported. The handshake
-        // uses an empty key, which is the same in both ends.
-        let psk = [0u8; 32];
+        // The pre-shared key of the peer, mixed into the response. It is
+        // all zeros when the peer has none, and the handshake mixes the
+        // same empty key in both ends, so a keyless peer still negotiates.
+        let psk = self
+            .peers
+            .get(&peer_public)
+            .map(|p| p.preshared_key)
+            .unwrap_or([0u8; 32]);
         let (chain_key, tau, key) = noise::kdf3(&hs.chain_key, &psk);
         hs.chain_key = chain_key;
         hs.mix_hash(&tau);
@@ -364,7 +450,7 @@ impl Device {
         response.extend_from_slice(&MESSAGE_RESPONSE.to_le_bytes());
         response.extend_from_slice(&index.to_le_bytes());
         response.extend_from_slice(&hs.remote_index.to_le_bytes());
-        response.extend_from_slice(&ephemeral_public);
+        response.extend_from_slice(&local_ephemeral_public);
         response.extend_from_slice(&empty);
         let mac1 = noise::blake2s128(&self.mac1_key, &response);
         response.extend_from_slice(&mac1);
@@ -401,6 +487,7 @@ impl Device {
             .map(|(k, _)| k)?;
         let peer = self.peers.get_mut(&key)?;
         let hs = peer.handshake.clone();
+        let psk = peer.preshared_key;
 
         let mut hash = hs.hash;
         let mut chain_key = hs.chain_key;
@@ -416,8 +503,9 @@ impl Device {
         let ss2 = noise::shared_secret(&self.private, &ephemeral_public)?;
         chain_key = mix_chain(&chain_key, &ss2);
 
-        // The key of the pre-shared key, which is empty.
-        let (chain_key2, tau, enc_key) = noise::kdf3(&chain_key, &[0u8; 32]);
+        // The key of the pre-shared key of the peer, which is all zeros when
+        // the peer has none.
+        let (chain_key2, tau, enc_key) = noise::kdf3(&chain_key, &psk);
         chain_key = chain_key2;
         let mut hash2 = hash;
         buf.clear();
@@ -609,7 +697,7 @@ c098fbea7437c40bd5978b15a79419a4d6e0ee94e6eec277bfecec0000000000000000\
 
         eprintln!("r-len {}", message.len());
         let mut device = Device::new(our_priv);
-        if std::env::var("TNB_DEBUG_WG").is_ok() {
+        if crate::debug::on("WG") {
             let mut eph = [0u8; 32];
             eph.copy_from_slice(&message[8..40]);
             let mut h1 = noise::blake2s(&{
@@ -643,6 +731,61 @@ c098fbea7437c40bd5978b15a79419a4d6e0ee94e6eec277bfecec0000000000000000\
             .expect("the initiation of the reference is understood");
         assert_eq!(peer, peer_pub);
         assert_eq!(response.len(), 92);
+    }
+
+    /// Runs a whole handshake between two devices with the given pre-shared
+    /// keys and reports whether the initiator finished it.
+    fn handshake(psk_a: [u8; 32], psk_b: [u8; 32]) -> bool {
+        let mut a_priv = [0u8; 32];
+        for (i, b) in a_priv.iter_mut().enumerate() {
+            *b = (i + 1) as u8;
+        }
+        let mut b_priv = [0u8; 32];
+        for (i, b) in b_priv.iter_mut().enumerate() {
+            *b = (100 + i) as u8;
+        }
+        let a_pub = noise::public_key(&a_priv);
+        let b_pub = noise::public_key(&b_priv);
+
+        let mut a = Device::new(a_priv);
+        let mut b = Device::new(b_priv);
+        a.add_peer(b_pub).preshared_key = psk_a;
+        b.add_peer(a_pub).preshared_key = psk_b;
+
+        let initiation = match a.create_initiation(&b_pub) {
+            Some(m) => m,
+            None => return false,
+        };
+        let (from, response) = match b.consume_initiation(&initiation) {
+            Some(v) => v,
+            None => return false,
+        };
+        if from != a_pub {
+            return false;
+        }
+        // The response carries the index of the initiation of this side.
+        let receiver = u32::from_le_bytes([response[8], response[9], response[10], response[11]]);
+        a.consume_response(&response, receiver).is_some()
+    }
+
+    /// Two peers with the same pre-shared key finish the handshake.
+    #[test]
+    fn handshake_with_the_same_preshared_key_works() {
+        let psk = [9u8; 32];
+        assert!(handshake(psk, psk));
+    }
+
+    /// Two peers with different pre-shared keys never agree on the session:
+    /// the response does not open.
+    #[test]
+    fn handshake_with_a_different_preshared_key_fails() {
+        assert!(!handshake([1u8; 32], [2u8; 32]));
+    }
+
+    /// A peer without a key is the same as two peers with an empty one.
+    #[test]
+    fn handshake_with_no_preshared_key_works() {
+        assert!(handshake([0u8; 32], [0u8; 32]));
     }
 }
 

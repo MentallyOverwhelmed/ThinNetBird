@@ -72,13 +72,14 @@ impl TlsStream {
 
     /// Connects to a server, with the choice of verifying the certificate.
     pub fn connect_with(host: &str, port: u16, alpn: &str, verify: bool) -> io::Result<TlsStream> {
-        let socket = crate::resolve::connect(host, port)?;
-        // The traffic of the client does not go through the exit node: it
-        // carries the mark, so the rule of the exit node skips it.
-        crate::conn::set_stream_mark(&socket, crate::firewall::FW_MARK);
+        // The traffic of the client does not go through the exit node: the
+        // mark goes on the socket *before* it connects, so the route lookup of
+        // the first packet skips the rule of the exit node.
+        let socket =
+            crate::resolve::connect_marked(host, port, crate::firewall::FW_MARK)?;
         let raw = socket.into_raw_fd();
 
-        let mut state: *mut core::ffi::c_void = unsafe { ffi::tnb_tls_new() };
+        let state: *mut core::ffi::c_void = unsafe { ffi::tnb_tls_new() };
         if state.is_null() {
             unsafe {
                 libc::close(raw);
@@ -103,7 +104,7 @@ impl TlsStream {
                     added += 1;
                 }
             }
-            if std::env::var("TNB_DEBUG_TLS").is_ok() {
+            if crate::debug::on("TLS") {
                 eprintln!("tls: {} roots, {} added", roots.len(), added);
             }
         }

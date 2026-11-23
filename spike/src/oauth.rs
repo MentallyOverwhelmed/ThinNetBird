@@ -75,9 +75,6 @@ pub fn device_flow(mgmt: &mut crate::mgmt::MgmtClient) -> Result<String, String>
     let verification_uri_complete = json_str(&resp, "verification_uri_complete");
     let verification_uri = json_str(&resp, "verification_uri")
         .ok_or("no verification_uri")?;
-    let url = verification_uri_complete.clone().unwrap_or_else(|| {
-        format!("{}?user_code={}", verification_uri, user_code)
-    });
     let interval: u64 = json_str(&resp, "interval")
         .and_then(|s| s.parse().ok())
         .unwrap_or(5);
