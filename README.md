@@ -6,7 +6,7 @@ ThinNetBird speaks the same protocol as the official NetBird client and joins
 real NetBird networks, but it is built to fit where the official client cannot:
 OpenWrt routers, handhelds, containers pinned in a few MiB of RAM, and read-only
 `squashfs` images. The official client (Go, userspace WireGuard) is **41 MB**;
-ThinNetBird is a static binary of a few hundred kilobytes on the same platform.
+ThinNetBird is a static binary under a megabyte on the same platform.
 
 [![build](https://github.com/MentallyOverwhelmed/ThinNetBird/actions/workflows/build.yml/badge.svg)](https://github.com/MentallyOverwhelmed/ThinNetBird/actions/workflows/build.yml)
 [![license: BSD-3-Clause](https://img.shields.io/badge/license-BSD--3--Clause-blue.svg)](LICENSE)
@@ -146,15 +146,27 @@ Exit nodes are mutually exclusive, exactly as in the official client.
 
 ## Sizes
 
-Current static `musl`, stripped `x86_64` build:
+Every archive is one static, stripped `musl` binary; the unwind tables are
+removed as well, because `panic=abort` never uses them. Current build:
 
-| Build | Bytes | KiB |
+| Target | Bytes | KiB |
 |---|---:|---:|
-| `x86_64`, with the Rosenpass exchange | 825 528 | 806 |
-| `x86_64`, without Rosenpass | 751 448 | 734 |
+| `x86_64` | 766 656 | 748.7 |
+| `i686` | 727 424 | 710.4 |
+| `aarch64` | 658 848 | 643.4 |
+| `armv7` (hardfloat) | 802 564 | 783.8 |
+| `armv6` (softfloat) | 808 880 | 789.9 |
+| `mips` (BE) | 1 073 264 | 1 048.1 |
+| `mipsel` (LE) | 1 073 488 | 1 048.3 |
 
-That is roughly **50× smaller** than the 41 MB official client. The size pass
-that predates Rosenpass brought five of the seven build targets under 512 KiB:
+The Rosenpass exchange is always compiled in, so there is no smaller build
+without it. On `x86_64` the binary is over **50× smaller** than the 41 MB
+official client. CI fails a target whose binary goes over 1 MiB, or over
+1.1 MiB for the two `mips` ones.
+
+A size pass that predates Rosenpass brought five of the seven targets under
+512 KiB; returning the current tree there is open work that does not affect
+protocol or feature parity:
 
 | Target | Bytes | KiB | Under 512 KiB? |
 |---|---:|---:|---|
@@ -166,9 +178,6 @@ that predates Rosenpass brought five of the seven build targets under 512 KiB:
 | `mips` (BE) | 665 216 | 649.6 | no |
 | `mipsel` (LE) | 666 256 | 650.6 | no |
 
-Bringing the current tree back under 512 KiB is an open size pass; it does not
-affect protocol or feature parity.
-
 ## Not supported
 
 - **Expose with a public URL** — needs a management API that is not in the
@@ -178,21 +187,24 @@ affect protocol or feature parity.
 
 ## Building
 
-Needs `nightly` Rust with the `rust-src` component and a `musl` toolchain (or
-`zig`). One target:
-
-```bash
-rustup +nightly target add x86_64-unknown-linux-musl
-cargo +nightly build --release -Z build-std=std,panic_abort \
-    --target x86_64-unknown-linux-musl
-```
-
-Every target (`aarch64`, `i686`, `armv7`, `armv6`, `mips`, `mipsel`) with the
-same script the CI uses:
+Needs `nightly` Rust with the `rust-src` component, `zig` (the C compiler and
+the linker, and it ships the `musl` for the targets rustup does not), a protobuf
+compiler, and `curl` plus `python3` for the one-time fetch of the TLS stack.
+Every target — `x86_64`, `i686`, `aarch64`, `armv7`, `armv6`, `mips` and
+`mipsel` — is cross-compiled with the same script the CI uses; it also fails
+when a binary goes over the size gate of its architecture:
 
 ```bash
 ./scripts/build-matrix.sh
 ```
+
+One target:
+
+```bash
+./scripts/build-matrix.sh aarch64-unknown-linux-musl
+```
+
+The binaries land in `dist/<target>/thinnetbird`.
 
 ## Troubleshooting
 
