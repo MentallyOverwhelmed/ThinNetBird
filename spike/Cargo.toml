@@ -4,7 +4,7 @@ cargo-features = ["panic-immediate-abort"]
 
 [package]
 name = "thinnetbird-spike"
-version = "0.5.0"
+version = "0.37.0"
 edition = "2021"
 publish = false
 

@@ -522,7 +522,7 @@ dependencies = [
 
 [[package]]
 name = "thinnetbird-spike"
-version = "0.5.0"
+version = "0.37.0"
 dependencies = [
  "chacha20",
  "chacha20poly1305",
