@@ -1,0 +1,54 @@
+ThinNetBird
+===========
+
+ThinNetBird is an independent, from-scratch reimplementation of the NetBird
+client, written in Rust. It implements the client side of the NetBird
+protocol so that it can talk to NetBird management, signal and relay servers.
+
+It is not a fork: no NetBird source code is copied or linked, and it contains
+nothing from the NetBird server components.
+
+
+Upstream project
+----------------
+
+NetBird
+  https://github.com/netbirdio/netbird
+  Copyright (c) 2022 NetBird GmbH & AUTHORS
+
+  The NetBird repository is licensed under the BSD 3-Clause License, except
+  for the management/, signal/ and relay/ directories, which are licensed
+  under the GNU AGPLv3 from v0.53.0.
+
+  ThinNetBird follows the behaviour of the official BSD-3-Clause client and
+  uses it as a reference to reach protocol and output parity. It does not
+  copy or consult the AGPL-3.0-licensed server directories (management/,
+  signal/, relay/); those are re-implemented from the public protocol only.
+
+  NetBird is a trademark of NetBird GmbH.
+
+
+Third-party components
+----------------------
+
+classic-mceliece-rust (vendored under spike/vendor/classic-mceliece-rust and
+adapted to the round-3 ciphertext used by the Rosenpass fork)
+  https://github.com/Colfenor/classic-mceliece-rust
+  Copyright (C) 2022 Bernhard Berg, Lukas Prokop, Daniel Kales, Linus Färnstrand
+  MIT License. The full text is kept at
+  spike/vendor/classic-mceliece-rust/LICENSE.txt.
+
+pqc_kyber (the Kyber-512 ephemeral KEM of the Rosenpass exchange)
+  Apache-2.0 / MIT.
+
+mbed TLS 3.6 (statically linked TLS stack)
+  https://github.com/Mbed-TLS/mbedtls
+  Apache-2.0.
+
+prost / prost-build (protobuf)
+  Apache-2.0.
+
+Other Rust crates
+  See spike/Cargo.toml; every crate keeps its own license.
+
+WireGuard is a registered trademark of Jason A. Donenfeld.
