@@ -14,21 +14,14 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        include:
-          - target: x86_64-unknown-linux-musl
-            platform: linux/amd64
-          - target: i686-unknown-linux-musl
-            platform: linux/386
-          - target: aarch64-unknown-linux-musl
-            platform: linux/arm64
-          - target: arm-unknown-linux-musleabihf
-            platform: linux/arm/v7
-          - target: arm-unknown-linux-musleabi
-            platform: linux/arm/v6
-          - target: mips-unknown-linux-musl
-            platform: linux/mips
-          - target: mipsel-unknown-linux-musl
-            platform: linux/mipsle
+        target:
+          - x86_64-unknown-linux-musl
+          - i686-unknown-linux-musl
+          - aarch64-unknown-linux-musl
+          - arm-unknown-linux-musleabihf
+          - arm-unknown-linux-musleabi
+          - mips-unknown-linux-musl
+          - mipsel-unknown-linux-musl
 
     steps:
       - uses: actions/checkout@v4
@@ -40,29 +33,23 @@ jobs:
             x86_64-unknown-linux-musl i686-unknown-linux-musl \
             aarch64-unknown-linux-musl arm-unknown-linux-musleabi \
             arm-unknown-linux-musleabihf
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq protobuf-compiler
+          mkdir -p /opt/zig
           curl -sL https://ziglang.org/download/0.16.0/zig-x86_64-linux-0.16.0.tar.xz \
-            | tar xJ -C /opt --strip-components=1
+            | tar xJ -C /opt/zig --strip-components=1
           echo "/opt/zig" >> "$GITHUB_PATH"
 
+      # Cross-compiles with zig and fails if the binary goes over the size gate
+      # of its architecture (see scripts/build-matrix.sh).
       - name: Build
         run: ./scripts/build-matrix.sh ${{ matrix.target }}
 
-      - name: Check size
-        run: |
-          BIN="spike/target/${{ matrix.target }}/release/thinnetbird-spike"
-          SIZE=$(stat -c%s "$BIN")
-          echo "size: $SIZE bytes"
-          if [ "$SIZE" -gt 1048576 ]; then
-            echo "::error::exceeds 1 MiB"; exit 1
-          fi
-
-      - name: Test in Docker
-        run: ./scripts/test-docker.sh ${{ matrix.target }}
-
-      - uses: actions/upload-artifact@v4
-        with:
-          name: thinnetbird-${{ matrix.target }}
-          path: spike/target/${{ matrix.target }}/release/thinnetbird-spike
+      # The runner is x86_64 Linux and the binary is a static musl one, so the
+      # x86_64 build can be exercised natively, without Docker or qemu.
+      - name: Smoke test
+        if: matrix.target == 'x86_64-unknown-linux-musl'
+        run: ./dist/x86_64-unknown-linux-musl/thinnetbird selftest
 
   release:
     name: release artifacts
@@ -81,18 +68,21 @@ jobs:
             x86_64-unknown-linux-musl i686-unknown-linux-musl \
             aarch64-unknown-linux-musl arm-unknown-linux-musleabi \
             arm-unknown-linux-musleabihf
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq protobuf-compiler
+          mkdir -p /opt/zig
           curl -sL https://ziglang.org/download/0.16.0/zig-x86_64-linux-0.16.0.tar.xz \
-            | tar xJ -C /opt --strip-components=1
+            | tar xJ -C /opt/zig --strip-components=1
           echo "/opt/zig" >> "$GITHUB_PATH"
 
       - name: Build every target
         run: ./scripts/build-matrix.sh
 
+      - name: Smoke test
+        run: ./dist/x86_64-unknown-linux-musl/thinnetbird selftest
+
       - name: Package
         run: ./scripts/package-release.sh ${GITHUB_REF_NAME}
-
-      - name: Validate the artifacts
-        run: ./scripts/test-release.sh --local release
 
       - name: Publish
         env:

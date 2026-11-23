@@ -38,21 +38,10 @@ TARGETS=(
     "i386|linux/386|native"
     "arm64|linux/arm64|native"
     "armv7|linux/arm/v7|native"
-    "armv6|linux/arm/v6|qemu"
-    "mips|linux/mips|qemu"
-    "mipsel|linux/mipsle|qemu"
+    "armv6|linux/arm/v6|binfmt"
+    "mips|linux/mips|binfmt"
+    "mipsel|linux/mipsle|binfmt"
 )
-
-qemu_for() {
-    case "$1" in
-        mips) echo qemu-mips-static ;;
-        mipsel) echo qemu-mipsel-static ;;
-        i386) echo qemu-i386-static ;;
-        arm64) echo qemu-aarch64-static ;;
-        armv6 | armv7) echo qemu-arm-static ;;
-        *) echo qemu-x86_64-static ;;
-    esac
-}
 
 ok=0
 fail=0
@@ -75,16 +64,13 @@ for row in "${TARGETS[@]}"; do
             "$IMAGE" /tnb selftest 2>&1)
         rc=$?
     else
-        qemu=$(qemu_for "$desc")
-        qpath="/usr/lib/qemu/$qemu"
-        [ -f "$qpath" ] || qpath=$(command -v "$qemu" 2>/dev/null)
-        if [ ! -f "$qpath" ]; then
-            printf '  %-10s MISSING %s\n' "$desc" "$qemu"
-            fail=$((fail + 1))
-            continue
-        fi
-        out=$($DOCKER_CMD run --rm -v "$bin:/tnb:ro" -v "$qpath:/qemu:ro" \
-            "$IMAGE" /qemu /tnb selftest 2>&1)
+        # No multi-arch image of this target on Docker Hub (mips, mipsel,
+        # armv6): the amd64 image runs the binary with the binfmt_misc handler
+        # that docker/setup-qemu-action registered. The kernel keeps the
+        # interpreter of the handler (the fix-binary flag), so no qemu binary
+        # has to be mounted into the container.
+        out=$($DOCKER_CMD run --rm -v "$bin:/tnb:ro" \
+            "$IMAGE" /tnb selftest 2>&1)
         rc=$?
     fi
 
