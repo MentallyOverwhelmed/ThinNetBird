@@ -79,7 +79,7 @@ export PATH=/bin:/sbin:/usr/bin:/usr/sbin
 /bin/busybox mount -t proc proc /proc
 /bin/busybox mount -t sysfs sys /sys
 /bin/busybox mount -t devtmpfs dev /dev 2>/dev/null || true
-# Los modulos de la red, que estan en el initramfs de Alpine.
+# Network modules, which are in the Alpine initramfs.
 /bin/busybox modprobe e1000 2>/dev/null
 /bin/busybox modprobe virtio_net 2>/dev/null
 /bin/busybox modprobe virtio_pci 2>/dev/null
@@ -91,19 +91,19 @@ ip link set eth0 up 2>/dev/null
 route add default gw 10.0.2.2 2>/dev/null
 ip route add default via 10.0.2.2 dev eth0 2>/dev/null
 echo "nameserver 10.0.2.3" > /etc/resolv.conf
-echo "=== la maquina virtual de ThinNetBird ==="
+echo "=== the ThinNetBird virtual machine ==="
 uname -a
-echo "--- el self test:"
+echo "--- the self test:"
 /tnb selftest
-echo "--- el codigo de salida: $?"
+echo "--- exit code: $?"
 if [ -f /tnb-key ]; then
-  echo "--- la resolucion del servidor:"
+  echo "--- server resolution:"
   /tnb resolve ${NB_MANAGEMENT_URL:-api.netbird.io}
-  echo "--- la conexion con el servidor:"
+  echo "--- server connection:"
   NB_SETUP_KEY="$(cat /tnb-key)" NB_CONFIG=/state/state.json TNB_SYNC=1 /tnb -m ${NB_MANAGEMENT_URL:-api.netbird.io} up 2>&1 | head -20
-  echo "--- el codigo de salida: $?"
+  echo "--- exit code: $?"
 fi
-echo "=== fin de la prueba ==="
+echo "=== end of test ==="
 /bin/busybox sleep 1
 /bin/busybox poweroff -f
 INIT
@@ -121,7 +121,7 @@ run_one() {
   local dir="$VM/$target"
 
   if ! prepare "$target" "$kernel" "$rootfs"; then
-    printf '  %-32s FAIL (no se pudo preparar)\n' "$target"
+    printf '  %-32s FAIL (could not prepare)\n' "$target"
     return 1
   fi
 
@@ -130,8 +130,8 @@ run_one() {
     x86_64|i386) console="ttyS0" ;;
   esac
 
-  # The device of la red: the kernel of x86 tiene el e1000 y el de las
-  # maquinas de ARM solo el virtio.
+  # The network device: the x86 kernel has e1000 and the ARM machines
+  # only have virtio.
   local netdev="-net none"
   if [ "$NETWORK" = "1" ]; then
     case "$qemu_name" in
@@ -151,9 +151,9 @@ run_one() {
     printf '  %-32s OK   %s\n' "$target" "$(echo "$out" | grep -m1 'Linux (none)')"
     if [ "$NETWORK" = "1" ] && [ -n "${NB_SETUP_KEY:-}" ]; then
       if echo "$out" | grep -q "synced with"; then
-        echo "      y la conexion con el servidor real: OK"
+        echo "      and the real server connection: OK"
       else
-        printf '  %-32s FAIL (la conexion con el servidor)\n' "$target"
+        printf '  %-32s FAIL (server connection)\n' "$target"
         echo "$out" | tail -12 | sed 's/^/      /'
         return 1
       fi
@@ -165,7 +165,7 @@ run_one() {
   return 1
 }
 
-echo "== maquinas virtuales (QEMU) =="
+echo "== virtual machines (QEMU) =="
 fails=0
 if [ $# -gt 0 ]; then
   for want in "$@"; do
@@ -181,5 +181,5 @@ else
     run_one "$target" "$qemu_name" "$machine" "$cpu" "$kernel" "$rootfs" || fails=$((fails + 1))
   done
 fi
-echo "== $fails fallos =="
+echo "== $fails failures =="
 exit $((fails > 0))

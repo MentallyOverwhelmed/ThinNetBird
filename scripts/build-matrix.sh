@@ -123,7 +123,7 @@ build_one() {
     # The TLS stack is a library in C: it is built for the target first.
     local mbedlog="$logdir/mbedtls-$rust_target.log"
     if ! "$ROOT/scripts/build-mbedtls.sh" "$rust_target" > "$mbedlog" 2>&1; then
-        printf '  %-34s FALLO (el stack de TLS)\n' "$rust_target"
+        printf '  %-34s FAIL (TLS stack)\n' "$rust_target"
         tail -30 "$mbedlog" | sed 's/^/      /'
         return 1
     fi
@@ -131,14 +131,14 @@ build_one() {
     local log="$logdir/build-$rust_target.log"
     if ! ( cd "$SPIKE" && cargo +nightly build --release -Zbuild-std=std,panic_abort \
             --target "$rust_target" ) > "$log" 2>&1; then
-        printf '  %-34s FALLO\n' "$rust_target"
+        printf '  %-34s FAIL\n' "$rust_target"
         tail -6 "$log" | sed 's/^/      /'
         return 1
     fi
 
     local bin="$SPIKE/target/$rust_target/release/thinnetbird-spike"
     if [ ! -f "$bin" ]; then
-        printf '  %-34s FALLO (sin binario)\n' "$rust_target"
+        printf '  %-34s FAIL (no binary)\n' "$rust_target"
         return 1
     fi
 

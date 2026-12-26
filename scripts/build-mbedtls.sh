@@ -45,9 +45,9 @@ if [ ! -d "$CACHE/$VERSION" ]; then
         }
     fi
     tar -xjf "$CACHE/$TARBALL" -C "$CACHE" || exit 1
-    # El cliente solo verifica la firma del certificado: no firma ni
-    # descifra con RSA. Quitar esas dos funciones libera 4 KB en el
-    # binario, y mbed TLS acepta punteros NULL en la tabla.
+    # The client only verifies the certificate signature: it neither signs nor
+    # decrypts with RSA. Removing those two functions frees 4 KB in the
+    # binary, and mbed TLS accepts NULL pointers in the table.
     python3 - "$CACHE/$VERSION/library/pk_wrap.c" <<'PY'
 import sys
 p = sys.argv[1]
