@@ -414,13 +414,14 @@ pub struct FirewallRule {
 /// plain (regular) chain would never be evaluated because nothing jumps to
 /// it, so the rules of the peers would never apply.
 pub fn apply_firewall(rules: &[FirewallRule], iface: &str) -> Result<(), String> {
+    let unique = unique_rules(rules);
     let mut script = String::new();
     script.push_str("table inet thinnetbird {\n");
     // Base chain: the hook and the priority make the kernel consult this
     // chain for the forwarded traffic, as the official client does.
     script.push_str("  chain forward {\n");
     script.push_str("    type filter hook forward priority filter; policy accept;\n");
-    for r in rules {
+    for r in &unique {
         let direction = match r.direction.as_str() {
             "in" => format!("iifname \"{}\"", iface),
             _ => format!("oifname \"{}\"", iface),
@@ -498,10 +499,10 @@ pub fn apply_firewall(rules: &[FirewallRule], iface: &str) -> Result<(), String>
     // `-j forward`) and, because its policy is DROP, that leaves the whole LAN
     // without internet while the router itself keeps working.
     if Command::new("iptables").arg("--version").stdout(Stdio::Null).stderr(Stdio::Null).status().is_ok() {
-        let _ = Command::new("iptables").args(["-N", CHAIN]).status();
-        let _ = Command::new("iptables").args(["-F", CHAIN]).status();
+        let _ = Command::new("iptables").args(["-w", "-N", CHAIN]).status();
+        let _ = Command::new("iptables").args(["-w", "-F", CHAIN]).status();
         let present = Command::new("iptables")
-            .args(["-C", "FORWARD", "-j", CHAIN])
+            .args(["-w", "-C", "FORWARD", "-j", CHAIN])
             .stdout(Stdio::Null)
             .stderr(Stdio::Null)
             .status()
@@ -509,11 +510,12 @@ pub fn apply_firewall(rules: &[FirewallRule], iface: &str) -> Result<(), String>
             .unwrap_or(false);
         if !present {
             let _ = Command::new("iptables")
-                .args(["-I", "FORWARD", "1", "-j", CHAIN])
+                .args(["-w", "-I", "FORWARD", "1", "-j", CHAIN])
                 .status();
         }
-        for r in rules {
+        for r in &unique {
             let mut args: Vec<&str> = Vec::new();
+            args.push("-w");
             args.push("-A");
             args.push(CHAIN);
             let iface_match = match r.direction.as_str() {
@@ -551,6 +553,23 @@ pub fn apply_firewall(rules: &[FirewallRule], iface: &str) -> Result<(), String>
     Ok(())
 }
 
+fn unique_rules(rules: &[FirewallRule]) -> Vec<&FirewallRule> {
+    let mut unique = Vec::new();
+    for r in rules {
+        if !unique.iter().any(|u: &&FirewallRule| {
+            u.direction == r.direction
+                && u.protocol == r.protocol
+                && u.port == r.port
+                && u.action == r.action
+                && u.source == r.source
+                && u.destination == r.destination
+        }) {
+            unique.push(r);
+        }
+    }
+    unique
+}
+
 /// The chain that holds the rules of the tunnel in the iptables fallback.
 pub const CHAIN: &str = "TNB_FORWARD";
 
@@ -566,24 +585,24 @@ pub const CHAIN: &str = "TNB_FORWARD";
 pub fn flush_firewall() {
     if Command::new("nft").arg("--version").stdout(Stdio::Null).stderr(Stdio::Null).status().is_ok() {
         let _ = Command::new("nft")
-            .args(["delete", "table", "inet", "thinnetbird"])
+            .args(["-w", "delete", "table", "inet", "thinnetbird"])
             .stdout(Stdio::Null)
             .stderr(Stdio::Null)
             .status();
     }
     if Command::new("iptables").arg("--version").stdout(Stdio::Null).stderr(Stdio::Null).status().is_ok() {
         let _ = Command::new("iptables")
-            .args(["-D", "FORWARD", "-j", CHAIN])
+            .args(["-w", "-D", "FORWARD", "-j", CHAIN])
             .stdout(Stdio::Null)
             .stderr(Stdio::Null)
             .status();
         let _ = Command::new("iptables")
-            .args(["-F", CHAIN])
+            .args(["-w", "-F", CHAIN])
             .stdout(Stdio::Null)
             .stderr(Stdio::Null)
             .status();
         let _ = Command::new("iptables")
-            .args(["-X", CHAIN])
+            .args(["-w", "-X", CHAIN])
             .stdout(Stdio::Null)
             .stderr(Stdio::Null)
             .status();
@@ -656,17 +675,17 @@ pub fn add_output_dnat(local: Ipv4Addr, port: u16) -> Result<(), String> {
 
     if iptables_available() {
         let _ = Command::new("iptables")
-            .args(["-t", "nat", "-N", DNS_NAT_CHAIN])
+            .args(["-w", "-t", "nat", "-N", DNS_NAT_CHAIN])
             .stdout(Stdio::Null)
             .stderr(Stdio::Null)
             .status();
         let _ = Command::new("iptables")
-            .args(["-t", "nat", "-F", DNS_NAT_CHAIN])
+            .args(["-w", "-t", "nat", "-F", DNS_NAT_CHAIN])
             .stdout(Stdio::Null)
             .stderr(Stdio::Null)
             .status();
         let jumped = Command::new("iptables")
-            .args(["-t", "nat", "-C", "OUTPUT", "-j", DNS_NAT_CHAIN])
+            .args(["-w", "-t", "nat", "-C", "OUTPUT", "-j", DNS_NAT_CHAIN])
             .stdout(Stdio::Null)
             .stderr(Stdio::Null)
             .status()
@@ -674,7 +693,7 @@ pub fn add_output_dnat(local: Ipv4Addr, port: u16) -> Result<(), String> {
             .unwrap_or(false);
         if !jumped {
             let _ = Command::new("iptables")
-                .args(["-t", "nat", "-I", "OUTPUT", "1", "-j", DNS_NAT_CHAIN])
+                .args(["-w", "-t", "nat", "-I", "OUTPUT", "1", "-j", DNS_NAT_CHAIN])
                 .stdout(Stdio::Null)
                 .stderr(Stdio::Null)
                 .status();
@@ -683,7 +702,7 @@ pub fn add_output_dnat(local: Ipv4Addr, port: u16) -> Result<(), String> {
             let dport = DNS_PORT.to_string();
             let _ = Command::new("iptables")
                 .args([
-                    "-t", "nat", "-A", DNS_NAT_CHAIN, "-p", proto, "--dport", dport.as_str(),
+                    "-w", "-t", "nat", "-A", DNS_NAT_CHAIN, "-p", proto, "--dport", dport.as_str(),
                     "-d", addr.as_str(), "-j", "DNAT", "--to-destination", target.as_str(),
                 ])
                 .stdout(Stdio::Null)
@@ -707,17 +726,17 @@ pub fn remove_output_dnat() -> Result<(), String> {
     }
     if iptables_available() {
         let _ = Command::new("iptables")
-            .args(["-t", "nat", "-D", "OUTPUT", "-j", DNS_NAT_CHAIN])
+            .args(["-w", "-t", "nat", "-D", "OUTPUT", "-j", DNS_NAT_CHAIN])
             .stdout(Stdio::Null)
             .stderr(Stdio::Null)
             .status();
         let _ = Command::new("iptables")
-            .args(["-t", "nat", "-F", DNS_NAT_CHAIN])
+            .args(["-w", "-t", "nat", "-F", DNS_NAT_CHAIN])
             .stdout(Stdio::Null)
             .stderr(Stdio::Null)
             .status();
         let _ = Command::new("iptables")
-            .args(["-t", "nat", "-X", DNS_NAT_CHAIN])
+            .args(["-w", "-t", "nat", "-X", DNS_NAT_CHAIN])
             .stdout(Stdio::Null)
             .stderr(Stdio::Null)
             .status();
@@ -1174,7 +1193,7 @@ pub fn apply_router(
     // Idempotency: the table is deleted first, so a second run (an update of
     // the map) replaces the state instead of failing.
     let _ = Command::new("nft")
-        .args(["delete", "table", "inet", ROUTER_TABLE])
+        .args(["-w", "delete", "table", "inet", ROUTER_TABLE])
         .stdout(Stdio::Null)
         .stderr(Stdio::Null)
         .status();
@@ -1192,17 +1211,17 @@ pub fn teardown_router() {
     }
     if iptables_available() {
         let _ = Command::new("iptables")
-            .args(["-t", "nat", "-D", "POSTROUTING", "-j", ROUTER_NAT_CHAIN])
+            .args(["-w", "-t", "nat", "-D", "POSTROUTING", "-j", ROUTER_NAT_CHAIN])
             .stdout(Stdio::Null)
             .stderr(Stdio::Null)
             .status();
         let _ = Command::new("iptables")
-            .args(["-t", "nat", "-F", ROUTER_NAT_CHAIN])
+            .args(["-w", "-t", "nat", "-F", ROUTER_NAT_CHAIN])
             .stdout(Stdio::Null)
             .stderr(Stdio::Null)
             .status();
         let _ = Command::new("iptables")
-            .args(["-t", "nat", "-X", ROUTER_NAT_CHAIN])
+            .args(["-w", "-t", "nat", "-X", ROUTER_NAT_CHAIN])
             .stdout(Stdio::Null)
             .stderr(Stdio::Null)
             .status();
@@ -1267,4 +1286,36 @@ fn run_nft_script(script: &str) -> Result<(), String> {
         return Err(String::from_utf8_lossy(&out.stderr).trim_ascii().to_string());
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn allow_all() -> FirewallRule {
+        FirewallRule {
+            direction: "in".to_string(),
+            protocol: "any".to_string(),
+            port: String::new(),
+            action: "accept".to_string(),
+            source: String::new(),
+            destination: String::new(),
+        }
+    }
+
+    #[test]
+    fn duplicate_rules_are_collapsed() {
+        let rules = vec![allow_all(), allow_all(), allow_all()];
+        let unique = unique_rules(&rules);
+        assert_eq!(unique.len(), 1);
+    }
+
+    #[test]
+    fn distinct_rules_are_kept() {
+        let mut drop_rule = allow_all();
+        drop_rule.action = "drop".to_string();
+        let rules = vec![allow_all(), drop_rule];
+        let unique = unique_rules(&rules);
+        assert_eq!(unique.len(), 2);
+    }
 }
