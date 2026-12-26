@@ -43,8 +43,9 @@ pub struct IceRunner {
     /// Address of the WireGuard interface: the packets are delivered to it
     /// so that the kernel matches the interface.
     pub wg_addr: Option<std::net::Ipv4Addr>,
-    /// Socket used to forward the traffic to the kernel interface.
-    wg_sock: Option<UdpSocket>,
+    /// Sockets used to forward the traffic to the kernel interface, bound to
+    /// the source endpoint of each peer so the kernel keeps the real endpoint.
+    forward_socks: HashMap<SocketAddr, UdpSocket>,
     /// Local ICE credentials, shared by every peer.
     pub creds: IceCredentials,
     /// Transaction id -> (peer, when it was sent), to match the STUN responses.
@@ -130,11 +131,7 @@ impl IceRunner {
             sessions: HashMap::new(),
             wg_port,
             wg_addr,
-            // The socket is not bound to a specific address: the source
-            // address of the forwarded packets is set with IP_PKTINFO, so
-            // it has to be the address the peer expects (the one in its
-            // allowed IPs).
-            wg_sock: Some(UdpSocket::bind((std::net::Ipv4Addr::UNSPECIFIED, 0))?),
+            forward_socks: HashMap::new(),
             creds,
             pending: HashMap::new(),
             last_check: HashMap::new(),
@@ -397,22 +394,22 @@ impl IceRunner {
 
     /// Forwards a non STUN datagram to the kernel WireGuard interface.
     ///
-    /// The kernel checks that the source address of the packet belongs to
-    /// the allowed IPs of the peer, and the source address of a direct
-    /// connection is the public address of the peer, not the overlay one.
-    /// IP_TRANSPARENT lets us set the source address of the datagram.
-    pub fn forward_to_wg(&self, data: &[u8], src: Option<std::net::Ipv4Addr>) -> io::Result<usize> {
-        let sock = self.wg_sock.as_ref().ok_or_else(|| {
-            io::Error::new(io::ErrorKind::NotConnected, "no wireguard socket")
-        })?;
+    /// The datagram keeps the peer's real source address and port. The kernel
+    /// records that source as the endpoint of the peer, so it has to be the
+    /// same endpoint the rest of the tunnel uses.
+    pub fn forward_to_wg(&mut self, data: &[u8], from: SocketAddr) -> io::Result<usize> {
         let dst = match self.wg_addr {
             Some(ip) => std::net::SocketAddr::from((ip, self.wg_port)),
             None => std::net::SocketAddr::from(([127, 0, 0, 1], self.wg_port)),
         };
-        match src {
-            Some(ip) => send_transparent(sock, data, ip, dst),
-            None => sock.send_to(data, dst),
+        if !self.forward_socks.contains_key(&from) {
+            if self.forward_socks.len() >= 64 {
+                self.forward_socks.clear();
+            }
+            let sock = transparent_socket(from)?;
+            self.forward_socks.insert(from, sock);
         }
+        self.forward_socks.get(&from).unwrap().send_to(data, dst)
     }
 
     /// Sends a datagram from the ICE socket.
@@ -490,72 +487,65 @@ fn last_transaction_id(msg: &[u8]) -> Option<[u8; 12]> {
     Some(id)
 }
 
-/// Sends a datagram with a forged source address (IP_TRANSPARENT).
-fn send_transparent(
-    sock: &UdpSocket,
-    data: &[u8],
-    src: std::net::Ipv4Addr,
-    dst: SocketAddr,
-) -> io::Result<usize> {
+/// Binds a UDP socket to the remote endpoint with IP_TRANSPARENT.
+///
+/// The datagram enters the kernel WireGuard socket with the peer's real
+/// source address and port, so the kernel keeps that endpoint instead of
+/// replacing it with the ephemeral port of a shared forwarding socket.
+fn transparent_socket(addr: SocketAddr) -> io::Result<UdpSocket> {
     const IP_TRANSPARENT: libc::c_int = 19;
-
-    let fd = std::os::fd::AsRawFd::as_raw_fd(sock);
-    let enabled = 1i32;
-    unsafe {
-        if libc::setsockopt(
-            fd,
-            libc::IPPROTO_IP,
-            IP_TRANSPARENT,
-            &enabled as *const i32 as *const libc::c_void,
-            std::mem::size_of::<i32>() as libc::socklen_t,
-        ) != 0
+    let ip = match addr.ip() {
+        std::net::IpAddr::V4(v4) => v4,
+        std::net::IpAddr::V6(_) => {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "IPv6 transparent socket not supported",
+            ))
+        }
+    };
+    let fd = unsafe { libc::socket(libc::AF_INET, libc::SOCK_DGRAM | libc::SOCK_CLOEXEC, 0) };
+    if fd < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    let result = (|| -> io::Result<()> {
+        let enabled = 1i32;
+        unsafe {
+            if libc::setsockopt(
+                fd,
+                libc::IPPROTO_IP,
+                IP_TRANSPARENT,
+                &enabled as *const i32 as *const libc::c_void,
+                std::mem::size_of::<i32>() as libc::socklen_t,
+            ) != 0
+            {
+                return Err(io::Error::last_os_error());
+            }
+        }
+        let mut sa: libc::sockaddr_in = unsafe { std::mem::zeroed() };
+        sa.sin_family = libc::AF_INET as u16;
+        sa.sin_port = addr.port().to_be();
+        sa.sin_addr = libc::in_addr {
+            s_addr: u32::from_ne_bytes(ip.octets()),
+        };
+        if unsafe {
+            libc::bind(
+                fd,
+                &sa as *const libc::sockaddr_in as *const libc::sockaddr,
+                std::mem::size_of::<libc::sockaddr_in>() as libc::socklen_t,
+            )
+        } != 0
         {
             return Err(io::Error::last_os_error());
         }
+        Ok(())
+    })();
+    match result {
+        Ok(()) => Ok(unsafe { <UdpSocket as std::os::fd::FromRawFd>::from_raw_fd(fd) }),
+        Err(e) => {
+            unsafe {
+                libc::close(fd);
+            }
+            Err(e)
+        }
     }
-
-    // in_pktinfo: ipi_spec_dst is the source address of the packet.
-    let mut pktinfo: libc::in_pktinfo = unsafe { std::mem::zeroed() };
-    pktinfo.ipi_spec_dst = libc::in_addr {
-        s_addr: u32::from_ne_bytes(src.octets()),
-    };
-    pktinfo.ipi_addr = libc::in_addr {
-        s_addr: match dst.ip() {
-            std::net::IpAddr::V4(v4) => u32::from_ne_bytes(v4.octets()),
-            std::net::IpAddr::V6(v6) => u32::from_ne_bytes(
-                v6.to_ipv4_mapped().unwrap_or(std::net::Ipv4Addr::UNSPECIFIED).octets(),
-            ),
-        },
-    };
-
-    // The destination has to be a real sockaddr_in.
-    let dst_addr = match dst.ip() {
-        std::net::IpAddr::V4(v4) => v4,
-        std::net::IpAddr::V6(v6) => v6.to_ipv4_mapped().unwrap_or(std::net::Ipv4Addr::UNSPECIFIED),
-    };
-    let mut sa: libc::sockaddr_in = unsafe { std::mem::zeroed() };
-    sa.sin_family = libc::AF_INET as u16;
-    sa.sin_port = dst.port().to_be();
-    sa.sin_addr = libc::in_addr {
-        s_addr: u32::from_ne_bytes(dst_addr.octets()),
-    };
-
-    let mut iov = libc::iovec {
-        iov_base: data.as_ptr() as *mut libc::c_void,
-        iov_len: data.len(),
-    };
-    let mut msg: libc::msghdr = unsafe { std::mem::zeroed() };
-    msg.msg_name = &mut sa as *mut libc::sockaddr_in as *mut libc::c_void;
-    msg.msg_namelen = std::mem::size_of::<libc::sockaddr_in>() as libc::socklen_t;
-    msg.msg_iov = &mut iov;
-    msg.msg_iovlen = 1;
-    msg.msg_control = &mut pktinfo as *mut libc::in_pktinfo as *mut libc::c_void;
-    let controllen = std::mem::size_of::<libc::in_pktinfo>();
-    msg.msg_controllen = controllen as _;
-
-    let sent = unsafe { libc::sendmsg(fd, &msg, 0) };
-    if sent < 0 {
-        return Err(io::Error::last_os_error());
-    }
-    Ok(sent as usize)
 }

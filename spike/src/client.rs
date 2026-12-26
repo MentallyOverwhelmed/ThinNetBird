@@ -2142,6 +2142,7 @@ pub fn run(
     // allocation counter alone says how much; this says where.
     let mut phase = [0i64; 5];   // signal, map, ice, tun, checks
     let mut last_phase = Instant::now();
+    let mut pending_ice: Option<IceEvent> = None;
 
     while duration.map(|d| start.elapsed() < d).unwrap_or(true) && !crate::STOP.load(std::sync::atomic::Ordering::Relaxed) {
         let m0 = crate::counting_alloc::net();
@@ -2200,7 +2201,14 @@ pub fn run(
         let m1b = crate::counting_alloc::net();
 
         // Process the ICE socket events.
-        while let Ok(ev) = client.ice_events_try_recv() {
+        loop {
+            let ev = match pending_ice.take() {
+                Some(ev) => ev,
+                None => match client.ice_events.try_recv() {
+                    Ok(ev) => ev,
+                    Err(_) => break,
+                },
+            };
             match ev {
                 IceEvent::Datagram(data, from) => {
                     if crate::stun::StunMessage::is_stun(&data) {
@@ -2307,11 +2315,7 @@ pub fn run(
                         // The kernel checks the source address of the packet
                         // against the allowed IPs of the peer, so it has to
                         // keep the address the peer used.
-                        let src = match from.ip() {
-                            std::net::IpAddr::V4(v4) => Some(v4),
-                            _ => None,
-                        };
-                        match client.ice.forward_to_wg(&data, src) {
+                        match client.ice.forward_to_wg(&data, from) {
                             Ok(n) => {
                                 if crate::debug::on("ICE") {
                                     eprintln!(
@@ -2534,7 +2538,14 @@ pub fn run(
             }
         }
 
-        std::thread::sleep(Duration::from_millis(100));
+        // Wait for a datagram or for the next turn of the timers. A fixed
+        // sleep here delayed every incoming packet of the direct path by up
+        // to 100 ms.
+        match client.ice_events.recv_timeout(Duration::from_millis(100)) {
+            Ok(ev) => pending_ice = Some(ev),
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {}
+        }
         let m3 = crate::counting_alloc::net();
         phase[0] += m1 - m0;      // signal events
         phase[1] += m1b - m1;     // map updates
@@ -2596,13 +2607,6 @@ fn srflx_candidate(
 }
 
 impl Client {
-    /// Non blocking read of the ICE events.
-    fn ice_events_try_recv(&mut self) -> Result<IceEvent, ()> {
-        self.ice_events
-            .try_recv()
-            .map_err(|_| ())
-    }
-
     /// Our public address, if it is already known.
     pub fn public_ip(&self) -> Option<Vec<u8>> {
         self.public_addr.map(|addr| match addr.ip() {
