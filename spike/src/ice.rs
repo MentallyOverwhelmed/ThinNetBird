@@ -297,10 +297,6 @@ pub struct IceSession {
     /// the peer rejects our checks with a role conflict.
     pub peer_controlling: Option<bool>,
     pub local_port: u16,
-    /// The peer's WireGuard listen port (from the signal offer/answer).
-    /// Used for ICE checks instead of the candidate's port, because NetBird
-    /// peers only respond to STUN on their WireGuard listen port.
-    pub peer_wg_port: Option<u16>,
     pub remote_candidates: Vec<Candidate>,
     pub pending: Vec<PendingCheck>,
     pub selected: Option<SocketAddr>,
@@ -323,7 +319,6 @@ impl IceSession {
             session_id: None,
             peer_controlling: None,
             local_port,
-            peer_wg_port: None,
             remote_candidates: Vec::new(),
             pending: Vec::new(),
             selected: None,
@@ -371,21 +366,15 @@ impl IceSession {
     /// Builds the connectivity check for a remote candidate.
     pub fn build_check(&mut self, c: &Candidate) -> Option<Vec<u8>> {
         let remote = self.remote_creds.as_ref()?;
-        // Use the peer's WireGuard listen port for the check, since NetBird
-        // peers only respond to STUN on their WireGuard listen port.
-        let check_port = self.peer_wg_port.unwrap_or(c.port);
         if crate::debug::on("ICE") {
-            eprintln!(
-                "  ice check dest={}:{} cand_port={} peer_wg_port={:?}",
-                c.address, check_port, c.port, self.peer_wg_port
-            );
+            eprintln!("  ice check dest={}:{}", c.address, c.port);
         }
         let mut tx_id = [0u8; 12];
         unsafe {
             libc::getrandom(tx_id.as_mut_ptr() as *mut libc::c_void, 12, 0);
         }
-        // The peer that sends the offer is the ICE controller, so we use the
-        // controlled role unless the peer tells us otherwise.
+        // NetBird assigns the controlling role to the peer with the greater
+        // base64 public key; the signal handler sets peer_controlling from it.
         let controlling = !self.peer_controlling.unwrap_or(true);
         let msg = stun::binding_request(
             &self.creds,
@@ -397,14 +386,12 @@ impl IceSession {
         );
         if crate::debug::on("STUN") {
             eprintln!(
-                "  check to {}:{} (candidate port {}) ufrag={} pwd={} controlling={} peer_controlling=none mirror={} hex={}",
+                "  check to {}:{} ufrag={} pwd={} controlling={} hex={}",
                 c.address,
-                check_port,
                 c.port,
                 remote.ufrag,
                 remote.pwd,
                 controlling,
-                self.creds.ufrag,
                 msg.iter().map(|b| format!("{:02x}", b)).collect::<String>()
             );
         }
@@ -420,10 +407,7 @@ impl IceSession {
             .retain(|p| now.saturating_duration_since(p.sent_at) < PENDING_TIMEOUT);
         self.pending.push(PendingCheck {
             tx_id,
-            candidate: Candidate {
-                port: check_port,
-                ..c.clone()
-            },
+            candidate: c.clone(),
             sent_at: std::time::Instant::now(),
         });
         Some(msg)
@@ -487,3 +471,62 @@ impl IceSession {
 /// three missed rounds: a lost packet does not move the tunnel, a path that is
 /// really gone does.
 const SELECTED_STALE: std::time::Duration = std::time::Duration::from_secs(6);
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn attr_types(msg: &[u8]) -> Vec<u16> {
+        let len = u16::from_be_bytes([msg[2], msg[3]]) as usize;
+        let end = (20 + len).min(msg.len());
+        let mut out = Vec::new();
+        let mut off = 20;
+        while off + 4 <= end {
+            let ty = u16::from_be_bytes([msg[off], msg[off + 1]]);
+            let alen = u16::from_be_bytes([msg[off + 2], msg[off + 3]]) as usize;
+            out.push(ty);
+            off += 4 + alen + (4 - alen % 4) % 4;
+        }
+        out
+    }
+
+    #[test]
+    fn check_targets_candidate_port_and_uses_controlling_role() {
+        let local = IceCredentials {
+            ufrag: "localufrag123456".to_string(),
+            pwd: "localpassword".to_string(),
+        };
+        let remote = IceCredentials {
+            ufrag: "remoteufrag12345".to_string(),
+            pwd: "remotepassword".to_string(),
+        };
+        let mut s = IceSession::new(local, 40000);
+        s.remote_creds = Some(remote);
+        // Peer is controlled: we must act as the controlling agent.
+        s.peer_controlling = Some(false);
+        let candidate = Candidate::new(
+            CandidateType::Srflx,
+            "203.0.113.7".parse().unwrap(),
+            51820,
+            1,
+        );
+        let msg = s.build_check(&candidate).unwrap();
+        assert!(attr_types(&msg).contains(&stun::ATTR_USE_CANDIDATE));
+        let pending = s.pending.last().unwrap();
+        assert_eq!(pending.candidate.port, 51820);
+        assert_eq!(pending.candidate.socket_addr().port(), 51820);
+        assert_eq!(s.on_response(&stun::StunMessage {
+            msg_type: stun::BINDING_SUCCESS,
+            tx_id: pending.tx_id,
+            username: None,
+            is_controlling: None,
+            xor_mapped_address: None,
+            has_integrity: true,
+        }), Some("203.0.113.7:51820".parse().unwrap()));
+
+        // Peer is controlling: we must not send USE-CANDIDATE.
+        s.peer_controlling = Some(true);
+        let msg = s.build_check(&candidate).unwrap();
+        assert!(!attr_types(&msg).contains(&stun::ATTR_USE_CANDIDATE));
+    }
+}

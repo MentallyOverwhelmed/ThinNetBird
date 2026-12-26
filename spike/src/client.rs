@@ -457,8 +457,8 @@ pub struct Client {
     wg_ages: Vec<([u8; 32], Option<i64>)>,
     /// When the handshakes were read for the last time.
     last_wg_scan: Instant,
-    /// Our public address, discovered with STUN.
-    public_addr: Option<std::net::IpAddr>,
+    /// Our public address and mapped port, discovered with STUN.
+    public_addr: Option<SocketAddr>,
     /// The session id of the handshake. The recent versions of NetBird only
     /// start the ICE negotiation when the offer carries one.
     session_id: Vec<u8>,
@@ -2217,7 +2217,7 @@ pub fn run(
                                                         addr.port()
                                                     );
                                                 }
-                                                client.public_addr = Some(addr.ip());
+                                                client.public_addr = Some(addr);
                                                 client.pending_stun = None;
                                                 // The public address is part of the
                                                 // candidate set now: this queues the
@@ -2580,6 +2580,21 @@ impl Drop for Client {
     }
 }
 
+/// Builds the server-reflexive candidate from the address and port that STUN
+/// saw on the public side. The advertised port must be the mapped one, not
+/// the local listening port: behind NAT they differ, and peers send their
+/// checks to the advertised pair.
+fn srflx_candidate(
+    mapped: SocketAddr,
+    local_addr: Option<std::net::IpAddr>,
+    local_port: u16,
+) -> Candidate {
+    let mut c = Candidate::new(CandidateType::Srflx, mapped.ip(), mapped.port(), 1);
+    c.raddr = local_addr;
+    c.rport = Some(local_port);
+    c
+}
+
 impl Client {
     /// Non blocking read of the ICE events.
     fn ice_events_try_recv(&mut self) -> Result<IceEvent, ()> {
@@ -2590,11 +2605,10 @@ impl Client {
 
     /// Our public address, if it is already known.
     pub fn public_ip(&self) -> Option<Vec<u8>> {
-        match self.public_addr {
-            Some(std::net::IpAddr::V4(v4)) => Some(v4.octets().to_vec()),
-            Some(std::net::IpAddr::V6(v6)) => Some(v6.octets().to_vec()),
-            None => None,
-        }
+        self.public_addr.map(|addr| match addr.ip() {
+            std::net::IpAddr::V4(v4) => v4.octets().to_vec(),
+            std::net::IpAddr::V6(v6) => v6.octets().to_vec(),
+        })
     }
 
     /// Sends the offer to the peers that need it, once.
@@ -2637,6 +2651,21 @@ impl Client {
             rosenpass_pub_key: rp.pub_key().to_vec(),
             rosenpass_server_addr: rp.server_addr(),
         })
+    }
+
+    /// NetBird assigns the controlling ICE role to the peer with the
+    /// lexicographically greater canonical base64 public key (`isController`).
+    fn peer_controlling_for(&self, peer: &str) -> bool {
+        let canonical = |key: &str| {
+            crate::nacl::base64_encode(
+                &crate::mgmt::base64_decode(key).unwrap_or_default(),
+            )
+        };
+        let mine = canonical(&self.public_key);
+        self.peers
+            .iter()
+            .find(|p| p.wg_pubkey == peer)
+            .is_some_and(|p| canonical(&p.wg_pubkey).as_str() > mine.as_str())
     }
 
     /// The overlay address of a peer, the first allowed IP without its prefix.
@@ -3234,11 +3263,8 @@ impl Client {
             .collect();
         candidates.retain(|c| !own.contains(&c.address));
         if let Some(addr) = self.public_addr {
-            if !candidates.iter().any(|c| c.address == addr) {
-                let mut c = Candidate::new(CandidateType::Srflx, addr, self.ice.local_port, 1);
-                c.raddr = self.ice.local_addr;
-                c.rport = Some(self.ice.local_port);
-                candidates.push(c);
+            if !candidates.iter().any(|c| c.address == addr.ip()) {
+                candidates.push(srflx_candidate(addr, self.ice.local_addr, self.ice.local_port));
             }
         }
         if crate::debug::on("ICE") {
@@ -4597,7 +4623,9 @@ fn handle_signal_message(client: &mut Client, from: &str, body: &sigpb::Body) {
                 }
                 client
                     .ice
-                    .add_session(from, creds.clone(), body.session_id.clone(), body.wg_listen_port as u16);
+                    .add_session(from, creds.clone(), body.session_id.clone());
+                let peer_ctrl = client.peer_controlling_for(from);
+                client.ice.set_peer_role(from, peer_ctrl);
                 remember_rosenpass(client, from, body);
                 // Answer with our credentials, once per offer.  The peer
                 // repeats the offer while it waits for the answer, and every
@@ -4659,7 +4687,9 @@ fn handle_signal_message(client: &mut Client, from: &str, body: &sigpb::Body) {
                 }
                 client
                     .ice
-                    .add_session(from, creds, body.session_id.clone(), body.wg_listen_port as u16);
+                    .add_session(from, creds, body.session_id.clone());
+                let peer_ctrl = client.peer_controlling_for(from);
+                client.ice.set_peer_role(from, peer_ctrl);
                 remember_rosenpass(client, from, body);
                 client.send_candidates();
             }
@@ -4949,5 +4979,14 @@ mod tests {
             mark_verdict(not_before, until, true, true, until),
             MarkVerdict::Drop
         );
+    }
+    #[test]
+    fn a_reflexive_candidate_advertises_the_mapped_port() {
+        let mapped: SocketAddr = "203.0.113.5:45123".parse().unwrap();
+        let c = srflx_candidate(mapped, Some("192.168.1.2".parse().unwrap()), 51820);
+        assert_eq!(c.port, 45123);
+        assert_eq!(c.address, "203.0.113.5".parse::<std::net::IpAddr>().unwrap());
+        assert_eq!(c.rport, Some(51820));
+        assert_eq!(c.socket_addr(), mapped);
     }
 }

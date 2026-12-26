@@ -150,7 +150,6 @@ impl IceRunner {
         peer: &str,
         remote: IceCredentials,
         session_id: Option<Vec<u8>>,
-        peer_wg_port: u16,
     ) {
         // Only create a new session if we don't have one, or if the remote
         // credentials changed (the peer rotated its keys).
@@ -158,14 +157,12 @@ impl IceRunner {
             let mut s = IceSession::new(self.creds.clone(), self.local_port);
             s.remote_creds = Some(remote.clone());
             s.session_id = session_id.clone();
-            s.peer_wg_port = Some(peer_wg_port);
             s
         });
         session.remote_creds = Some(remote);
         if session_id.is_some() {
             session.session_id = session_id;
         }
-        session.peer_wg_port = Some(peer_wg_port);
     }
 
     /// The session id of a peer, if it is known.
@@ -375,15 +372,8 @@ impl IceRunner {
             return None;
         };
         // The response is authenticated with OUR password (the peer verifies
-        // it with its remotePwd) and carries the mirrored USERNAME, which is
-        // "local_ufrag:remote_ufrag".
-        // The mirrored username of the request is echoed back; when the peer
-        // does not send one, build it from the ufrags of the session.
-        let mirror = msg
-            .username_mirror
-            .clone()
-            .unwrap_or_else(|| format!("{}:{}", self.creds.ufrag, remote_ufrag));
-        let resp = stun::binding_success(&msg.tx_id, from, &mirror, &self.creds.pwd);
+        // it with its remotePwd).
+        let resp = stun::binding_success(&msg.tx_id, from, &self.creds.pwd);
         if crate::debug::on("STUN") {
             eprintln!(
                 "  answering check: username={} our_pwd={} remote_pwd={} resp={}",

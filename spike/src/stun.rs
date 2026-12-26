@@ -8,17 +8,15 @@
 //! Wire details, taken from the pion/ice implementation and verified against
 //! the traffic of the official client:
 //!
-//! * The USERNAME of a check is `remote_ufrag:local_ufrag` (NUL terminated).
-//! * The USERNAME-MIRROR (0x8100) carries `local_ufrag:remote_ufrag` and is
-//!   placed *after* the MESSAGE-INTEGRITY and the FINGERPRINT, so it is not
-//!   covered by the integrity tag.
+//! * The USERNAME of a check is `remote_ufrag:local_ufrag` (receiver first).
+//! * The controlling agent includes USE-CANDIDATE in its checks, which is what
+//!   makes the controlled peer nominate the pair.
 //! * The MESSAGE-INTEGRITY is computed with the **remote** password (the peer
 //!   knows our password, we know theirs) and covers the message up to the end
 //!   of the attribute, with its value zeroed.
 //! * The FINGERPRINT is a CRC-32 (IEEE) over the message with its own value
 //!   zeroed.
-//! * A response is authenticated with **our** password and mirrors the
-//!   USERNAME of the request.
+//! * A response is authenticated with **our** password and carries no USERNAME.
 
 
 
@@ -44,8 +42,6 @@ pub const ATTR_USE_CANDIDATE: u16 = 0x0025;
 pub const ATTR_FINGERPRINT: u16 = 0x8028;
 pub const ATTR_ICE_CONTROLLED: u16 = 0x8029;
 pub const ATTR_ICE_CONTROLLING: u16 = 0x802A;
-/// The mirrored USERNAME, sent after the integrity and fingerprint.
-pub const ATTR_USERNAME_MIRROR: u16 = 0x8100;
 
 const HEADER_LEN: usize = 20;
 const ATTR_HEADER_LEN: usize = 4;
@@ -101,8 +97,6 @@ pub struct StunMessage {
     pub tx_id: [u8; 12],
     /// The USERNAME attribute (0x0006) of a request.
     pub username: Option<String>,
-    /// The mirrored USERNAME attribute (0x8100).
-    pub username_mirror: Option<String>,
     /// The ICE role of the sender: true = controlling, false = controlled.
     pub is_controlling: Option<bool>,
     pub xor_mapped_address: Option<std::net::SocketAddr>,
@@ -133,7 +127,6 @@ impl StunMessage {
         let mut tx_id = [0u8; 12];
         tx_id.copy_from_slice(&data[8..20]);
         let mut username = None;
-        let mut username_mirror = None;
         let mut is_controlling = None;
         let mut xor_mapped = None;
         let mut has_integrity = false;
@@ -143,16 +136,13 @@ impl StunMessage {
         while off + ATTR_HEADER_LEN <= end {
             let ty = u16::from_be_bytes([data[off], data[off + 1]]);
             let alen = u16::from_be_bytes([data[off + 2], data[off + 3]]) as usize;
-            if alen < ATTR_HEADER_LEN || off + ATTR_HEADER_LEN + alen > end {
+            if off + ATTR_HEADER_LEN + alen > end {
                 break;
             }
             let value = &data[off + ATTR_HEADER_LEN..off + ATTR_HEADER_LEN + alen];
             match ty {
                 ATTR_USERNAME => {
                     username = Some(String::from_utf8_lossy(value).into_owned());
-                }
-                ATTR_USERNAME_MIRROR => {
-                    username_mirror = Some(String::from_utf8_lossy(value).into_owned());
                 }
                 ATTR_ICE_CONTROLLING => is_controlling = Some(true),
                 ATTR_ICE_CONTROLLED => is_controlling = Some(false),
@@ -171,7 +161,6 @@ impl StunMessage {
             msg_type,
             tx_id,
             username,
-            username_mirror,
             is_controlling,
             xor_mapped_address: xor_mapped,
             has_integrity,
@@ -220,7 +209,7 @@ fn parse_xor_mapped(value: &[u8]) -> Option<std::net::SocketAddr> {
 /// The layout follows the one of pion/ice:
 ///
 /// ```text
-/// USERNAME | ICE-CONTROLLING | PRIORITY | MESSAGE-INTEGRITY | FINGERPRINT | USERNAME-MIRROR
+/// USERNAME | ICE-CONTROLLING | PRIORITY | [USE-CANDIDATE] | MESSAGE-INTEGRITY | FINGERPRINT
 /// ```
 pub fn binding_request(
     creds: &IceCredentials,
@@ -231,11 +220,9 @@ pub fn binding_request(
     controlling: bool,
 ) -> Vec<u8> {
     // The USERNAME of a check carries the ufrag of the receiver first and the
-    // one of the sender second ("local:remote"): the peer checks it against
-    // its own ufrag followed by ours.
-    let username = format!("{}:{}", creds.ufrag, remote_ufrag);
-    // The mirrored USERNAME carries the same pair.
-    let mirror = format!("{}:{}", creds.ufrag, remote_ufrag);
+    // one of the sender second: the peer checks it against its own ufrag
+    // followed by ours.
+    let username = format!("{}:{}", remote_ufrag, creds.ufrag);
 
     let mut attrs: Vec<u8> = Vec::new();
     push_attr(&mut attrs, ATTR_USERNAME, username.as_bytes());
@@ -245,6 +232,11 @@ pub fn binding_request(
         push_attr(&mut attrs, ATTR_ICE_CONTROLLED, &0u64.to_be_bytes());
     }
     push_attr(&mut attrs, ATTR_PRIORITY, &priority.to_be_bytes());
+    if controlling {
+        // Controlled peers take a check as a nomination only when this flag is
+        // present, exactly like pion/ice does.
+        push_attr(&mut attrs, ATTR_USE_CANDIDATE, &[]);
+    }
 
     let mut msg = Vec::with_capacity(HEADER_LEN + attrs.len() + MI_LEN + FP_LEN + 64);
     msg.extend_from_slice(&BINDING_REQUEST.to_be_bytes());
@@ -265,12 +257,6 @@ pub fn binding_request(
     msg.extend_from_slice(&ATTR_MESSAGE_INTEGRITY.to_be_bytes());
     msg.extend_from_slice(&20u16.to_be_bytes());
     msg.extend_from_slice(&tag);
-
-    // The mirrored username goes after the integrity: it is not covered by
-    // it, but it is covered by the fingerprint.
-    let mut tail: Vec<u8> = Vec::new();
-    push_attr(&mut tail, ATTR_USERNAME_MIRROR, mirror.as_bytes());
-    msg.extend_from_slice(&tail);
 
     // FINGERPRINT: the CRC-32 of the message up to (and excluding) this
     // attribute, XOR-ed with 0x5354554e, with the length of the header
@@ -293,12 +279,11 @@ pub fn binding_request(
 /// The layout follows the one of pion/ice:
 ///
 /// ```text
-/// XOR-MAPPED-ADDRESS | MESSAGE-INTEGRITY | FINGERPRINT | USERNAME-MIRROR
+/// XOR-MAPPED-ADDRESS | MESSAGE-INTEGRITY | FINGERPRINT
 /// ```
 pub fn binding_success(
     tx_id: &[u8; 12],
     mapped: std::net::SocketAddr,
-    mirror: &str,
     local_pwd: &str,
 ) -> Vec<u8> {
     let mut attrs: Vec<u8> = Vec::new();
@@ -340,11 +325,6 @@ pub fn binding_success(
     msg.extend_from_slice(&ATTR_MESSAGE_INTEGRITY.to_be_bytes());
     msg.extend_from_slice(&20u16.to_be_bytes());
     msg.extend_from_slice(&tag);
-
-    // The mirrored username goes after the integrity.
-    let mut tail: Vec<u8> = Vec::new();
-    push_attr(&mut tail, ATTR_USERNAME_MIRROR, mirror.as_bytes());
-    msg.extend_from_slice(&tail);
 
     // FINGERPRINT
     let fp_start = msg.len();
@@ -410,4 +390,99 @@ fn crc32_ieee(data: &[u8]) -> u32 {
         }
     }
     !crc
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn attr_types(msg: &[u8]) -> Vec<u16> {
+        let len = u16::from_be_bytes([msg[2], msg[3]]) as usize;
+        let end = (HEADER_LEN + len).min(msg.len());
+        let mut out = Vec::new();
+        let mut off = HEADER_LEN;
+        while off + ATTR_HEADER_LEN <= end {
+            let ty = u16::from_be_bytes([msg[off], msg[off + 1]]);
+            let alen = u16::from_be_bytes([msg[off + 2], msg[off + 3]]) as usize;
+            out.push(ty);
+            off += ATTR_HEADER_LEN + alen + (4 - alen % 4) % 4;
+        }
+        out
+    }
+
+    fn attr_value<'a>(msg: &'a [u8], want: u16) -> Option<&'a [u8]> {
+        let len = u16::from_be_bytes([msg[2], msg[3]]) as usize;
+        let end = (HEADER_LEN + len).min(msg.len());
+        let mut off = HEADER_LEN;
+        while off + ATTR_HEADER_LEN <= end {
+            let ty = u16::from_be_bytes([msg[off], msg[off + 1]]);
+            let alen = u16::from_be_bytes([msg[off + 2], msg[off + 3]]) as usize;
+            if off + ATTR_HEADER_LEN + alen > end {
+                break;
+            }
+            if ty == want {
+                return Some(&msg[off + ATTR_HEADER_LEN..off + ATTR_HEADER_LEN + alen]);
+            }
+            off += ATTR_HEADER_LEN + alen + (4 - alen % 4) % 4;
+        }
+        None
+    }
+
+    fn creds(ufrag: &str, pwd: &str) -> IceCredentials {
+        IceCredentials {
+            ufrag: ufrag.to_string(),
+            pwd: pwd.to_string(),
+        }
+    }
+
+    #[test]
+    fn binding_request_uses_receiver_first_username_and_nominates_when_controlling() {
+        let local = creds("localufrag123456", "localpassword");
+        let remote = creds("remoteufrag12345", "remotepassword");
+        let tx = [7u8; 12];
+
+        let controlling = binding_request(&local, &remote.ufrag, &remote.pwd, &tx, 1234, true);
+        assert_eq!(
+            attr_value(&controlling, ATTR_USERNAME),
+            Some(b"remoteufrag12345:localufrag123456".as_slice())
+        );
+        let types = attr_types(&controlling);
+        assert!(types.contains(&ATTR_ICE_CONTROLLING));
+        assert!(types.contains(&ATTR_USE_CANDIDATE));
+        assert!(types.contains(&ATTR_MESSAGE_INTEGRITY));
+        assert!(types.contains(&ATTR_FINGERPRINT));
+        assert!(!types.contains(&0x8100));
+
+        let controlled = binding_request(&local, &remote.ufrag, &remote.pwd, &tx, 1234, false);
+        let types = attr_types(&controlled);
+        assert!(types.contains(&ATTR_ICE_CONTROLLED));
+        assert!(!types.contains(&ATTR_USE_CANDIDATE));
+    }
+
+    #[test]
+    fn binding_success_has_no_mirror_attribute() {
+        let resp = binding_success(
+            &[3u8; 12],
+            "203.0.113.7:51820".parse().unwrap(),
+            "localpassword",
+        );
+        let types = attr_types(&resp);
+        assert_eq!(types, vec![ATTR_XOR_MAPPED_ADDRESS, ATTR_MESSAGE_INTEGRITY, ATTR_FINGERPRINT]);
+    }
+
+    #[test]
+    fn parse_ignores_unknown_attributes_without_mirror() {
+        let msg = binding_request(
+            &creds("a", "b"),
+            "c",
+            "d",
+            &[1u8; 12],
+            1,
+            true,
+        );
+        let parsed = StunMessage::parse(&msg).unwrap();
+        assert_eq!(parsed.username.as_deref(), Some("c:a"));
+        assert_eq!(parsed.is_controlling, Some(true));
+        assert!(parsed.has_integrity);
+    }
 }
