@@ -35,6 +35,11 @@ impl MgmtClient {
     /// management server refuses to add the same key twice.
     pub fn connect(host: &str, port: u16, key: PeerKey) -> Result<Self, String> {
         let stream = tls::connect(host, port, "h2").map_err(|e| format!("tls: {}", e))?;
+        // The management stream is idle when no map updates arrive; keepalive
+        // probes keep the NAT mapping open and wake a dead read to reconnect.
+        stream
+            .set_keepalive(30, 10, 3)
+            .map_err(|e| format!("keepalive: {}", e))?;
         let conn = H2Conn::new(stream).start().map_err(|e| format!("h2: {}", e))?;
 
         let mut me = Self {
@@ -174,7 +179,7 @@ impl MgmtClient {
             core: std::env::consts::ARCH.to_string(),
             platform: "linux".to_string(),
             os: "linux".to_string(),
-            netbird_version: "0.1.0-thinnetbird".to_string(),
+            netbird_version: format!("{}-thinnetbird", env!("CARGO_PKG_VERSION")),
             ui_version: String::new(),
             kernel_version: kernel_version(),
             os_version: os_version(),

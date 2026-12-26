@@ -147,6 +147,11 @@ impl TlsStream {
         self.socket.set_read_timeout(timeout)
     }
 
+    /// Keeps the TCP connection alive through NAT and notices a dead peer.
+    pub fn set_keepalive(&self, idle_secs: u32, interval_secs: u32, count: u32) -> io::Result<()> {
+        set_tcp_keepalive(self.socket.as_raw_fd(), idle_secs, interval_secs, count)
+    }
+
     /// The last error of the connection.
     pub fn error(&self) -> String {
         unsafe {
@@ -216,6 +221,36 @@ impl Write for TlsStream {
     }
 }
 
+/// Enables TCP keepalive on a socket with the given idle, interval and probe count.
+pub(crate) fn set_tcp_keepalive(
+    fd: std::os::fd::RawFd,
+    idle_secs: u32,
+    interval_secs: u32,
+    count: u32,
+) -> io::Result<()> {
+    let on: libc::c_int = 1;
+    let set = |level: libc::c_int, name: libc::c_int, value: libc::c_int| -> io::Result<()> {
+        let rc = unsafe {
+            libc::setsockopt(
+                fd,
+                level,
+                name,
+                &value as *const _ as *const libc::c_void,
+                std::mem::size_of_val(&value) as libc::socklen_t,
+            )
+        };
+        if rc != 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(())
+    };
+    set(libc::SOL_SOCKET, libc::SO_KEEPALIVE, on)?;
+    set(libc::IPPROTO_TCP, libc::TCP_KEEPIDLE, idle_secs as libc::c_int)?;
+    set(libc::IPPROTO_TCP, libc::TCP_KEEPINTVL, interval_secs as libc::c_int)?;
+    set(libc::IPPROTO_TCP, libc::TCP_KEEPCNT, count as libc::c_int)?;
+    Ok(())
+}
+
 impl Drop for TlsStream {
     fn drop(&mut self) {
         unsafe {
@@ -282,5 +317,30 @@ fn system_roots() -> Vec<Vec<u8>> {
 impl AsRawFd for TlsStream {
     fn as_raw_fd(&self) -> i32 {
         self.socket.as_raw_fd()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn tcp_keepalive_is_set() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let stream = std::net::TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        set_tcp_keepalive(stream.as_raw_fd(), 30, 10, 3).unwrap();
+        let mut on: libc::c_int = 0;
+        let mut len = std::mem::size_of_val(&on) as libc::socklen_t;
+        let rc = unsafe {
+            libc::getsockopt(
+                stream.as_raw_fd(),
+                libc::SOL_SOCKET,
+                libc::SO_KEEPALIVE,
+                &mut on as *mut _ as *mut libc::c_void,
+                &mut len,
+            )
+        };
+        assert_eq!(rc, 0);
+        assert_ne!(on, 0);
     }
 }
