@@ -168,12 +168,13 @@ impl Candidate {
 /// Gathers the host candidates of the local host.
 pub fn host_candidates(port: u16) -> Vec<Candidate> {
     let mut out = Vec::new();
-    for (name, ip) in interface_addresses() {
+    for (index, (_name, ip)) in interface_addresses().into_iter().enumerate() {
         if ip.is_loopback() {
             continue;
         }
         let mut c = Candidate::new(CandidateType::Host, ip, port, 1);
-        c.foundation = name;
+        // RFC 5245 ice-char does not allow '-', '.' or '_' from interface names.
+        c.foundation = (index + 1).to_string();
         out.push(c);
     }
     out
@@ -528,5 +529,22 @@ mod tests {
         s.peer_controlling = Some(true);
         let msg = s.build_check(&candidate).unwrap();
         assert!(!attr_types(&msg).contains(&stun::ATTR_USE_CANDIDATE));
+    }
+
+    #[test]
+    fn host_candidates_use_ice_char_foundations() {
+        for c in host_candidates(51820) {
+            let line = c.to_ice_string();
+            let foundation = line
+                .strip_prefix("candidate:")
+                .unwrap()
+                .split_whitespace()
+                .next()
+                .unwrap();
+            assert!(!foundation.is_empty());
+            assert!(foundation
+                .chars()
+                .all(|ch| ch.is_ascii_alphanumeric() || ch == '+' || ch == '/'));
+        }
     }
 }
