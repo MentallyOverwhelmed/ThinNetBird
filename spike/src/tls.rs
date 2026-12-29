@@ -10,7 +10,6 @@
 use std::io::{self, Read, Write};
 use std::net::TcpStream;
 use std::os::fd::AsRawFd;
-use std::os::fd::IntoRawFd;
 
 mod ffi {
     extern "C" {
@@ -77,22 +76,25 @@ impl TlsStream {
         // the first packet skips the rule of the exit node.
         let socket =
             crate::resolve::connect_marked(host, port, crate::firewall::FW_MARK)?;
-        let raw = socket.into_raw_fd();
+        let raw = socket.as_raw_fd();
+        // Bound the handshake so an unanswered connection cannot hang a login
+        // or a reconnect forever.
+        let handshake_timeout = std::time::Duration::from_secs(15);
+        socket.set_read_timeout(Some(handshake_timeout))?;
+        socket.set_write_timeout(Some(handshake_timeout))?;
+
+        let host_c =
+            std::ffi::CString::new(host).map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
+        let alpn_c =
+            std::ffi::CString::new(alpn).map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
 
         let state: *mut core::ffi::c_void = unsafe { ffi::tnb_tls_new() };
         if state.is_null() {
-            unsafe {
-                libc::close(raw);
-            }
             return Err(io::Error::new(
                 io::ErrorKind::Other,
                 "the state of the connection could not be created",
             ));
         }
-        let host_c =
-            std::ffi::CString::new(host).map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
-        let alpn_c =
-            std::ffi::CString::new(alpn).map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
 
         // The certificates of the trust store of the system.
         if verify {
@@ -128,23 +130,28 @@ impl TlsStream {
                 }
             };
             unsafe {
-                libc::close(raw);
                 ffi::tnb_tls_free(state);
             }
             eprintln!("the handshake of TLS with {} failed: {}", host, detail);
             return Err(io::Error::new(io::ErrorKind::InvalidData, "the handshake of TLS failed"));
         }
+        // Callers set their own read/write timeouts after the handshake.
+        socket.set_read_timeout(None)?;
+        socket.set_write_timeout(None)?;
         Ok(TlsStream {
             state: State(state),
-            // The socket belongs to the library now, but the struct keeps
-            // it alive.
-            socket: unsafe { std::os::fd::FromRawFd::from_raw_fd(raw) },
+            socket,
         })
     }
 
     /// Sets the time the reads wait for the server.
     pub fn set_read_timeout(&self, timeout: Option<std::time::Duration>) -> io::Result<()> {
         self.socket.set_read_timeout(timeout)
+    }
+
+    /// Sets the time the writes wait for the server.
+    pub fn set_write_timeout(&self, timeout: Option<std::time::Duration>) -> io::Result<()> {
+        self.socket.set_write_timeout(timeout)
     }
 
     /// Keeps the TCP connection alive through NAT and notices a dead peer.

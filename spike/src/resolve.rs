@@ -318,6 +318,25 @@ mod tests {
         // The same answer, asked for the type of IPv6, has nothing.
         assert!(parse_answers(&msg, TYPE_AAAA).unwrap().is_empty());
     }
+        #[test]
+        fn tcp_connect_works_on_loopback_without_nonblocking() {
+            use std::io::{Read, Write};
+            let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+            let addr = listener.local_addr().unwrap();
+            let server = std::thread::spawn(move || {
+                let (mut s, _) = listener.accept().unwrap();
+                let mut buf = [0u8; 4];
+                s.read_exact(&mut buf).unwrap();
+                s.write_all(&buf).unwrap();
+            });
+            let mut stream = tcp_connect_timeout(addr, 0, std::time::Duration::from_secs(2)).unwrap();
+            stream.write_all(b"ping").unwrap();
+            let mut echoed = [0u8; 4];
+            stream.read_exact(&mut echoed).unwrap();
+            assert_eq!(&echoed, b"ping");
+            server.join().unwrap();
+        }
+
 }
 
 /// Connects to a server, trying the addresses of the name, marking the
@@ -347,12 +366,21 @@ pub fn connect_marked(
     }))
 }
 
-/// Creates a TCP socket, sets its mark and connects it.
+/// Creates a TCP socket, sets its mark and connects it with a deadline.
 ///
 /// `TcpStream::connect` creates and connects the socket in one step, so there
 /// is no place to set `SO_MARK` first: the socket is built by hand here.
 fn tcp_connect(addr: SocketAddr, mark: u32) -> io::Result<std::net::TcpStream> {
+    tcp_connect_timeout(addr, mark, std::time::Duration::from_secs(10))
+}
+
+fn tcp_connect_timeout(
+    addr: SocketAddr,
+    mark: u32,
+    timeout: std::time::Duration,
+) -> io::Result<std::net::TcpStream> {
     use std::os::fd::FromRawFd;
+    use std::time::Instant;
 
     const SO_MARK: libc::c_int = 36;
 
@@ -392,7 +420,7 @@ fn tcp_connect(addr: SocketAddr, mark: u32) -> io::Result<std::net::TcpStream> {
     };
 
     unsafe {
-        let fd = libc::socket(domain, libc::SOCK_STREAM | libc::SOCK_CLOEXEC, 0);
+        let fd = libc::socket(domain, libc::SOCK_STREAM | libc::SOCK_CLOEXEC | libc::SOCK_NONBLOCK, 0);
         if fd < 0 {
             return Err(io::Error::last_os_error());
         }
@@ -417,9 +445,73 @@ fn tcp_connect(addr: SocketAddr, mark: u32) -> io::Result<std::net::TcpStream> {
         );
         if rc != 0 {
             let e = io::Error::last_os_error();
+            if e.kind() != io::ErrorKind::WouldBlock
+                && e.raw_os_error() != Some(libc::EINPROGRESS)
+                && e.raw_os_error() != Some(libc::EINTR)
+            {
+                libc::close(fd);
+                return Err(e);
+            }
+            let deadline = Instant::now() + timeout;
+            loop {
+                let now = Instant::now();
+                if now >= deadline {
+                    libc::close(fd);
+                    return Err(io::Error::new(
+                        io::ErrorKind::TimedOut,
+                        "tcp connect timed out",
+                    ));
+                }
+                let remaining = (deadline - now).as_millis().min(i32::MAX as u128) as i32;
+                let mut pfd = libc::pollfd {
+                    fd,
+                    events: libc::POLLOUT,
+                    revents: 0,
+                };
+                let pr = libc::poll(&mut pfd, 1, remaining.max(1));
+                if pr < 0 {
+                    if io::Error::last_os_error().kind() == io::ErrorKind::Interrupted {
+                        continue;
+                    }
+                    let e = io::Error::last_os_error();
+                    libc::close(fd);
+                    return Err(e);
+                }
+                if pr == 0 {
+                    libc::close(fd);
+                    return Err(io::Error::new(
+                        io::ErrorKind::TimedOut,
+                        "tcp connect timed out",
+                    ));
+                }
+                break;
+            }
+            let mut err: libc::c_int = 0;
+            let mut len = std::mem::size_of::<libc::c_int>() as libc::socklen_t;
+            if libc::getsockopt(
+                fd,
+                libc::SOL_SOCKET,
+                libc::SO_ERROR,
+                &mut err as *mut _ as *mut libc::c_void,
+                &mut len,
+            ) != 0
+            {
+                let e = io::Error::last_os_error();
+                libc::close(fd);
+                return Err(e);
+            }
+            if err != 0 {
+                libc::close(fd);
+                return Err(io::Error::from_raw_os_error(err));
+            }
+        }
+        let flags = libc::fcntl(fd, libc::F_GETFL);
+        if flags < 0 || libc::fcntl(fd, libc::F_SETFL, flags & !libc::O_NONBLOCK) < 0 {
+            let e = io::Error::last_os_error();
             libc::close(fd);
             return Err(e);
         }
         Ok(std::net::TcpStream::from_raw_fd(fd))
     }
+
 }
