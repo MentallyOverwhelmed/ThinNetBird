@@ -3,7 +3,7 @@
 //! Implements RFC 1928 CONNECT and UDP ASSOCIATE. CONNECT forwards a stream
 //! through the tunnel; UDP ASSOCIATE lets a peer send and receive datagrams
 //! (for example Moonlight's RTSP/video/input sockets) through the same tunnel.
-//! No authentication is requested, so bind the port to a trusted network.
+//! No authentication is requested, so the listener binds to loopback only.
 
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 
@@ -30,7 +30,7 @@ pub fn start(port: u16) -> Result<(), String> {
     let mut addr: libc::sockaddr_in = unsafe { std::mem::zeroed() };
     addr.sin_family = libc::AF_INET as u16;
     addr.sin_port = port.to_be();
-    addr.sin_addr.s_addr = 0;
+    addr.sin_addr.s_addr = u32::from_ne_bytes([127, 0, 0, 1]);
     if unsafe {
         libc::bind(
             fd,
@@ -46,7 +46,7 @@ pub fn start(port: u16) -> Result<(), String> {
         unsafe { libc::close(fd) };
         return Err("socks: listen failed".to_string());
     }
-    eprintln!("socks5 proxy listening on {}", port);
+    eprintln!("socks5 proxy listening on 127.0.0.1:{}", port);
 
     crate::thread::spawn_named("tnb-socks", move || {
         loop {
