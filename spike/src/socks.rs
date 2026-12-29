@@ -215,48 +215,21 @@ fn connect(client: libc::c_int, target: Target) {
         Target::Domain(host, port) => (host, port),
     };
     let addrs = crate::resolve::resolve(&host, port).unwrap_or_default();
-    let addr = match addrs.first() {
-        Some(a) => *a,
-        None => {
-            reply(client, 0x04);
-            unsafe { libc::close(client) };
-            return;
-        }
-    };
-    let remote = unsafe { libc::socket(libc::AF_INET, libc::SOCK_STREAM, 0) };
-    if remote < 0 {
-        reply(client, 0x01);
+    if addrs.is_empty() {
+        reply(client, 0x04);
         unsafe { libc::close(client) };
         return;
     }
-    let mut sa: libc::sockaddr_in = unsafe { std::mem::zeroed() };
-    sa.sin_family = libc::AF_INET as u16;
-    match addr {
-        SocketAddr::V4(v4) => {
-            sa.sin_port = v4.port().to_be();
-            sa.sin_addr.s_addr = u32::from_ne_bytes(v4.ip().octets());
-        }
-        _ => {
-            unsafe {
-                libc::close(remote);
-                libc::close(client);
-            }
-            return;
+    let mut remote = -1;
+    for addr in addrs {
+        if let Some(fd) = connect_tcp(addr) {
+            remote = fd;
+            break;
         }
     }
-    if unsafe {
-        libc::connect(
-            remote,
-            &sa as *const _ as *const libc::sockaddr,
-            std::mem::size_of::<libc::sockaddr_in>() as libc::socklen_t,
-        )
-    } < 0
-    {
+    if remote < 0 {
         reply(client, 0x05);
-        unsafe {
-            libc::close(remote);
-            libc::close(client);
-        }
+        unsafe { libc::close(client) };
         return;
     }
     if !reply(client, 0x00) {
@@ -319,6 +292,62 @@ fn connect(client: libc::c_int, target: Target) {
         libc::close(remote);
         libc::close(client);
     }
+}
+
+fn sockaddr_bytes(addr: SocketAddr) -> (libc::c_int, Vec<u8>) {
+    match addr {
+        SocketAddr::V4(a) => {
+            let mut sin: libc::sockaddr_in = unsafe { std::mem::zeroed() };
+            sin.sin_family = libc::AF_INET as libc::sa_family_t;
+            sin.sin_port = a.port().to_be();
+            sin.sin_addr.s_addr = u32::from_ne_bytes(a.ip().octets());
+            let bytes = unsafe {
+                std::slice::from_raw_parts(
+                    &sin as *const libc::sockaddr_in as *const u8,
+                    std::mem::size_of::<libc::sockaddr_in>(),
+                )
+            }
+            .to_vec();
+            (libc::AF_INET, bytes)
+        }
+        SocketAddr::V6(a) => {
+            let mut sin6: libc::sockaddr_in6 = unsafe { std::mem::zeroed() };
+            sin6.sin6_family = libc::AF_INET6 as libc::sa_family_t;
+            sin6.sin6_port = a.port().to_be();
+            sin6.sin6_addr = libc::in6_addr {
+                s6_addr: a.ip().octets(),
+            };
+            sin6.sin6_scope_id = a.scope_id();
+            let bytes = unsafe {
+                std::slice::from_raw_parts(
+                    &sin6 as *const libc::sockaddr_in6 as *const u8,
+                    std::mem::size_of::<libc::sockaddr_in6>(),
+                )
+            }
+            .to_vec();
+            (libc::AF_INET6, bytes)
+        }
+    }
+}
+
+fn connect_tcp(addr: SocketAddr) -> Option<libc::c_int> {
+    let (domain, sa) = sockaddr_bytes(addr);
+    let fd = unsafe { libc::socket(domain, libc::SOCK_STREAM, 0) };
+    if fd < 0 {
+        return None;
+    }
+    if unsafe {
+        libc::connect(
+            fd,
+            sa.as_ptr() as *const libc::sockaddr,
+            sa.len() as libc::socklen_t,
+        )
+    } < 0
+    {
+        unsafe { libc::close(fd) };
+        return None;
+    }
+    Some(fd)
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -385,23 +414,60 @@ fn build_udp_reply(src: SocketAddr, payload: &[u8]) -> Vec<u8> {
     out
 }
 
-fn sockaddr_to_std(sa: &libc::sockaddr_in) -> SocketAddr {
-    let ip = Ipv4Addr::from(u32::from_be(sa.sin_addr.s_addr));
-    let port = u16::from_be(sa.sin_port);
-    SocketAddr::new(IpAddr::V4(ip), port)
+fn sockaddr_to_std(sa: &libc::sockaddr_storage) -> Option<SocketAddr> {
+    match sa.ss_family as libc::c_int {
+        libc::AF_INET => {
+            let sin = unsafe { &*(sa as *const _ as *const libc::sockaddr_in) };
+            let ip = Ipv4Addr::from(u32::from_be(sin.sin_addr.s_addr));
+            let port = u16::from_be(sin.sin_port);
+            Some(SocketAddr::new(IpAddr::V4(ip), port))
+        }
+        libc::AF_INET6 => {
+            let sin6 = unsafe { &*(sa as *const _ as *const libc::sockaddr_in6) };
+            let ip = Ipv6Addr::from(sin6.sin6_addr.s6_addr);
+            let port = u16::from_be(sin6.sin6_port);
+            Some(SocketAddr::new(IpAddr::V6(ip), port))
+        }
+        _ => None,
+    }
 }
 
-fn sockaddr_from_std(addr: SocketAddr) -> Option<libc::sockaddr_in> {
-    let mut sa: libc::sockaddr_in = unsafe { std::mem::zeroed() };
-    match addr {
-        SocketAddr::V4(v4) => {
-            sa.sin_family = libc::AF_INET as u16;
-            sa.sin_port = v4.port().to_be();
-            sa.sin_addr.s_addr = u32::from_ne_bytes(v4.ip().octets());
-            Some(sa)
-        }
-        SocketAddr::V6(_) => None,
+fn send_udp(fd4: libc::c_int, fd6: libc::c_int, dest: SocketAddr, data: &[u8]) {
+    let fd = match dest {
+        SocketAddr::V4(_) if fd4 >= 0 => fd4,
+        SocketAddr::V6(_) if fd6 >= 0 => fd6,
+        _ => return,
+    };
+    let (_, sa) = sockaddr_bytes(dest);
+    unsafe {
+        libc::sendto(
+            fd,
+            data.as_ptr() as *const libc::c_void,
+            data.len(),
+            0,
+            sa.as_ptr() as *const libc::sockaddr,
+            sa.len() as libc::socklen_t,
+        );
     }
+}
+
+fn recv_udp(fd: libc::c_int, buf: &mut [u8]) -> Option<(usize, SocketAddr)> {
+    let mut from: libc::sockaddr_storage = unsafe { std::mem::zeroed() };
+    let mut from_len = std::mem::size_of::<libc::sockaddr_storage>() as libc::socklen_t;
+    let n = unsafe {
+        libc::recvfrom(
+            fd,
+            buf.as_mut_ptr() as *mut libc::c_void,
+            buf.len(),
+            0,
+            &mut from as *mut _ as *mut libc::sockaddr,
+            &mut from_len,
+        )
+    };
+    if n <= 0 {
+        return None;
+    }
+    Some((n as usize, sockaddr_to_std(&from)?))
 }
 
 fn udp_associate(client: libc::c_int, requested: Target) {
@@ -422,20 +488,35 @@ fn udp_associate(client: libc::c_int, requested: Target) {
         return;
     }
     let relay = unsafe { libc::socket(libc::AF_INET, libc::SOCK_DGRAM, 0) };
-    let outbound = unsafe { libc::socket(libc::AF_INET, libc::SOCK_DGRAM, 0) };
-    if relay < 0 || outbound < 0 {
+    let outbound4 = unsafe { libc::socket(libc::AF_INET, libc::SOCK_DGRAM, 0) };
+    // IPv6 is optional: hosts with IPv6 disabled still get the IPv4 proxy.
+    let outbound6 = unsafe { libc::socket(libc::AF_INET6, libc::SOCK_DGRAM, 0) };
+    if relay < 0 || (outbound4 < 0 && outbound6 < 0) {
         reply(client, 0x01);
         unsafe {
             if relay >= 0 {
                 libc::close(relay);
             }
-            if outbound >= 0 {
-                libc::close(outbound);
+            if outbound4 >= 0 {
+                libc::close(outbound4);
+            }
+            if outbound6 >= 0 {
+                libc::close(outbound6);
             }
             libc::close(client);
         }
         return;
     }
+    let close_all = || unsafe {
+        libc::close(relay);
+        if outbound4 >= 0 {
+            libc::close(outbound4);
+        }
+        if outbound6 >= 0 {
+            libc::close(outbound6);
+        }
+        libc::close(client);
+    };
     local.sin_port = 0;
     if unsafe {
         libc::bind(
@@ -446,11 +527,7 @@ fn udp_associate(client: libc::c_int, requested: Target) {
     } < 0
     {
         reply(client, 0x01);
-        unsafe {
-            libc::close(relay);
-            libc::close(outbound);
-            libc::close(client);
-        }
+        close_all();
         return;
     }
     let mut bound: libc::sockaddr_in = unsafe { std::mem::zeroed() };
@@ -464,21 +541,13 @@ fn udp_associate(client: libc::c_int, requested: Target) {
     } < 0
     {
         reply(client, 0x01);
-        unsafe {
-            libc::close(relay);
-            libc::close(outbound);
-            libc::close(client);
-        }
+        close_all();
         return;
     }
     let ip_bytes = bound.sin_addr.s_addr.to_ne_bytes();
     let port = u16::from_be(bound.sin_port);
     if !reply_bound(client, ip_bytes, port) {
-        unsafe {
-            libc::close(relay);
-            libc::close(outbound);
-            libc::close(client);
-        }
+        close_all();
         return;
     }
 
@@ -495,11 +564,7 @@ fn udp_associate(client: libc::c_int, requested: Target) {
         )
     } < 0
     {
-        unsafe {
-            libc::close(relay);
-            libc::close(outbound);
-            libc::close(client);
-        }
+        close_all();
         return;
     }
     let client_ip = peer.sin_addr.s_addr;
@@ -507,35 +572,31 @@ fn udp_associate(client: libc::c_int, requested: Target) {
     let mut client_port = requested_port;
 
     let mut fds = [
-        libc::pollfd {
-            fd: client,
-            events: libc::POLLIN,
-            revents: 0,
-        },
-        libc::pollfd {
-            fd: relay,
-            events: libc::POLLIN,
-            revents: 0,
-        },
-        libc::pollfd {
-            fd: outbound,
-            events: libc::POLLIN,
-            revents: 0,
-        },
+        libc::pollfd { fd: client, events: libc::POLLIN, revents: 0 },
+        libc::pollfd { fd: relay, events: libc::POLLIN, revents: 0 },
+        libc::pollfd { fd: outbound4, events: libc::POLLIN, revents: 0 },
+        libc::pollfd { fd: outbound6, events: libc::POLLIN, revents: 0 },
     ];
     let mut buf = vec![0u8; 65_536];
+    let reply_dest = |client_ip: u32, client_port: u16| {
+        let mut dest: libc::sockaddr_in = unsafe { std::mem::zeroed() };
+        dest.sin_family = libc::AF_INET as u16;
+        dest.sin_addr.s_addr = client_ip;
+        dest.sin_port = client_port.to_be();
+        dest
+    };
     loop {
         for fd in &mut fds {
             fd.revents = 0;
         }
-        let rc = unsafe { libc::poll(fds.as_mut_ptr(), 3, 1000) };
+        let rc = unsafe { libc::poll(fds.as_mut_ptr(), 4, 1000) };
         if rc < 0 {
             if std::io::Error::last_os_error().kind() == std::io::ErrorKind::Interrupted {
                 continue;
             }
             break;
         }
-        if fds[0].revents & (libc::POLLHUP | libc::POLLERR) != 0 {
+        if fds[0].revents & (libc::POLLHUP | libc::POLLERR | libc::POLLNVAL) != 0 {
             break;
         }
         if fds[0].revents & libc::POLLIN != 0 {
@@ -543,9 +604,6 @@ fn udp_associate(client: libc::c_int, requested: Target) {
             if n <= 0 {
                 break;
             }
-        }
-        if fds[0].revents & libc::POLLNVAL != 0 {
-            break;
         }
         if fds[1].revents & libc::POLLIN != 0 {
             let mut from: libc::sockaddr_in = unsafe { std::mem::zeroed() };
@@ -583,61 +641,35 @@ fn udp_associate(client: libc::c_int, requested: Target) {
                             }
                         };
                         if let Some(dest) = dest {
-                            if let Some(sa) = sockaddr_from_std(dest) {
-                                unsafe {
-                                    libc::sendto(
-                                        outbound,
-                                        payload.as_ptr() as *const libc::c_void,
-                                        payload.len(),
-                                        0,
-                                        &sa as *const _ as *const libc::sockaddr,
-                                        std::mem::size_of::<libc::sockaddr_in>() as libc::socklen_t,
-                                    );
-                                }
-                            }
+                            send_udp(outbound4, outbound6, dest, payload);
                         }
                     }
                 }
             }
         }
-        if fds[2].revents & libc::POLLIN != 0 {
-            let mut from: libc::sockaddr_in = unsafe { std::mem::zeroed() };
-            let mut from_len = std::mem::size_of::<libc::sockaddr_in>() as libc::socklen_t;
-            let n = unsafe {
-                libc::recvfrom(
-                    outbound,
-                    buf.as_mut_ptr() as *mut libc::c_void,
-                    buf.len(),
-                    0,
-                    &mut from as *mut _ as *mut libc::sockaddr,
-                    &mut from_len,
-                )
-            };
-            if n > 0 && client_port != 0 {
-                let reply_pkt = build_udp_reply(sockaddr_to_std(&from), &buf[..n as usize]);
-                let dest: libc::sockaddr_in = unsafe { std::mem::zeroed() };
-                let mut dest = dest;
-                dest.sin_family = libc::AF_INET as u16;
-                dest.sin_addr.s_addr = client_ip;
-                dest.sin_port = client_port.to_be();
-                unsafe {
-                    libc::sendto(
-                        relay,
-                        reply_pkt.as_ptr() as *const libc::c_void,
-                        reply_pkt.len(),
-                        0,
-                        &dest as *const _ as *const libc::sockaddr,
-                        std::mem::size_of::<libc::sockaddr_in>() as libc::socklen_t,
-                    );
+        for i in 2..=3 {
+            if fds[i].fd < 0 || fds[i].revents & libc::POLLIN == 0 {
+                continue;
+            }
+            if let Some((n, from)) = recv_udp(fds[i].fd, &mut buf) {
+                if client_port != 0 {
+                    let reply_pkt = build_udp_reply(from, &buf[..n]);
+                    let dest = reply_dest(client_ip, client_port);
+                    unsafe {
+                        libc::sendto(
+                            relay,
+                            reply_pkt.as_ptr() as *const libc::c_void,
+                            reply_pkt.len(),
+                            0,
+                            &dest as *const _ as *const libc::sockaddr,
+                            std::mem::size_of::<libc::sockaddr_in>() as libc::socklen_t,
+                        );
+                    }
                 }
             }
         }
     }
-    unsafe {
-        libc::close(relay);
-        libc::close(outbound);
-        libc::close(client);
-    }
+    close_all();
 }
 
 #[cfg(test)]
@@ -731,4 +763,121 @@ mod tests {
         assert_eq!(payload, b"hello");
         drop(tcp);
     }
+    #[test]
+    fn connect_ipv6_target() {
+        use std::io::{Read, Write};
+        use std::time::Duration;
+
+        let listener = match std::net::TcpListener::bind(("[::1]", 0)) {
+            Ok(l) => l,
+            Err(_) => return, // host without IPv6 loopback
+        };
+        let target = listener.local_addr().unwrap();
+        std::thread::spawn(move || {
+            if let Ok((mut s, _)) = listener.accept() {
+                let mut buf = [0u8; 16];
+                if let Ok(n) = s.read(&mut buf) {
+                    let _ = s.write_all(&buf[..n]);
+                }
+            }
+        });
+
+        let probe = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let proxy_port = probe.local_addr().unwrap().port();
+        drop(probe);
+        start(proxy_port).unwrap();
+
+        let mut tcp = None;
+        for _ in 0..50 {
+            if let Ok(s) = std::net::TcpStream::connect(("127.0.0.1", proxy_port)) {
+                tcp = Some(s);
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let mut tcp = tcp.expect("proxy did not listen");
+        tcp.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+        tcp.write_all(&[5, 1, 0]).unwrap();
+        let mut resp = [0u8; 2];
+        tcp.read_exact(&mut resp).unwrap();
+        assert_eq!(resp, [5, 0]);
+
+        let mut req = vec![5, 1, 0, ATYP_IPV6];
+        req.extend_from_slice(&Ipv6Addr::LOCALHOST.octets());
+        req.extend_from_slice(&target.port().to_be_bytes());
+        tcp.write_all(&req).unwrap();
+        let mut reply = [0u8; 10];
+        tcp.read_exact(&mut reply).unwrap();
+        assert_eq!(reply[1], 0);
+
+        tcp.write_all(b"hello").unwrap();
+        let mut echoed = [0u8; 5];
+        tcp.read_exact(&mut echoed).unwrap();
+        assert_eq!(&echoed, b"hello");
+    }
+
+    #[test]
+    fn udp_associate_relays_ipv6_datagram() {
+        use std::io::{Read, Write};
+        use std::time::Duration;
+
+        let echo = match std::net::UdpSocket::bind(("[::1]", 0)) {
+            Ok(s) => s,
+            Err(_) => return, // host without IPv6 loopback
+        };
+        let echo_addr = echo.local_addr().unwrap();
+        std::thread::spawn(move || {
+            let mut buf = [0u8; 1024];
+            if let Ok((n, from)) = echo.recv_from(&mut buf) {
+                let _ = echo.send_to(&buf[..n], from);
+            }
+        });
+
+        let probe = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let proxy_port = probe.local_addr().unwrap().port();
+        drop(probe);
+        start(proxy_port).unwrap();
+
+        let mut tcp = None;
+        for _ in 0..50 {
+            if let Ok(s) = std::net::TcpStream::connect(("127.0.0.1", proxy_port)) {
+                tcp = Some(s);
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let mut tcp = tcp.expect("proxy did not listen");
+        tcp.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+        tcp.write_all(&[5, 1, 0]).unwrap();
+        let mut resp = [0u8; 2];
+        tcp.read_exact(&mut resp).unwrap();
+        assert_eq!(resp, [5, 0]);
+        tcp.write_all(&[5, 3, 0, 1, 0, 0, 0, 0, 0, 0]).unwrap();
+        let mut bound = [0u8; 10];
+        tcp.read_exact(&mut bound).unwrap();
+        let relay = SocketAddr::from((
+            [bound[4], bound[5], bound[6], bound[7]],
+            u16::from_be_bytes([bound[8], bound[9]]),
+        ));
+
+        let client = std::net::UdpSocket::bind(("127.0.0.1", 0)).unwrap();
+        client.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+        let mut pkt = vec![0, 0, 0, ATYP_IPV6];
+        pkt.extend_from_slice(&Ipv6Addr::LOCALHOST.octets());
+        pkt.extend_from_slice(&echo_addr.port().to_be_bytes());
+        pkt.extend_from_slice(b"v6");
+        client.send_to(&pkt, relay).unwrap();
+        let mut buf = [0u8; 64];
+        let (n, _) = client.recv_from(&mut buf).unwrap();
+        let (target, payload) = parse_udp_datagram(&buf[..n]).unwrap();
+        match target {
+            UdpTarget::V6(ip, port) => {
+                assert_eq!(Ipv6Addr::from(ip), Ipv6Addr::LOCALHOST);
+                assert_eq!(port, echo_addr.port());
+            }
+            other => panic!("unexpected target {:?}", other),
+        }
+        assert_eq!(payload, b"v6");
+    }
+
 }
