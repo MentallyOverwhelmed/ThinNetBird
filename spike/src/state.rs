@@ -6,7 +6,7 @@
 //! the tunnel is up in another process.
 
 use std::collections::BTreeMap;
-use std::io::Read;
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 
 /// Default location of the state file.
@@ -325,7 +325,7 @@ impl State {
     /// Writes the state to a file, creating the directory if needed.
     pub fn save(&self, path: &Path) -> std::io::Result<()> {
         if let Some(dir) = path.parent() {
-            std::fs::create_dir_all(dir)?;
+            private_dir(dir)?;
         }
         std::fs::write(path, self.serialize())
     }
@@ -395,18 +395,43 @@ pub fn key_path(state_path: &Path) -> PathBuf {
     dir.join("peer.key")
 }
 
+/// Creates a directory for the state with owner-only permissions.
+fn private_dir(dir: &Path) -> std::io::Result<()> {
+    if dir.as_os_str().is_empty() || dir.exists() {
+        return Ok(());
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        std::fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(dir)
+    }
+    #[cfg(not(unix))]
+    std::fs::create_dir_all(dir)
+}
+
 /// Writes the private key of the peer, with the permissions of a secret.
 pub fn save_key(state_path: &Path, key: &str) -> std::io::Result<()> {
     let path = key_path(state_path);
     if let Some(dir) = path.parent() {
-        std::fs::create_dir_all(dir)?;
+        private_dir(dir)?;
     }
-    std::fs::write(&path, key)?;
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let mut file = options.open(&path)?;
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        let _ = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600));
+        file.set_permissions(std::fs::Permissions::from_mode(0o600))?;
     }
+    file.write_all(key.as_bytes())?;
     Ok(())
 }
 
@@ -545,7 +570,7 @@ impl HostState {
     pub fn save(&self, state_path: &Path) -> std::io::Result<()> {
         let path = host_path(state_path);
         if let Some(dir) = path.parent() {
-            std::fs::create_dir_all(dir)?;
+            private_dir(dir)?;
         }
         std::fs::write(&path, self.serialize())
     }
@@ -638,5 +663,22 @@ mod tests {
         };
         let back = HostState::parse(&host.serialize());
         assert_eq!(back.dns, host.dns);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn private_key_is_written_with_owner_only_permissions() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = std::env::temp_dir().join(format!("tnb-key-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let state_path = dir.join("state.conf");
+        State::default().save(&state_path).unwrap();
+        save_key(&state_path, "secret").unwrap();
+        let key = key_path(&state_path);
+        assert_eq!(std::fs::read_to_string(&key).unwrap(), "secret");
+        assert_eq!(std::fs::metadata(&key).unwrap().permissions().mode() & 0o777, 0o600);
+        assert_eq!(std::fs::metadata(&dir).unwrap().permissions().mode() & 0o777, 0o700);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
