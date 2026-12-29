@@ -8,6 +8,8 @@
 
 /// The name of the protocol: the first thing the hash is computed with.
 const CONSTRUCTION: &[u8] = b"Noise_IKpsk2_25519_ChaChaPoly_BLAKE2s";
+/// The identifier of WireGuard mixed into the initial hash.
+const WG_IDENTIFIER: &[u8] = b"WireGuard v1 zx2c4 Jason@zx2c4.com";
 /// The label of the first message authentication code.
 const LABEL_MAC1: &[u8] = b"mac1----";
 /// The label of the cookie.
@@ -40,7 +42,10 @@ pub const RESPONSE_SIZE: usize = 92;
 
 /// The hash of the protocol, the start of every handshake.
 pub fn initial_hash() -> [u8; HASH_SIZE] {
-    blake2s(CONSTRUCTION)
+    let mut buf = Vec::with_capacity(HASH_SIZE + WG_IDENTIFIER.len());
+    buf.extend_from_slice(&initial_chain_key());
+    buf.extend_from_slice(WG_IDENTIFIER);
+    blake2s(&buf)
 }
 
 /// The key of the chain, the start of every handshake.
@@ -210,7 +215,9 @@ pub fn timestamp() -> [u8; TIMESTAMP_SIZE] {
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap_or_default();
     let mut out = [0u8; TIMESTAMP_SIZE];
-    out[..8].copy_from_slice(&(now.as_secs() as u64).to_be_bytes());
+    // TAI64N: the label starts at 2^62 plus the 10 leap seconds.
+    let secs = 0x4000_0000_0000_000a_u64.wrapping_add(now.as_secs());
+    out[..8].copy_from_slice(&secs.to_be_bytes());
     out[8..].copy_from_slice(&(now.subsec_nanos() as u32).to_be_bytes());
     out
 }
@@ -253,6 +260,18 @@ pub const PUBLIC_KEY_SIZE: usize = PUBKEY_SIZE;
 #[cfg(test)]
 mod vector_tests {
     use crate::wg::noise::*;
+
+    #[test]
+    fn initial_hash_matches_wireguard() {
+        assert_eq!(
+            initial_hash(),
+            [
+                0x22, 0x11, 0xb3, 0x61, 0x08, 0x1a, 0xc5, 0x66, 0x69, 0x12, 0x43, 0xdb, 0x45,
+                0x8a, 0xd5, 0x32, 0x2d, 0x9c, 0x6c, 0x66, 0x22, 0x93, 0xe8, 0xb7, 0x0e, 0xe1,
+                0x9c, 0x65, 0xba, 0x07, 0x9e, 0xf3,
+            ]
+        );
+    }
 
     #[test]
     fn vectors() {

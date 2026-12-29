@@ -155,8 +155,6 @@ pub struct Device {
     pub peers: HashMap<[u8; 32], Peer>,
     /// The index of the next message of this side.
     next_index: u32,
-    /// The key of the first message authentication code.
-    mac1_key: [u8; HASH_SIZE],
     /// The key of the cookie.
     #[allow(dead_code)]
     cookie_key: [u8; HASH_SIZE],
@@ -173,7 +171,6 @@ impl Device {
     pub fn new(private: [u8; 32]) -> Device {
         let public = noise::public_key(&private);
         Device {
-            mac1_key: noise::mac1_key(&public),
             cookie_key: noise::cookie_key(&public),
             private,
             public,
@@ -307,7 +304,7 @@ impl Device {
         msg.extend_from_slice(&ts_enc);
         // The first message authentication code covers the message up to
         // the place where it is written.
-        let mac1 = noise::blake2s128(&self.mac1_key, &msg);
+        let mac1 = noise::blake2s128(&noise::mac1_key(&peer_public), &msg);
         msg.extend_from_slice(&mac1);
         // The second one is empty: the client does not use cookies.
         msg.extend_from_slice(&[0u8; MAC_SIZE]);
@@ -452,7 +449,7 @@ impl Device {
         response.extend_from_slice(&hs.remote_index.to_le_bytes());
         response.extend_from_slice(&local_ephemeral_public);
         response.extend_from_slice(&empty);
-        let mac1 = noise::blake2s128(&self.mac1_key, &response);
+        let mac1 = noise::blake2s128(&noise::mac1_key(&peer_public), &response);
         response.extend_from_slice(&mac1);
         response.extend_from_slice(&[0u8; MAC_SIZE]);
 
@@ -651,8 +648,8 @@ mod tests {
 
         let expected = "01000000373959194d5bab89b0733d9d8dcecf04f321c90b761b7765a6bdb2bddbfad3\
 e7abdf1f66001c5882f501a337c5b181043e575895d253b955072ccb93404cc4f64833\
-d0a1d35134ab5f09e7f7a0e3b34517b763a34594b48d6e69ed416921e617c124642fff\
-52fb4c6b56e7d58b2479638009041a3f85a30bc8c50f2040c68d550000000000000000\
+d0a1dae8d63d992610cc0cfa0a6548ca20fe4594b48d6e69ed416921e617f5b6200620\
+f06ce8abe2a7e91e129c9a885226c6a4dd977a15ca29563ff0ee560000000000000000\
 0000000000000000";
         let expected: Vec<u8> = expected
             .chars()
@@ -683,8 +680,8 @@ d0a1d35134ab5f09e7f7a0e3b34517b763a34594b48d6e69ed416921e617c124642fff\
 
         let message = "01000000373959194d5bab89b0733d9d8dcecf04f321c90b761b7765a6bdb2bddbfad3\
 e7abdf1f6681b799f9d8261a3afb42adb7a6953e055cdaa0ed896b3089894a7dff1b10\
-5998baffaba13f03d33753fa2b75a88d25b7b761a96813783763d6db6c505eb29b330b\
-c098fbea7437c40bd5978b15a79419a4d6e0ee94e6eec277bfecec0000000000000000\
+599829ab5e0811ff038a3641968f6b22e413b761a96813783763d6db6c514685ac3bdf\
+ce9d3c24e47ae3b6dc73b630320113c2859619534173ed3027df820000000000000000\
 0000000000000000";
         let message: Vec<u8> = message
             .chars()
@@ -695,7 +692,6 @@ c098fbea7437c40bd5978b15a79419a4d6e0ee94e6eec277bfecec0000000000000000\
             .map(|c| u8::from_str_radix(std::str::from_utf8(c).unwrap(), 16).unwrap())
             .collect();
 
-        eprintln!("r-len {}", message.len());
         let mut device = Device::new(our_priv);
         if crate::debug::on("WG") {
             let mut eph = [0u8; 32];
