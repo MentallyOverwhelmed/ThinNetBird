@@ -1247,10 +1247,13 @@ fn live_state(c: &Cli) -> Option<State> {
 /// Enrolls the peer without keeping the tunnel up.
 fn cmd_logout(c: &Cli) {
     let (host, _) = credentials(c);
-    println!("deregistered from {}", host);
     State::remove(&c.state_path());
     // The peer is gone: the key is of no use any more.
     state::remove_key(&c.state_path());
+    println!(
+        "removed the local state and key; the peer is still registered on {} (delete it in the dashboard)",
+        host
+    );
 }
 
 /// Lists the peers of the network.

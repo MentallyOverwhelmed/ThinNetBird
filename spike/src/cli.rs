@@ -987,7 +987,7 @@ Flags:
 /// The help of the `deregister` command.
 pub fn usage_deregister() {
     println!(
-        "This command will deregister the current peer from the NetBird management service and all associated configuration. Use with caution as this will remove the peer from the network.
+        "This command removes the local state and private key of this peer. It does not delete the peer on the management server; remove it from the dashboard to revoke it there.
 
 Usage:
   thinnetbird deregister [flags]
