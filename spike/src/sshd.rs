@@ -1,109 +1,1348 @@
-//! The SSH server of the peer.
+//! Managed SSH server with JWT authentication.
 //!
-//! The official client embeds an SSH server (with the SFTP subsystem and
-//! the JWT authentication of the management server). Here the sshd of the
-//! system does the same job, configured to listen only on the tunnel
-//! interface, and the size of the client does not grow.
+//! When the management server enables SSH on this peer and `--allow-server-ssh`
+//! was given, the client runs system sshd on the overlay address. Password
+//! authentication is handled by `pam_exec`, which calls `thinnetbird ssh-auth`
+//! with the JWT. The helper verifies the JWT against the issuer's JWKS and
+//! checks the hashed user ID against the machine users of the network map.
 
-use std::io::Write;
-use std::net::TcpStream;
-use crate::proc::{Command, Stdio};
+use std::collections::BTreeMap;
+use std::io::{Read, Write};
+use std::path::Path;
+use std::process::Command;
+use std::sync::{Mutex, OnceLock};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-/// Starts the SSH server on the tunnel interface.
-///
-/// The server only listens on the tunnel, so it is not reachable from the
-/// local networks.
-pub fn start(iface: &str, disable_auth: bool) -> Result<(), String> {
-    let config = format!(
-        "Port 22\n\
-         ListenAddress {}\n\
-         HostKey /etc/ssh/ssh_host_ed25519_key\n\
-         PidFile /run/thinnetbird-sshd.pid\n\
-         UsePAM no\n\
-         X11Forwarding no\n\
-         AllowTcpForwarding yes\n\
-         PermitRootLogin yes\n\
-         PasswordAuthentication {}\n\
-         PubkeyAuthentication {}\n\
-         Subsystem sftp /usr/lib/openssh/sftp-server\n",
-        overlay_address(iface),
-        if disable_auth { "no" } else { "yes" },
-        if disable_auth { "no" } else { "yes" },
-    );
-    let path = "/run/thinnetbird-sshd.conf";
-    let mut file = std::fs::File::create(path).map_err(|e| format!("sshd config: {}", e))?;
-    file.write_all(config.as_bytes())
-        .map_err(|e| format!("sshd config: {}", e))?;
+use crate::client::Options;
+use crate::pb;
 
-    // The host key is generated when it does not exist.
-    if !std::path::Path::new("/etc/ssh/ssh_host_ed25519_key").exists() {
-        let _ = Command::new("ssh-keygen")
-            .args(["-q", "-t", "ed25519", "-N", "", "-f", "/etc/ssh/ssh_host_ed25519_key"])
-            .stdout(Stdio::Null)
-            .stderr(Stdio::Null)
-            .status();
+const SSHD_CONFIG: &str = "/run/thinnetbird-sshd.conf";
+const SSHD_PID: &str = "/run/thinnetbird-sshd.pid";
+const PAM_CONFIG: &str = "/etc/pam.d/thinnetbird-sshd";
+const AUTH_CONFIG: &str = "/run/thinnetbird-ssh-auth.json";
+
+struct Running {
+    sshd_config: Vec<u8>,
+    sshd_pid: Option<i32>,
+}
+
+static RUNNING: OnceLock<Mutex<Option<Running>>> = OnceLock::new();
+
+fn state() -> &'static Mutex<Option<Running>> {
+    RUNNING.get_or_init(|| Mutex::new(None))
+}
+
+/// Starts, updates or stops the SSH server for a network map.
+pub fn apply(_iface: &str, opts: &Options, nm: &pb::NetworkMap) {
+    let mut guard = match state().lock() {
+        Ok(g) => g,
+        Err(e) => e.into_inner(),
+    };
+    let ssh_config = nm
+        .peer_config
+        .as_ref()
+        .and_then(|pc| pc.ssh_config.as_ref());
+    let enabled = opts.allow_server_ssh
+        && ssh_config.map(|c| c.ssh_enabled).unwrap_or(false);
+
+    if !enabled {
+        stop_locked(&mut guard);
+        return;
     }
 
-    let out = Command::new("/usr/sbin/sshd")
-        .arg("-f")
+    let auth_json = match build_auth_config(nm) {
+        Ok(s) => s,
+        Err(e) => {
+            eprintln!("sshd: {}", e);
+            stop_locked(&mut guard);
+            return;
+        }
+    };
+
+    let our_ip = nm
+        .peer_config
+        .as_ref()
+        .map(|pc| pc.address.split('/').next().unwrap_or("").to_string())
+        .unwrap_or_default();
+    if our_ip.is_empty() {
+        eprintln!("sshd: the peer has no overlay address");
+        stop_locked(&mut guard);
+        return;
+    }
+
+    let exe = match std::env::current_exe() {
+        Ok(p) => p,
+        Err(e) => {
+            eprintln!("sshd: could not find the executable path: {}", e);
+            stop_locked(&mut guard);
+            return;
+        }
+    };
+    let exe = exe.to_string_lossy().to_string();
+    if exe.chars().any(|c| c.is_whitespace()) || AUTH_CONFIG.chars().any(|c| c.is_whitespace()) {
+        eprintln!("sshd: the executable or config path contains whitespace");
+        stop_locked(&mut guard);
+        return;
+    }
+
+    let sshd_config = format!(
+        "Port 22\n\
+ListenAddress {}\n\
+HostKey /etc/ssh/ssh_host_ed25519_key\n\
+PidFile {}\n\
+UsePAM yes\n\
+PAMServiceName thinnetbird-sshd\n\
+PasswordAuthentication yes\n\
+PubkeyAuthentication no\n\
+KbdInteractiveAuthentication no\n\
+ChallengeResponseAuthentication no\n\
+PermitEmptyPasswords no\n\
+PermitRootLogin no\n\
+UseDNS no\n\
+AllowTcpForwarding no\n\
+AllowStreamLocalForwarding no\n\
+X11Forwarding no\n\
+AllowAgentForwarding no\n\
+PermitTunnel no\n\
+PrintMotd no\n\
+",
+        our_ip, SSHD_PID
+    );
+    let pam_config = format!(
+        "# Generated by thinnetbird\n\
+auth required pam_exec.so quiet expose_authtok {} ssh-auth {}\n\
+account required pam_permit.so\n\
+session required pam_permit.so\n",
+        exe, AUTH_CONFIG
+    );
+
+    let current = guard.as_ref();
+    let same = current
+        .map(|r| r.sshd_config == sshd_config.as_bytes() && is_running(r.sshd_pid))
+        .unwrap_or(false);
+    if same {
+        if let Err(e) = write_atomic(AUTH_CONFIG, auth_json.as_bytes(), 0o644) {
+            eprintln!("sshd: could not write the SSH auth config: {}", e);
+            stop_locked(&mut guard);
+        }
+        return;
+    }
+    stop_locked(&mut guard);
+
+    if let Err(e) = ensure_host_key() {
+        eprintln!("sshd: {}", e);
+        return;
+    }
+    if let Err(e) = write_atomic(AUTH_CONFIG, auth_json.as_bytes(), 0o644) {
+        eprintln!("sshd: could not write the SSH auth config: {}", e);
+        remove_runtime_files();
+        return;
+    }
+    if let Err(e) = write_atomic(PAM_CONFIG, pam_config.as_bytes(), 0o644) {
+        eprintln!("sshd: could not write the PAM config: {}", e);
+        return;
+    }
+    if let Err(e) = write_atomic(SSHD_CONFIG, sshd_config.as_bytes(), 0o644) {
+        eprintln!("sshd: could not write sshd config: {}", e);
+        return;
+    }
+    let sshd = if Path::new("/usr/sbin/sshd").exists() {
+        "/usr/sbin/sshd"
+    } else if Path::new("/usr/local/sbin/sshd").exists() {
+        "/usr/local/sbin/sshd"
+    } else {
+        eprintln!("sshd: /usr/sbin/sshd is not installed");
+        remove_runtime_files();
+        return;
+    };
+    let out = Command::new(sshd).arg("-f").arg(SSHD_CONFIG).output();
+    match out {
+        Ok(o) if o.status.success() => {
+            let pid = read_pid();
+            if pid.is_none() {
+                eprintln!("sshd: started but no pid file was written");
+                stop_locked(&mut guard);
+                return;
+            }
+            *guard = Some(Running {
+                sshd_config: sshd_config.into_bytes(),
+                sshd_pid: pid,
+            });
+        }
+        Ok(o) => {
+            eprintln!(
+                "sshd: start failed: {}",
+                String::from_utf8_lossy(&o.stderr).trim()
+            );
+            remove_runtime_files();
+        }
+        Err(e) => {
+            eprintln!("sshd: start failed: {}", e);
+            remove_runtime_files();
+        }
+    }
+}
+
+/// Stops the managed SSH server and removes its runtime configuration.
+pub fn stop() {
+    let mut guard = match state().lock() {
+        Ok(g) => g,
+        Err(e) => e.into_inner(),
+    };
+    stop_locked(&mut guard);
+}
+
+fn stop_locked(guard: &mut Option<Running>) {
+    let pid = guard
+        .as_ref()
+        .and_then(|r| r.sshd_pid)
+        .or_else(read_pid);
+    if let Some(pid) = pid {
+        let ours = guard.is_some() || is_managed_sshd(pid);
+        if ours && pid > 1 && is_running(Some(pid)) {
+            unsafe {
+                libc::kill(pid, libc::SIGTERM);
+            }
+            for _ in 0..50 {
+                if !is_running(Some(pid)) {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            if is_running(Some(pid)) {
+                unsafe {
+                    libc::kill(pid, libc::SIGKILL);
+                }
+            }
+        }
+    }
+    *guard = None;
+    remove_runtime_files();
+}
+
+fn remove_runtime_files() {
+    let _ = std::fs::remove_file(SSHD_CONFIG);
+    let _ = std::fs::remove_file(SSHD_PID);
+    let _ = std::fs::remove_file(PAM_CONFIG);
+    let _ = std::fs::remove_file(AUTH_CONFIG);
+}
+
+fn read_pid() -> Option<i32> {
+    std::fs::read_to_string(SSHD_PID)
+        .ok()
+        .and_then(|s| s.trim().parse::<i32>().ok())
+}
+
+fn is_managed_sshd(pid: i32) -> bool {
+    std::fs::read(format!("/proc/{}/cmdline", pid))
+        .map(|c| String::from_utf8_lossy(&c).contains(SSHD_CONFIG))
+        .unwrap_or(false)
+}
+
+fn is_running(pid: Option<i32>) -> bool {
+    let Some(pid) = pid else { return false };
+    if pid <= 0 {
+        return false;
+    }
+    let rc = unsafe { libc::kill(pid, 0) };
+    if rc == 0 {
+        return true;
+    }
+    std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)
+}
+
+fn ensure_host_key() -> Result<(), String> {
+    let path = Path::new("/etc/ssh/ssh_host_ed25519_key");
+    if path.exists() {
+        return Ok(());
+    }
+    let _ = std::fs::create_dir_all("/etc/ssh");
+    let out = Command::new("ssh-keygen")
+        .args(["-q", "-t", "ed25519", "-N", "", "-f"])
         .arg(path)
-        .stdout(Stdio::Null)
-        .stderr(Stdio::Piped)
         .output()
-        .map_err(|e| format!("sshd: {}", e))?;
+        .map_err(|e| format!("ssh-keygen failed: {}", e))?;
     if !out.status.success() {
         return Err(format!(
-            "sshd did not start: {}",
-            String::from_utf8_lossy(&out.stderr).trim_ascii()
+            "ssh-keygen failed: {}",
+            String::from_utf8_lossy(&out.stderr).trim()
         ));
     }
     Ok(())
 }
 
-/// Stops the SSH server.
-pub fn stop() {
-    let _ = Command::new("/usr/sbin/sshd")
-        .arg("-f")
-        .arg("/run/thinnetbird-sshd.conf")
-        .arg("-o")
-        .arg("PidFile=none")
-        .stdout(Stdio::Null)
-        .stderr(Stdio::Null)
-        .status();
-    let _ = std::fs::remove_file("/run/thinnetbird-sshd.conf");
+fn write_atomic(path: &str, data: &[u8], mode: u32) -> Result<(), String> {
+    use std::os::unix::fs::OpenOptionsExt;
+    let tmp = format!("{}.tmp.{}", path, std::process::id());
+    let mut f = std::fs::OpenOptions::new()
+        .create(true)
+        .truncate(true)
+        .write(true)
+        .mode(mode)
+        .open(&tmp)
+        .map_err(|e| e.to_string())?;
+    use std::os::unix::fs::PermissionsExt;
+    f.set_permissions(std::fs::Permissions::from_mode(mode))
+        .map_err(|e| e.to_string())?;
+    f.write_all(data).map_err(|e| e.to_string())?;
+    f.flush().map_err(|e| e.to_string())?;
+    drop(f);
+    std::fs::rename(&tmp, path).map_err(|e| {
+        let _ = std::fs::remove_file(&tmp);
+        e.to_string()
+    })
 }
 
-/// The overlay address of the interface, which is the one the server
-/// listens on.
-fn overlay_address(iface: &str) -> String {
-    // The address is read from the kernel: the interface has it as the
-    // first one.
-    if let Ok(out) = Command::new("ip")
-        .args(["-4", "-o", "addr", "show", "dev", iface])
-        .output()
+// --------------------------------------------------------------------
+// Configuration written from the network map and read by the PAM helper.
+// --------------------------------------------------------------------
+
+fn build_auth_config(nm: &pb::NetworkMap) -> Result<String, String> {
+    let ssh_config = nm
+        .peer_config
+        .as_ref()
+        .and_then(|pc| pc.ssh_config.as_ref())
+        .ok_or("the map has no SSH config")?;
+    let jwt = ssh_config
+        .jwt_config
+        .as_ref()
+        .ok_or("the SSH config has no JWT config")?;
+    if jwt.issuer.is_empty() {
+        return Err("the JWT config has no issuer".into());
+    }
+    if jwt.keys_location.is_empty() {
+        return Err("the JWT config has no keys location".into());
+    }
+    let mut audiences = jwt.audiences.clone();
+    if audiences.is_empty() && !jwt.audience.is_empty() {
+        audiences.push(jwt.audience.clone());
+    }
+    if audiences.is_empty() {
+        return Err("the JWT config has no audience".into());
+    }
+    let max_token_age = if jwt.max_token_age > 0 {
+        jwt.max_token_age as u64
+    } else {
+        600
+    };
+    let ssh_auth = nm.ssh_auth.as_ref();
+    let user_id_claim = ssh_auth
+        .map(|a| a.user_id_claim.as_str())
+        .filter(|s| !s.is_empty())
+        .unwrap_or("sub")
+        .to_string();
+
+    let mut authorized: Vec<String> = Vec::new();
+    if let Some(a) = ssh_auth {
+        for h in &a.authorized_users {
+            authorized.push(hex_encode(h));
+        }
+    }
+    let mut machine_users: BTreeMap<String, Vec<u32>> = BTreeMap::new();
+    if let Some(a) = ssh_auth {
+        for (user, idx) in &a.machine_users {
+            if user == "root" {
+                continue;
+            }
+            if !valid_name(user) {
+                continue;
+            }
+            machine_users.insert(user.clone(), idx.indexes.clone());
+        }
+    }
+
+    let mut out = String::from("{\"issuer\":");
+    push_json_string(&mut out, &jwt.issuer);
+    out.push_str(",\"audiences\":[");
+    for (i, a) in audiences.iter().enumerate() {
+        if i > 0 {
+            out.push(',');
+        }
+        push_json_string(&mut out, a);
+    }
+    out.push_str("],\"keys_location\":");
+    push_json_string(&mut out, &jwt.keys_location);
+    out.push_str(&format!(",\"max_token_age\":{}", max_token_age));
+    out.push_str(",\"user_id_claim\":");
+    push_json_string(&mut out, &user_id_claim);
+    out.push_str(",\"authorized_users\":[");
+    for (i, h) in authorized.iter().enumerate() {
+        if i > 0 {
+            out.push(',');
+        }
+        push_json_string(&mut out, h);
+    }
+    out.push_str("],\"machine_users\":{");
+    for (i, (user, idxs)) in machine_users.iter().enumerate() {
+        if i > 0 {
+            out.push(',');
+        }
+        push_json_string(&mut out, user);
+        out.push_str(":[");
+        for (j, idx) in idxs.iter().enumerate() {
+            if j > 0 {
+                out.push(',');
+            }
+            out.push_str(&idx.to_string());
+        }
+        out.push(']');
+    }
+    out.push_str("}}");
+    Ok(out)
+}
+
+fn valid_name(s: &str) -> bool {
+    !s.is_empty() && !s.chars().any(|c| c.is_control())
+}
+
+fn push_json_string(out: &mut String, s: &str) {
+    out.push('"');
+    for c in s.chars() {
+        match c {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if c < ' ' => out.push_str(&format!("\\u{:04x}", c as u32)),
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+}
+
+fn hex_encode(data: &[u8]) -> String {
+    let mut out = String::with_capacity(data.len() * 2);
+    for b in data {
+        out.push_str(&format!("{:02x}", b));
+    }
+    out
+}
+
+fn hex_decode16(s: &str) -> Option<Vec<u8>> {
+    if s.len() != 32 {
+        return None;
+    }
+    let bytes = s.as_bytes();
+    let mut out = Vec::with_capacity(16);
+    for i in (0..32).step_by(2) {
+        let hi = (bytes[i] as char).to_digit(16)?;
+        let lo = (bytes[i + 1] as char).to_digit(16)?;
+        out.push(((hi << 4) | lo) as u8);
+    }
+    Some(out)
+}
+
+// --------------------------------------------------------------------
+// PAM helper entry point.
+// --------------------------------------------------------------------
+
+/// Runs `thinnetbird ssh-auth <config>`: reads the password (JWT) from stdin
+/// and exits 0 only when the token authorizes the PAM user.
+pub fn ssh_auth_main(args: &[String]) {
+    if args.len() < 1 {
+        std::process::exit(1);
+    }
+    let path = &args[0];
+    let user = std::env::var("PAM_USER").unwrap_or_default();
+    if user.is_empty() {
+        std::process::exit(1);
+    }
+    let mut token = String::new();
+    if std::io::stdin().read_to_string(&mut token).is_err() {
+        std::process::exit(1);
+    }
+    let token = token.trim();
+    if token.is_empty() || token.len() > 64 * 1024 {
+        std::process::exit(1);
+    }
+    let config_text = match std::fs::read_to_string(path) {
+        Ok(s) => s,
+        Err(_) => std::process::exit(1),
+    };
+    let cfg = match AuthFile::parse(&config_text) {
+        Ok(c) => c,
+        Err(_) => std::process::exit(1),
+    };
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    match authenticate(token, &cfg, now) {
+        Ok(user_id) => {
+            if authorize(&cfg, &user_id, &user) {
+                std::process::exit(0);
+            }
+            std::process::exit(1);
+        }
+        Err(_) => std::process::exit(1),
+    }
+}
+
+struct AuthFile {
+    issuer: String,
+    audiences: Vec<String>,
+    keys_location: String,
+    max_token_age: u64,
+    user_id_claim: String,
+    authorized_users: Vec<Vec<u8>>,
+    machine_users: BTreeMap<String, Vec<u32>>,
+}
+
+impl AuthFile {
+    fn parse(text: &str) -> Result<Self, String> {
+        let root = Json::parse(text)?;
+        let obj = root.as_object().ok_or("config is not an object")?;
+        let issuer = obj
+            .get("issuer")
+            .and_then(|v| v.as_str())
+            .filter(|s| !s.is_empty())
+            .ok_or("missing issuer")?
+            .to_string();
+        let keys_location = obj
+            .get("keys_location")
+            .and_then(|v| v.as_str())
+            .filter(|s| !s.is_empty())
+            .ok_or("missing keys_location")?
+            .to_string();
+        let audiences = obj
+            .get("audiences")
+            .and_then(|v| v.as_array())
+            .ok_or("missing audiences")?
+            .iter()
+            .filter_map(|v| v.as_str().map(|s| s.to_string()))
+            .filter(|s| !s.is_empty())
+            .collect::<Vec<_>>();
+        if audiences.is_empty() {
+            return Err("empty audiences".into());
+        }
+        let max_token_age = obj
+            .get("max_token_age")
+            .and_then(|v| v.as_u64())
+            .filter(|&v| v > 0)
+            .unwrap_or(600);
+        let user_id_claim = obj
+            .get("user_id_claim")
+            .and_then(|v| v.as_str())
+            .filter(|s| !s.is_empty())
+            .unwrap_or("sub")
+            .to_string();
+        let mut authorized_users = Vec::new();
+        if let Some(arr) = obj.get("authorized_users").and_then(|v| v.as_array()) {
+            for v in arr {
+                if let Some(h) = v.as_str().and_then(hex_decode16) {
+                    authorized_users.push(h);
+                }
+            }
+        }
+        let mut machine_users = BTreeMap::new();
+        if let Some(map) = obj.get("machine_users").and_then(|v| v.as_object()) {
+            for (user, v) in map {
+                if !valid_name(user) || user == "root" {
+                    continue;
+                }
+                if let Some(idxs) = v.as_array() {
+                    let list: Vec<u32> = idxs
+                        .iter()
+                        .filter_map(|i| i.as_u64())
+                        .filter(|&i| i <= u32::MAX as u64)
+                        .map(|i| i as u32)
+                        .collect();
+                    if !list.is_empty() {
+                        machine_users.insert(user.clone(), list);
+                    }
+                }
+            }
+        }
+        Ok(AuthFile {
+            issuer,
+            audiences,
+            keys_location,
+            max_token_age,
+            user_id_claim,
+            authorized_users,
+            machine_users,
+        })
+    }
+}
+
+fn authenticate(token: &str, cfg: &AuthFile, now: u64) -> Result<String, String> {
+    let jwks = http_get(&cfg.keys_location)?;
+    validate_jwt(token, cfg, &jwks, now)
+}
+
+fn authorize(cfg: &AuthFile, user_id: &str, os_user: &str) -> bool {
+    if user_id.is_empty() || os_user.is_empty() || os_user == "root" {
+        return false;
+    }
+    let mut hasher = crate::blake2b::Blake2b::new(&[], 16);
+    hasher.update(user_id.as_bytes());
+    let hash = hasher.finalize();
+    let Some(index) = cfg
+        .authorized_users
+        .iter()
+        .position(|h| h.as_slice() == hash.as_slice())
+    else {
+        return false;
+    };
+    let index = index as u32;
+    if cfg
+        .machine_users
+        .get("*")
+        .map(|v| v.contains(&index))
+        .unwrap_or(false)
     {
-        let text = String::from_utf8_lossy(&out.stdout).to_string();
-        for token in text.split_ascii_whitespace() {
-            if token.contains('/')
-                && token
-                    .split('/')
-                    .next()
-                    .unwrap_or("")
-                    .parse::<std::net::Ipv4Addr>()
-                    .is_ok()
+        return true;
+    }
+    cfg.machine_users
+        .get(os_user)
+        .map(|v| v.contains(&index))
+        .unwrap_or(false)
+}
+
+// --------------------------------------------------------------------
+// JWT verification.
+// --------------------------------------------------------------------
+
+mod ffi {
+    extern "C" {
+        fn tnb_verify_jwt(
+            key: *const u8,
+            key_len: usize,
+            hash: *const u8,
+            sig: *const u8,
+            sig_len: usize,
+            alg: i32,
+        ) -> i32;
+    }
+
+    pub fn verify(key: &[u8], hash: &[u8], sig: &[u8], alg: i32) -> bool {
+        unsafe { tnb_verify_jwt(key.as_ptr(), key.len(), hash.as_ptr(), sig.as_ptr(), sig.len(), alg) == 0 }
+    }
+}
+
+fn validate_jwt(
+    token: &str,
+    cfg: &AuthFile,
+    jwks_json: &str,
+    now: u64,
+) -> Result<String, String> {
+    let mut parts = token.split('.');
+    let header_b64 = parts.next().ok_or("missing header")?;
+    let payload_b64 = parts.next().ok_or("missing payload")?;
+    let sig_b64 = parts.next().ok_or("missing signature")?;
+    if parts.next().is_some() {
+        return Err("too many parts".into());
+    }
+    let header_raw = b64url_decode(header_b64)?;
+    let payload_raw = b64url_decode(payload_b64)?;
+    let signature = b64url_decode(sig_b64)?;
+    let header = Json::parse(&String::from_utf8(header_raw).map_err(|_| "header not utf8")?)?;
+    let claims = Json::parse(&String::from_utf8(payload_raw).map_err(|_| "payload not utf8")?)?;
+    let hobj = header.as_object().ok_or("header not object")?;
+    let alg = hobj
+        .get("alg")
+        .and_then(|v| v.as_str())
+        .ok_or("missing alg")?;
+    let kid = hobj.get("kid").and_then(|v| v.as_str());
+    let signed = format!("{}.{}", header_b64, payload_b64);
+    let hash = crate::hash::sha256(signed.as_bytes());
+
+    let jwks = Json::parse(jwks_json)?;
+    let keys = jwks
+        .as_object()
+        .and_then(|o| o.get("keys"))
+        .and_then(|v| v.as_array())
+        .ok_or("JWKS has no keys")?;
+    let mut verified = false;
+    for key in keys {
+        let Some(kobj) = key.as_object() else {
+            continue;
+        };
+        let key_kid = kobj.get("kid").and_then(|v| v.as_str());
+        if let Some(want) = kid {
+            if key_kid != Some(want) {
+                continue;
+            }
+        }
+        if let Some(use_) = kobj.get("use").and_then(|v| v.as_str()) {
+            if use_ != "sig" {
+                continue;
+            }
+        }
+        let kty = kobj.get("kty").and_then(|v| v.as_str()).unwrap_or("");
+        let (spki, alg_id) = match alg {
+            "RS256" if kty == "RSA" => {
+                let n = kobj
+                    .get("n")
+                    .and_then(|v| v.as_str())
+                    .and_then(|s| b64url_decode(s).ok());
+                let e = kobj
+                    .get("e")
+                    .and_then(|v| v.as_str())
+                    .and_then(|s| b64url_decode(s).ok());
+                match (n, e) {
+                    (Some(n), Some(e)) => (rsa_spki(&n, &e)?, 1),
+                    _ => continue,
+                }
+            }
+            "ES256" if kty == "EC" => {
+                if kobj.get("crv").and_then(|v| v.as_str()) != Some("P-256") {
+                    continue;
+                }
+                let x = kobj
+                    .get("x")
+                    .and_then(|v| v.as_str())
+                    .and_then(|s| b64url_decode(s).ok());
+                let y = kobj
+                    .get("y")
+                    .and_then(|v| v.as_str())
+                    .and_then(|s| b64url_decode(s).ok());
+                match (x, y) {
+                    (Some(x), Some(y)) if x.len() == 32 && y.len() == 32 => {
+                        (ec_p256_spki(&x, &y)?, 2)
+                    }
+                    _ => continue,
+                }
+            }
+            _ => continue,
+        };
+        let ok = ffi::verify(&spki, &hash, &signature, alg_id);
+        if ok {
+            verified = true;
+            break;
+        }
+    }
+    if !verified {
+        return Err("no matching key verified the signature".into());
+    }
+
+    let c = claims.as_object().ok_or("payload not object")?;
+    if c.get("iss").and_then(|v| v.as_str()) != Some(cfg.issuer.as_str()) {
+        return Err("issuer mismatch".into());
+    }
+    let aud_ok = match c.get("aud") {
+        Some(Json::String(s)) => cfg.audiences.iter().any(|a| a == s),
+        Some(Json::Array(items)) => items.iter().any(|item| {
+            item.as_str()
+                .map(|s| cfg.audiences.iter().any(|a| a == s))
+                .unwrap_or(false)
+        }),
+        _ => false,
+    };
+    if !aud_ok {
+        return Err("audience mismatch".into());
+    }
+    let now_f = now as f64;
+    let exp = c
+        .get("exp")
+        .and_then(|v| v.as_f64())
+        .ok_or("missing exp")?;
+    if exp <= now_f {
+        return Err("token expired".into());
+    }
+    let iat = c
+        .get("iat")
+        .and_then(|v| v.as_f64())
+        .ok_or("missing iat")?;
+    if iat > now_f {
+        return Err("token issued in the future".into());
+    }
+    if now_f - iat > cfg.max_token_age as f64 {
+        return Err("token too old".into());
+    }
+    if let Some(nbf) = c.get("nbf").and_then(|v| v.as_f64()) {
+        if nbf > now_f {
+            return Err("token not valid yet".into());
+        }
+    }
+    let user_id = c
+        .get(&cfg.user_id_claim)
+        .and_then(|v| v.as_str())
+        .ok_or("missing user ID claim")?;
+    if user_id.is_empty() {
+        return Err("empty user ID".into());
+    }
+    Ok(user_id.to_string())
+}
+
+fn rsa_spki(n: &[u8], e: &[u8]) -> Result<Vec<u8>, String> {
+    if n.is_empty() || e.is_empty() {
+        return Err("empty RSA key".into());
+    }
+    let mut rsa = Vec::new();
+    rsa.push(0x30);
+    let mut body = der_integer(n);
+    body.extend_from_slice(&der_integer(e));
+    push_der_len(&mut rsa, body.len());
+    rsa.extend_from_slice(&body);
+    let alg = [
+        0x30, 0x0d, 0x06, 0x09, 0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x01, 0x01, 0x05,
+        0x00,
+    ];
+    Ok(der_spki(&alg, &rsa))
+}
+
+fn ec_p256_spki(x: &[u8], y: &[u8]) -> Result<Vec<u8>, String> {
+    let mut point = Vec::with_capacity(65);
+    point.push(0x04);
+    point.extend_from_slice(x);
+    point.extend_from_slice(y);
+    let alg = [
+        0x30, 0x13, 0x06, 0x07, 0x2a, 0x86, 0x48, 0xce, 0x3d, 0x02, 0x01, 0x06, 0x08, 0x2a,
+        0x86, 0x48, 0xce, 0x3d, 0x03, 0x01, 0x07,
+    ];
+    Ok(der_spki(&alg, &point))
+}
+
+fn der_spki(alg: &[u8], key_bits: &[u8]) -> Vec<u8> {
+    let mut bitstr = Vec::new();
+    bitstr.push(0x03);
+    push_der_len(&mut bitstr, key_bits.len() + 1);
+    bitstr.push(0x00);
+    bitstr.extend_from_slice(key_bits);
+    let mut body = Vec::new();
+    body.extend_from_slice(alg);
+    body.extend_from_slice(&bitstr);
+    let mut out = Vec::new();
+    out.push(0x30);
+    push_der_len(&mut out, body.len());
+    out.extend_from_slice(&body);
+    out
+}
+
+fn der_integer(value: &[u8]) -> Vec<u8> {
+    let mut v = value;
+    while v.len() > 1 && v[0] == 0 {
+        v = &v[1..];
+    }
+    let pad = !v.is_empty() && (v[0] & 0x80) != 0;
+    let mut out = Vec::new();
+    out.push(0x02);
+    push_der_len(&mut out, v.len() + pad as usize);
+    if pad {
+        out.push(0);
+    }
+    out.extend_from_slice(v);
+    out
+}
+
+fn push_der_len(out: &mut Vec<u8>, len: usize) {
+    if len < 128 {
+        out.push(len as u8);
+    } else {
+        let bytes = len.to_be_bytes();
+        let start = bytes.iter().position(|&b| b != 0).unwrap_or(bytes.len() - 1);
+        out.push(0x80 | (bytes.len() - start) as u8);
+        out.extend_from_slice(&bytes[start..]);
+    }
+}
+
+fn b64url_decode(s: &str) -> Result<Vec<u8>, String> {
+    if s.is_empty() || s.len() % 4 == 1 {
+        return Err("invalid base64 length".into());
+    }
+    let val = |c: u8| -> Option<u8> {
+        match c {
+            b'A'..=b'Z' => Some(c - b'A'),
+            b'a'..=b'z' => Some(c - b'a' + 26),
+            b'0'..=b'9' => Some(c - b'0' + 52),
+            b'-' => Some(62),
+            b'_' => Some(63),
+            _ => None,
+        }
+    };
+    let mut out = Vec::with_capacity(s.len() * 3 / 4);
+    let mut acc: u32 = 0;
+    let mut bits = 0u32;
+    for b in s.bytes() {
+        let v = val(b).ok_or("invalid base64 character")? as u32;
+        acc = (acc << 6) | v;
+        bits += 6;
+        if bits >= 8 {
+            bits -= 8;
+            out.push((acc >> bits) as u8);
+            acc &= (1u32 << bits) - 1;
+        }
+    }
+    if bits > 0 && acc != 0 {
+        return Err("non-zero base64 padding bits".into());
+    }
+    Ok(out)
+}
+
+// --------------------------------------------------------------------
+// Small HTTP client for the JWKS endpoint.
+// --------------------------------------------------------------------
+
+fn http_get(url: &str) -> Result<String, String> {
+    let mut current = url.to_string();
+    for _ in 0..4 {
+        let (body, location) = http_get_once(&current)?;
+        if let Some(loc) = location {
+            current = if loc.starts_with("http://") || loc.starts_with("https://") {
+                loc
+            } else if loc.starts_with('/') {
+                let scheme_end = current.find("://").ok_or("bad redirect base")? + 3;
+                let host_end = current[scheme_end..]
+                    .find('/')
+                    .map(|i| scheme_end + i)
+                    .unwrap_or(current.len());
+                format!("{}{}", &current[..host_end], loc)
+            } else {
+                return Err("unsupported redirect".into());
+            };
+            continue;
+        }
+        return Ok(body);
+    }
+    Err("too many redirects".into())
+}
+
+fn http_get_once(url: &str) -> Result<(String, Option<String>), String> {
+    let (scheme, rest) = url.split_once("://").ok_or("bad URL")?;
+    if scheme != "http" && scheme != "https" {
+        return Err("unsupported scheme".into());
+    }
+    let (authority, path) = match rest.find('/') {
+        Some(i) => (&rest[..i], &rest[i..]),
+        None => (rest, "/"),
+    };
+    let (host, port) = split_authority(authority, if scheme == "https" { 443 } else { 80 })?;
+
+    trait ReadWrite: Read + Write {}
+    impl<T: Read + Write> ReadWrite for T {}
+    let mut stream: Box<dyn ReadWrite> = if scheme == "https" {
+        let s = crate::tls::TlsStream::connect(&host, port, "http/1.1")
+            .map_err(|e| format!("tls: {}", e))?;
+        let _ = s.set_read_timeout(Some(Duration::from_secs(15)));
+        Box::new(s)
+    } else {
+        use std::net::ToSocketAddrs;
+        let addr = (host.as_str(), port)
+            .to_socket_addrs()
+            .map_err(|e| e.to_string())?
+            .next()
+            .ok_or("no address")?;
+        let s = std::net::TcpStream::connect_timeout(&addr, Duration::from_secs(10))
+            .map_err(|e| e.to_string())?;
+        let _ = s.set_read_timeout(Some(Duration::from_secs(15)));
+        Box::new(s)
+    };
+
+    let req = format!(
+        "GET {} HTTP/1.1\r\nHost: {}\r\nAccept: application/json\r\nConnection: close\r\n\r\n",
+        path, authority
+    );
+    stream
+        .write_all(req.as_bytes())
+        .map_err(|e| e.to_string())?;
+    let mut buf = Vec::new();
+    stream.read_to_end(&mut buf).map_err(|e| e.to_string())?;
+    let split = buf
+        .windows(4)
+        .position(|w| w == b"\r\n\r\n")
+        .ok_or("bad HTTP response")?;
+    let head = String::from_utf8_lossy(&buf[..split]).to_string();
+    let mut body = buf[split + 4..].to_vec();
+    let mut lines = head.lines();
+    let status = lines.next().unwrap_or("");
+    let code = status
+        .split_whitespace()
+        .nth(1)
+        .and_then(|s| s.parse::<u16>().ok())
+        .unwrap_or(0);
+    let mut location = None;
+    let mut chunked = false;
+    for line in lines {
+        if let Some((k, v)) = line.split_once(':') {
+            if k.eq_ignore_ascii_case("location") {
+                location = Some(v.trim().to_string());
+            } else if k.eq_ignore_ascii_case("transfer-encoding")
+                && v.to_ascii_lowercase().contains("chunked")
             {
-                // The mask is not part of the address of the server.
-                return token.split('/').next().unwrap_or("").to_string();
+                chunked = true;
             }
         }
     }
-    "127.0.0.1".to_string()
+    if code >= 300 && code < 400 {
+        return Ok((String::new(), location));
+    }
+    if code != 200 {
+        return Err(format!("HTTP status {}", code));
+    }
+    if chunked {
+        body = decode_chunked(&body)?;
+    }
+    Ok((String::from_utf8_lossy(&body).to_string(), None))
 }
 
-/// Checks that a port of the tunnel is reachable from the overlay.
-pub fn port_open(addr: &str, port: u16) -> bool {
-    let addrs = crate::resolve::resolve(addr, port).unwrap_or_default();
-    addrs.iter().any(|a| {
-        TcpStream::connect_timeout(a, std::time::Duration::from_millis(500)).is_ok()
-    })
+fn split_authority(authority: &str, default_port: u16) -> Result<(String, u16), String> {
+    if let Some(rest) = authority.strip_prefix('[') {
+        let end = rest.find(']').ok_or("bad IPv6 host")?;
+        let host = rest[..end].to_string();
+        let after = &rest[end + 1..];
+        let port = if let Some(p) = after.strip_prefix(':') {
+            p.parse::<u16>().map_err(|_| "bad port")?
+        } else {
+            default_port
+        };
+        return Ok((host, port));
+    }
+    match authority.rsplit_once(':') {
+        Some((h, p)) if !h.contains(':') => Ok((h.to_string(), p.parse::<u16>().map_err(|_| "bad port")?)),
+        _ => Ok((authority.to_string(), default_port)),
+    }
+}
+
+fn decode_chunked(mut body: &[u8]) -> Result<Vec<u8>, String> {
+    let mut out = Vec::new();
+    loop {
+        let pos = body
+            .windows(2)
+            .position(|w| w == b"\r\n")
+            .ok_or("bad chunk")?;
+        let line = String::from_utf8_lossy(&body[..pos]);
+        let size_str = line.split(';').next().unwrap_or("").trim();
+        let size = usize::from_str_radix(size_str, 16).map_err(|_| "bad chunk size")?;
+        body = &body[pos + 2..];
+        if size == 0 {
+            break;
+        }
+        if body.len() < size + 2 {
+            return Err("truncated chunk".into());
+        }
+        out.extend_from_slice(&body[..size]);
+        body = &body[size + 2..];
+    }
+    Ok(out)
+}
+
+// --------------------------------------------------------------------
+// Minimal JSON parser.
+// --------------------------------------------------------------------
+
+#[derive(Debug, Clone, PartialEq)]
+enum Json {
+    Null,
+    Bool(bool),
+    Number(f64),
+    String(String),
+    Array(Vec<Json>),
+    Object(BTreeMap<String, Json>),
+}
+
+impl Json {
+    fn parse(s: &str) -> Result<Json, String> {
+        let mut p = JsonParser {
+            bytes: s.as_bytes(),
+            pos: 0,
+        };
+        let v = p.value()?;
+        p.skip_ws();
+        if p.pos != p.bytes.len() {
+            return Err("trailing JSON data".into());
+        }
+        Ok(v)
+    }
+
+    fn as_object(&self) -> Option<&BTreeMap<String, Json>> {
+        match self {
+            Json::Object(m) => Some(m),
+            _ => None,
+        }
+    }
+    fn as_array(&self) -> Option<&Vec<Json>> {
+        match self {
+            Json::Array(a) => Some(a),
+            _ => None,
+        }
+    }
+    fn as_str(&self) -> Option<&str> {
+        match self {
+            Json::String(s) => Some(s),
+            _ => None,
+        }
+    }
+    fn as_f64(&self) -> Option<f64> {
+        match self {
+            Json::Number(n) => Some(*n),
+            _ => None,
+        }
+    }
+    fn as_u64(&self) -> Option<u64> {
+        let n = self.as_f64()?;
+        if n.is_finite() && n >= 0.0 && n.fract() == 0.0 && n <= u64::MAX as f64 {
+            Some(n as u64)
+        } else {
+            None
+        }
+    }
+}
+
+struct JsonParser<'a> {
+    bytes: &'a [u8],
+    pos: usize,
+}
+
+impl<'a> JsonParser<'a> {
+    fn skip_ws(&mut self) {
+        while let Some(&b) = self.bytes.get(self.pos) {
+            if b == b' ' || b == b'\n' || b == b'\r' || b == b'\t' {
+                self.pos += 1;
+            } else {
+                break;
+            }
+        }
+    }
+
+    fn peek(&self) -> Option<u8> {
+        self.bytes.get(self.pos).copied()
+    }
+
+    fn value(&mut self) -> Result<Json, String> {
+        self.skip_ws();
+        match self.peek().ok_or("unexpected end of JSON")? {
+            b'{' => self.object(),
+            b'[' => self.array(),
+            b'"' => Ok(Json::String(self.string()?)),
+            b't' => {
+                self.literal(b"true")?;
+                Ok(Json::Bool(true))
+            }
+            b'f' => {
+                self.literal(b"false")?;
+                Ok(Json::Bool(false))
+            }
+            b'n' => {
+                self.literal(b"null")?;
+                Ok(Json::Null)
+            }
+            b'-' | b'0'..=b'9' => self.number(),
+            _ => Err("unexpected JSON character".into()),
+        }
+    }
+
+    fn literal(&mut self, lit: &[u8]) -> Result<(), String> {
+        if self.bytes.get(self.pos..self.pos + lit.len()) == Some(lit) {
+            self.pos += lit.len();
+            Ok(())
+        } else {
+            Err("bad JSON literal".into())
+        }
+    }
+
+    fn object(&mut self) -> Result<Json, String> {
+        self.pos += 1;
+        let mut map = BTreeMap::new();
+        self.skip_ws();
+        if self.peek() == Some(b'}') {
+            self.pos += 1;
+            return Ok(Json::Object(map));
+        }
+        loop {
+            self.skip_ws();
+            if self.peek() != Some(b'"') {
+                return Err("expected object key".into());
+            }
+            let key = self.string()?;
+            self.skip_ws();
+            if self.peek() != Some(b':') {
+                return Err("expected colon".into());
+            }
+            self.pos += 1;
+            let val = self.value()?;
+            map.insert(key, val);
+            self.skip_ws();
+            match self.peek() {
+                Some(b',') => self.pos += 1,
+                Some(b'}') => {
+                    self.pos += 1;
+                    return Ok(Json::Object(map));
+                }
+                _ => return Err("expected comma or brace".into()),
+            }
+        }
+    }
+
+    fn array(&mut self) -> Result<Json, String> {
+        self.pos += 1;
+        let mut list = Vec::new();
+        self.skip_ws();
+        if self.peek() == Some(b']') {
+            self.pos += 1;
+            return Ok(Json::Array(list));
+        }
+        loop {
+            list.push(self.value()?);
+            self.skip_ws();
+            match self.peek() {
+                Some(b',') => self.pos += 1,
+                Some(b']') => {
+                    self.pos += 1;
+                    return Ok(Json::Array(list));
+                }
+                _ => return Err("expected comma or bracket".into()),
+            }
+        }
+    }
+
+    fn string(&mut self) -> Result<String, String> {
+        if self.peek() != Some(b'"') {
+            return Err("expected string".into());
+        }
+        self.pos += 1;
+        let mut out = String::new();
+        loop {
+            let b = self.peek().ok_or("unterminated string")?;
+            self.pos += 1;
+            match b {
+                b'"' => return Ok(out),
+                b'\\' => {
+                    let esc = self.peek().ok_or("unterminated escape")?;
+                    self.pos += 1;
+                    match esc {
+                        b'"' => out.push('"'),
+                        b'\\' => out.push('\\'),
+                        b'/' => out.push('/'),
+                        b'b' => out.push('\u{08}'),
+                        b'f' => out.push('\u{0c}'),
+                        b'n' => out.push('\n'),
+                        b'r' => out.push('\r'),
+                        b't' => out.push('\t'),
+                        b'u' => {
+                            let code = self.hex4()?;
+                            if (0xD800..=0xDBFF).contains(&code) {
+                                if self.peek() == Some(b'\\') {
+                                    self.pos += 1;
+                                    if self.peek() == Some(b'u') {
+                                        self.pos += 1;
+                                        let low = self.hex4()?;
+                                        if (0xDC00..=0xDFFF).contains(&low) {
+                                            let c = 0x10000
+                                                + (((code - 0xD800) as u32) << 10)
+                                                + (low - 0xDC00) as u32;
+                                            out.push(char::from_u32(c).unwrap_or('\u{fffd}'));
+                                            continue;
+                                        }
+                                    }
+                                }
+                                out.push('\u{fffd}');
+                            } else {
+                                out.push(char::from_u32(code as u32).unwrap_or('\u{fffd}'));
+                            }
+                        }
+                        _ => return Err("bad escape".into()),
+                    }
+                }
+                b if b < 0x20 => return Err("control character in string".into()),
+                _ => {
+                    self.pos -= 1;
+                    let rest = std::str::from_utf8(&self.bytes[self.pos..])
+                        .map_err(|_| "invalid UTF-8 in string")?;
+                    let ch = rest.chars().next().ok_or("unterminated string")?;
+                    out.push(ch);
+                    self.pos += ch.len_utf8();
+                }
+            }
+        }
+    }
+
+    fn hex4(&mut self) -> Result<u16, String> {
+        if self.pos + 4 > self.bytes.len() {
+            return Err("short unicode escape".into());
+        }
+        let s = std::str::from_utf8(&self.bytes[self.pos..self.pos + 4])
+            .map_err(|_| "bad unicode escape")?;
+        let v = u16::from_str_radix(s, 16).map_err(|_| "bad unicode escape")?;
+        self.pos += 4;
+        Ok(v)
+    }
+
+    fn number(&mut self) -> Result<Json, String> {
+        let start = self.pos;
+        if self.peek() == Some(b'-') {
+            self.pos += 1;
+        }
+        while let Some(b) = self.peek() {
+            match b {
+                b'0'..=b'9' | b'.' | b'e' | b'E' | b'+' | b'-' => self.pos += 1,
+                _ => break,
+            }
+        }
+        let s = std::str::from_utf8(&self.bytes[start..self.pos]).map_err(|_| "bad number")?;
+        let n = s.parse::<f64>().map_err(|_| "bad number")?;
+        if !n.is_finite() {
+            return Err("non-finite number".into());
+        }
+        Ok(Json::Number(n))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn test_cfg() -> AuthFile {
+        AuthFile {
+            issuer: "https://issuer.example".into(),
+            audiences: vec!["thinnetbird".into()],
+            keys_location: "https://issuer.example/jwks".into(),
+            max_token_age: 600,
+            user_id_claim: "sub".into(),
+            authorized_users: vec![],
+            machine_users: BTreeMap::new(),
+        }
+    }
+
+    #[test]
+    fn json_parses_nested_values() {
+        let v = Json::parse(r#"{"a":[1,"x",{"b":true}],"c":null}"#).unwrap();
+        assert_eq!(
+            v.as_object().unwrap().get("a").unwrap().as_array().unwrap().len(),
+            3
+        );
+    }
+
+    #[test]
+    fn invalid_jwt_is_rejected() {
+        let cfg = test_cfg();
+        assert!(validate_jwt("not-a-jwt", &cfg, r#"{"keys":[]}"#, 100).is_err());
+    }
+
+    const RS256_TOKEN: &str = "eyJhbGciOiJSUzI1NiIsInR5cCI6IkpXVCIsImtpZCI6ImsxIn0.eyJpc3MiOiJodHRwczovL2lzc3Vlci5leGFtcGxlIiwiYXVkIjoidGhpbm5ldGJpcmQiLCJleHAiOjE3MDAwMDAzMDAsImlhdCI6MTcwMDAwMDAwMCwic3ViIjoidXNlci0xMjMifQ.gcNUJE1BW2n1cKiWOn1fryrWZEPVe1rj0aWpaqeQF3yS0OAIi-ClmpoN1-zDolrG_z67b216XOMhFPFAxMcCDPwumWiFiiRgM1udoi2KgXw5jqbwaJQBod-UA1e7vz93Msz7RWWwDT2UdBATPKCEEv5Dkrmpfo--PFC1mGE5YARnynu8F2vvVk0wEuquPq0TWmazq7l2szyJyk3DlTrk5Rh3HHYoRpDNHtAZN2Ef5XAlFc6sORhgXbOS4f_xWedunBHoGeJdxecMcf7tvXaKpdLQPddLYfOr8NrCoiiz_VOqN5_9E7Jf2GkInYHjJCfhlwmlS6dSWo2VwLXKqmkPfg";
+    const RS256_JWKS: &str = r#"{"keys":[{"kty":"RSA","kid":"k1","use":"sig","alg":"RS256","n":"uqduacrAzVuCC_cNKtEJwRvvMiNCHoRQrdqqVICrYxowcvGW4PQu7RT4PGQy3QVgtAOD2ZSgNXOE-fNd1gmAMN-zwN9YEf4SvOd4c-z_JQaerT__CJNFiOOqA0h1vnKKtw3ic8f5EVGk8SJE9Q2JQ2O5OpyH4eENKrsfvJUGszsf2YtfqpdmoDkGPpcfb91gBCDvor4ORGPwB-Zss_nrZaJzz-r65-cuY4Af1qG-y3YPRgqwV8C1N1cgSYgrIx5Bz-g6E0Syuo029pzLgFSKaHhmlO8MbvndUgOh859gQH6rGUyWA7GxicUJcaUnm6r9FkkEHGy0jITvckZEZLiOaw","e":"AQAB"}]}"#;
+    const ES256_TOKEN: &str = "eyJhbGciOiJFUzI1NiIsInR5cCI6IkpXVCIsImtpZCI6ImsxIn0.eyJpc3MiOiJodHRwczovL2lzc3Vlci5leGFtcGxlIiwiYXVkIjoidGhpbm5ldGJpcmQiLCJleHAiOjE3MDAwMDAzMDAsImlhdCI6MTcwMDAwMDAwMCwic3ViIjoidXNlci0xMjMifQ.4Z9gGF6QHmjCb6HpTQxdG3T8y1YM59O47ho98ENEy2G8wwYqrZYl-R2JV-GZBMcQXFEwoGnJFvlHiwTRc3_hqg";
+    const ES256_JWKS: &str = r#"{"keys":[{"kty":"EC","kid":"k1","use":"sig","alg":"ES256","crv":"P-256","x":"1943lkECE6CMlDPD-ZbONbX_cRJvtf3Jh4CkoY5FyhQ","y":"b5knIOsqp-5ePQtVJuK7dzh1SiYAsnCpQgZWwsGS9lY"}]}"#;
+
+    #[test]
+    fn valid_rs256_and_es256_jwts_are_accepted() {
+        let cfg = test_cfg();
+        assert_eq!(
+            validate_jwt(RS256_TOKEN, &cfg, RS256_JWKS, 1_700_000_001).unwrap(),
+            "user-123"
+        );
+        assert_eq!(
+            validate_jwt(ES256_TOKEN, &cfg, ES256_JWKS, 1_700_000_001).unwrap(),
+            "user-123"
+        );
+        assert!(validate_jwt(RS256_TOKEN, &cfg, ES256_JWKS, 1_700_000_001).is_err());
+        assert!(validate_jwt(ES256_TOKEN, &cfg, ES256_JWKS, 1_700_000_301).is_err());
+    }
+
+    #[test]
+    fn authorize_checks_hash_and_machine_mapping() {
+        let mut hasher = crate::blake2b::Blake2b::new(&[], 16);
+        hasher.update(b"user-123");
+        let mut cfg = test_cfg();
+        cfg.authorized_users = vec![hasher.finalize()];
+        cfg.machine_users.insert("alice".into(), vec![0]);
+        assert!(authorize(&cfg, "user-123", "alice"));
+        assert!(!authorize(&cfg, "user-123", "bob"));
+        assert!(!authorize(&cfg, "user-123", "root"));
+        assert!(!authorize(&cfg, "other", "alice"));
+        cfg.machine_users.insert("*".into(), vec![0]);
+        assert!(authorize(&cfg, "user-123", "bob"));
+        assert!(!authorize(&cfg, "user-123", "root"));
+    }
 }

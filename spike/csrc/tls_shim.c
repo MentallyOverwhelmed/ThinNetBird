@@ -466,3 +466,49 @@ void tnb_sha256(const unsigned char *data, size_t len, unsigned char out[32]) {
     mbedtls_sha256_finish(&ctx, out);
     mbedtls_sha256_free(&ctx);
 }
+
+static size_t der_integer(unsigned char *out, const unsigned char *value, size_t len) {
+    while (len > 1 && value[0] == 0) {
+        value++;
+        len--;
+    }
+    size_t pad = (len > 0 && (value[0] & 0x80) != 0) ? 1 : 0;
+    out[0] = 0x02;
+    out[1] = (unsigned char)(len + pad);
+    if (pad) {
+        out[2] = 0;
+    }
+    memcpy(out + 2 + pad, value, len);
+    return 2 + pad + len;
+}
+
+/** Verifies an RS256 or ES256 JWT signature. */
+int tnb_verify_jwt(const unsigned char *key, size_t key_len,
+                   const unsigned char hash[32],
+                   const unsigned char *sig, size_t sig_len, int alg) {
+    unsigned char der[80];
+    const unsigned char *signature = sig;
+    size_t signature_len = sig_len;
+    int ret;
+
+    if (alg == 2) {
+        if (sig_len != 64) {
+            return -1;
+        }
+        size_t r = der_integer(der + 2, sig, 32);
+        size_t s = der_integer(der + 2 + r, sig + 32, 32);
+        der[0] = 0x30;
+        der[1] = (unsigned char)(r + s);
+        signature = der;
+        signature_len = 2 + r + s;
+    }
+    mbedtls_pk_context pk;
+    mbedtls_pk_init(&pk);
+    ret = mbedtls_pk_parse_public_key(&pk, key, key_len);
+    if (ret == 0) {
+        ret = mbedtls_pk_verify(&pk, MBEDTLS_MD_SHA256, hash, 32,
+                                signature, signature_len);
+    }
+    mbedtls_pk_free(&pk);
+    return ret == 0 ? 0 : -1;
+}

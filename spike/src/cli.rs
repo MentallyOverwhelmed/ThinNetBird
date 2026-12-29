@@ -77,16 +77,11 @@ const UP_FLAGS: &[&str] = &[
     "disable-firewall",
     "disable-ipv6",
     "disable-server-routes",
-    "disable-ssh-auth",
     "dns-resolver-address",
     "dns-router-interval",
     "enable-lazy-connection",
     "enable-local-metrics",
     "enable-rosenpass",
-    "enable-ssh-local-port-forwarding",
-    "enable-ssh-remote-port-forwarding",
-    "enable-ssh-root",
-    "enable-ssh-sftp",
     "external-ip-map",
     "extra-dns-labels",
     "extra-iface-blacklist",
@@ -99,7 +94,6 @@ const UP_FLAGS: &[&str] = &[
     "profile",
     "qr",
     "rosenpass-permissive",
-    "ssh-jwt-cache-ttl",
     "wireguard-port",
 ];
 
@@ -557,7 +551,7 @@ Usage:
 
 Flags:
       --allow-remote-jobs                   Allow the management server to run remote jobs (e.g. debug bundles) on this peer
-      --allow-server-ssh                    Allow SSH server on peer
+      --allow-server-ssh                    Let the management service enable the SSH server on this peer
       --block-inbound                       Block inbound connections. If enabled, the client will not allow any inbound connections to the local machine nor routed networks.
                                             This overrides any policies received from the management service.
       --block-lan-access                    Block access to local networks (LAN) when using this peer as a router or exit node
@@ -568,14 +562,9 @@ Flags:
       --disable-firewall                    Disable firewall configuration. If enabled, the client won't modify firewall rules.
       --disable-ipv6                        Disable IPv6 overlay. If enabled, the client won't request or use an IPv6 overlay address.
       --disable-server-routes               Disable server routes. If enabled, the client won't act as a router for server routes received from the management service.
-      --disable-ssh-auth                    Disable SSH authentication
       --dns-resolver-address string         Sets a custom address for NetBird's local DNS resolver. If set, the agent won't attempt to discover the best ip and port to listen on. An empty string \"\" clears the previous configuration. E.g. --dns-resolver-address 127.0.0.1:5053 or --dns-resolver-address \"\"
       --dns-router-interval duration        DNS route update interval (default 1m0s)
       --enable-local-metrics                Enables a local Prometheus /metrics endpoint exposing connection state (peers, latency, P2P vs relay).
-      --enable-ssh-local-port-forwarding    Enable local port forwarding for SSH server
-      --enable-ssh-remote-port-forwarding   Enable remote port forwarding for SSH server
-      --enable-ssh-root                     Enable root login for SSH server
-      --enable-ssh-sftp                     Enable SFTP subsystem for SSH server
       --external-ip-map strings             Sets external IPs maps between local addresses and interfaces.You can specify a comma-separated list with a single IP and IP/IP or IP/Interface Name. An empty string \"\" clears the previous configuration. E.g. --external-ip-map 12.34.56.78/10.0.0.1 or --external-ip-map 12.34.56.200,12.34.56.78/10.0.0.1,12.34.56.80/eth1 or --external-ip-map \"\"
       --extra-dns-labels strings            Sets DNS labelsYou can specify a comma-separated list of up to 32 labels. An empty string \"\" clears the previous configuration. E.g. --extra-dns-labels vpc1 or --extra-dns-labels vpc1,mgmt1 or --extra-dns-labels \"\"
       --extra-iface-blacklist strings       Extra list of default interfaces to ignore for listening
@@ -588,7 +577,6 @@ Flags:
       --no-browser                          do not open the browser for the SSO login
       --profile string                      profile name to use for the login. If not specified, the last used profile will be used.
       --qr                                  show QR code for the SSO login URL (useful for headless machines without browser access)
-      --ssh-jwt-cache-ttl int               SSH JWT token cache TTL in seconds (0=disabled)
       --wireguard-port uint16               WireGuard interface listening port (default 51820)"
     );
 }

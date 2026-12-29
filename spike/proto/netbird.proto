@@ -614,6 +614,9 @@ message PeerConfig {
   // Netbird DNS server (a Wireguard DNS config)
   string dns = 2;
 
+  // SSH config of this peer.
+  SSHConfig sshConfig = 3;
+
   // Peer fully qualified domain name
   string fqdn = 4;
 

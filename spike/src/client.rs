@@ -738,14 +738,10 @@ pub struct Options {
     pub block_inbound: bool,
     /// Block the access to the local networks.
     pub block_lan_access: bool,
-    /// Run the SSH server.
-    pub ssh: bool,
-    /// Allow the SSH server from the management server.
-    pub allow_server_ssh: bool,
-    /// Disable the SSH authentication.
-    pub disable_ssh_auth: bool,
     /// Connect to the peers only when there is traffic.
     pub lazy_connection: bool,
+    /// Let the management server enable the SSH server on this peer.
+    pub allow_server_ssh: bool,
     /// Watch the underlay network and renegotiate instead of restarting
     /// (`-N`/`--network-monitor`; off by default on Linux).
     pub network_monitor: bool,
@@ -782,10 +778,8 @@ impl Default for Options {
             disable_server_routes: false,
             block_inbound: false,
             block_lan_access: false,
-            ssh: false,
-            allow_server_ssh: false,
-            disable_ssh_auth: false,
             lazy_connection: false,
+            allow_server_ssh: false,
             network_monitor: false,
             preshared_key: None,
             enable_rosenpass: false,
@@ -1116,7 +1110,13 @@ pub fn up(
     // The capabilities of the peer are announced in the login, the way the
     // official client does: `SourcePrefixes` always, `IPv6Overlay` only when
     // the overlay IPv6 is not disabled (`--disable-ipv6`).
-    let meta = MgmtClient::peer_meta_v6(hostname, !opts.disable_ipv6);
+    let mut meta = MgmtClient::peer_meta_v6(hostname, !opts.disable_ipv6);
+    if opts.allow_server_ssh {
+        meta.flags = Some(pb::Flags {
+            server_ssh_allowed: true,
+            ..Default::default()
+        });
+    }
     // The device flow is only for a first registration without a setup key: it
     // prints a URL and waits for a human.  When the key of an already
     // registered peer was restored there is nothing to authenticate - the
@@ -1498,13 +1498,8 @@ pub fn up(
     // is its gateway, the default routes belong to the exit node, and all of
     // them are installed on the map, not when the peer connects.
 
-    // The SSH server: the official client embeds one, but the system sshd
-    // does the same job with a fraction of the size.
-    if opts.ssh {
-        if let Err(e) = crate::sshd::start(iface, opts.disable_ssh_auth) {
-            eprintln!("  ssh server: {}", e);
-        }
-    }
+    // The SSH server is not launched: there is no management JWT
+    // authentication, so system sshd is refused in `cmd_up`.
 
     // The firewall of the peers, unless it is disabled. The rules come
     // from the map of the network.
@@ -1789,6 +1784,7 @@ pub fn up(
     client.apply_routes(&nm);
     // The networks that we route for the other peers (the server side).
     client.apply_server_routes(&nm);
+    crate::sshd::apply(&client.iface, &client.options, &nm);
     // The relay connection was opened before the map was known, so it has not
     // subscribed to any peer yet. Subscribe now, or the server would only tell
     // us which peers are online after it drops the idle connection and the
@@ -3563,6 +3559,7 @@ impl Client {
         // The networks that this peer serves (the server routes), which do
         // not depend on the client routes.
         self.apply_server_routes(&nm);
+        crate::sshd::apply(&self.iface, &self.options, &nm);
 
         // The peers are told about our offer and our candidates, so they
         // start the negotiation with us.

@@ -30,6 +30,18 @@ extern "C" {
 void tnb_sha256(const unsigned char *data, size_t len, unsigned char out[32]);
 
 /**
+ * \brief Verifies an RS256 or ES256 JWT signature.
+ *
+ * \param key The public key in SubjectPublicKeyInfo DER.
+ * \param hash The SHA-256 of the signed input, 32 bytes.
+ * \param alg 1 for RSA PKCS#1 v1.5, 2 for ECDSA P-256 (raw r || s).
+ * \return 0 when the signature is valid, -1 otherwise.
+ */
+int tnb_verify_jwt(const unsigned char *key, size_t key_len,
+                   const unsigned char hash[32],
+                   const unsigned char *sig, size_t sig_len, int alg);
+
+/**
  * \brief The state of a TLS connection.
  *
  * The pointer is opaque for the caller: it holds the configuration, the

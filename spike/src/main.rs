@@ -142,6 +142,10 @@ fn main() {
     }
 
     let argv: Vec<String> = std::env::args().skip(1).collect();
+    if argv.first().map(|s| s.as_str()) == Some("ssh-auth") {
+        sshd::ssh_auth_main(&argv[1..]);
+        return;
+    }
     let c = Cli::parse(&argv);
 
     // The help of every command.
@@ -336,10 +340,8 @@ fn options(c: &Cli) -> client::Options {
         disable_server_routes: c.has("disable-server-routes"),
         block_inbound: c.has("block-inbound"),
         block_lan_access: c.has("block-lan-access"),
-        ssh: c.has("allow-server-ssh"),
-        allow_server_ssh: c.has("allow-server-ssh"),
-        disable_ssh_auth: c.has("disable-ssh-auth"),
         lazy_connection: c.has("enable-lazy-connection"),
+        allow_server_ssh: c.has("allow-server-ssh"),
         // The official enables the network monitor by default on Windows and
         // macOS only (`profilemanager`); on Linux it is off unless `-N` or
         // `--network-monitor=true` asks for it.
@@ -632,13 +634,13 @@ fn cmd_up(c: &Cli) {
         let _ = &state_path;
 
         println!("disconnecting");
-        // The resources of the client are released: the SSH server, the
-        // firewall rules and the routes of the tunnel.
-        sshd::stop();
+        // The resources of the client are released: the firewall rules and
+        // the routes of the tunnel.
         // The DNS of the data plane is restored **before** the interface goes
         // down, the order of the official teardown (`stopDNSForwarder` +
         // `stopDNSServer` of `stopLocked`), so no lookup is sent to a resolver
         // that is already gone.
+        crate::sshd::stop();
         c2.stop_dataplane_dns();
         // The networks that this peer served for the others go first: the
         // masquerade, the route ACLs and the forwarding.
@@ -805,7 +807,7 @@ fn write_state(
         routes: c.routes.clone(),
         peers: cli::peer_states(&c.peers, &c.connected_peers()),
         connected: true,
-        ssh_enabled: opts.ssh,
+        ssh_enabled: false,
         // The exit node, the routing and the relay follow the map and the
         // options, not a flag of their own.
         exit_node: false,
@@ -1083,11 +1085,11 @@ fn other_exit_ids(nets: &[state::NetworkEntry], requested: &[String]) -> Vec<Str
 /// Disconnects from the network.
 fn cmd_down(c: &Cli) {
     let iface = c.flag_or("interface-name", "thinwg0");
+    crate::sshd::stop();
     match netlink::delete_interface(&iface) {
         Ok(()) => println!("interface {} removed", iface),
         Err(e) => println!("could not remove {}: {}", iface, e),
     }
-    sshd::stop();
     // The record of a run that died without cleaning up is honoured here too:
     // a `down` of another process has no memory of the sysctls that run
     // changed, and the record is the only place where they are written down.
