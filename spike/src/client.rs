@@ -1123,7 +1123,7 @@ pub fn up(
     // management recognises the peer by its public key - so running the flow
     // here would block the client on a URL nobody is going to open.
     let jwt = if setup_key.is_empty() && !reuse_identity {
-        crate::oauth::device_flow(&mut mgmt).unwrap_or_default()
+        crate::oauth::device_flow(&mut mgmt)?
     } else {
         String::new()
     };
