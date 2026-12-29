@@ -492,6 +492,9 @@ fn cmd_up(c: &Cli) {
             }
         };
         failures = 0;
+        // The peer is registered now: the next reconnect uses its saved key
+        // and does not run the device authorization flow again.
+        restored = true;
 
         println!("connected to {}", host);
         println!("  interface : {}", c2.iface);
