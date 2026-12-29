@@ -122,6 +122,20 @@ impl Peer {
             .any(|(ip, prefix)| prefix_contains(ip, *prefix, addr))
     }
 
+    /// Installs the keys of a new session.
+    ///
+    /// Every handshake starts its transport counters at zero again, so the
+    /// replay state of the previous session cannot be kept.
+    fn install_keys(&mut self, send_key: [u8; KEY_SIZE], recv_key: [u8; KEY_SIZE]) {
+        self.send_key = Some(send_key);
+        self.recv_key = Some(recv_key);
+        self.send_counter = 0;
+        self.recv_counter = 0;
+        self.last_received = 0;
+        self.replay_protected = false;
+        self.last_handshake = Some(Instant::now());
+    }
+
     /// Whether the message that arrives is new.
     ///
     /// The window of the messages that are accepted moves forward with
@@ -460,9 +474,7 @@ impl Device {
         let peer = self.add_peer(peer_public);
         peer.handshake = hs;
         peer.index = index;
-        peer.recv_key = Some(recv_key);
-        peer.send_key = Some(send_key);
-        peer.last_handshake = Some(Instant::now());
+        peer.install_keys(send_key, recv_key);
         Some((peer_public, response))
     }
 
@@ -527,9 +539,7 @@ impl Device {
         peer.handshake.chain_key = chain_key;
         peer.handshake.remote_index = sender;
         peer.handshake.state = State::ResponseConsumed;
-        peer.send_key = Some(send_key);
-        peer.recv_key = Some(recv_key);
-        peer.last_handshake = Some(Instant::now());
+        peer.install_keys(send_key, recv_key);
         Some(key)
     }
 
@@ -782,6 +792,46 @@ ce9d3c24e47ae3b6dc73b630320113c2859619534173ed3027df820000000000000000\
     #[test]
     fn handshake_with_no_preshared_key_works() {
         assert!(handshake([0u8; 32], [0u8; 32]));
+    }
+
+    /// A rekey starts the transport counters at zero and still decrypts:
+    /// the replay state of the old session must not reject the new one.
+    #[test]
+    fn rekey_resets_transport_counters() {
+        let mut a_priv = [0u8; 32];
+        let mut b_priv = [0u8; 32];
+        for (i, b) in a_priv.iter_mut().enumerate() {
+            *b = (i + 1) as u8;
+        }
+        for (i, b) in b_priv.iter_mut().enumerate() {
+            *b = (100 + i) as u8;
+        }
+        let a_pub = noise::public_key(&a_priv);
+        let b_pub = noise::public_key(&b_priv);
+        let mut a = Device::new(a_priv);
+        let mut b = Device::new(b_priv);
+        a.add_peer(b_pub);
+        b.add_peer(a_pub);
+
+        let initiation = a.create_initiation(&b_pub).expect("initiation");
+        let (_, response) = b.consume_initiation(&initiation).expect("response");
+        let receiver = u32::from_le_bytes([response[8], response[9], response[10], response[11]]);
+        a.consume_response(&response, receiver).expect("consumed");
+
+        for _ in 0..100 {
+            let msg = a.encrypt(&b_pub, b"old session").expect("encrypted");
+            b.decrypt(&msg).expect("old session decrypts");
+        }
+
+        let initiation = a.create_initiation(&b_pub).expect("rekey initiation");
+        let (_, response) = b.consume_initiation(&initiation).expect("rekey response");
+        let receiver = u32::from_le_bytes([response[8], response[9], response[10], response[11]]);
+        a.consume_response(&response, receiver).expect("rekey consumed");
+
+        let msg = a.encrypt(&b_pub, b"new session").expect("rekey encrypted");
+        assert!(b.decrypt(&msg).is_some());
+        let msg = b.encrypt(&a_pub, b"new session back").expect("rekey encrypted back");
+        assert!(a.decrypt(&msg).is_some());
     }
 }
 
