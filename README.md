@@ -36,10 +36,10 @@ as a router/exit node). See [Compatibility](#compatibility) and
 Download the archive for your architecture from the
 [releases](https://github.com/MentallyOverwhelmed/ThinNetBird/releases) page. The
 assets are named `thinnetbird-<version>-<arch>.tar.gz`, for example
-`thinnetbird-v0.37.0-x86-64.tar.gz`:
+`thinnetbird-v0.38.2-x86-64.tar.gz`:
 
 ```bash
-V=v0.37.0
+V=v0.38.2
 curl -LO https://github.com/MentallyOverwhelmed/ThinNetBird/releases/download/$V/thinnetbird-$V-x86-64.tar.gz
 tar xzf thinnetbird-$V-x86-64.tar.gz
 sudo install -m755 thinnetbird-$V-x86-64/thinnetbird /usr/local/bin/
