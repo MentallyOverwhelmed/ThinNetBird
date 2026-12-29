@@ -122,9 +122,7 @@ fn proxy(client: libc::c_int, remote_ip: [u8; 4], remote_port: u16) {
     let mut addr: libc::sockaddr_in = unsafe { mem::zeroed() };
     addr.sin_family = libc::AF_INET as u16;
     addr.sin_port = remote_port.to_be();
-    addr.sin_addr.s_addr = u32::from_le_bytes(remote_ip) as u32; // careful: s_addr is network byte order
-    // Actually s_addr is in network byte order.
-    addr.sin_addr.s_addr = u32::from_be_bytes(remote_ip);
+    addr.sin_addr.s_addr = u32::from_ne_bytes(remote_ip);
     if unsafe {
         libc::connect(
             remote,
