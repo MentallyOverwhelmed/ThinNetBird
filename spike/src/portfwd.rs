@@ -163,7 +163,7 @@ fn proxy(client: libc::c_int, remote_ip: [u8; 4], remote_port: u16) {
             if n <= 0 {
                 break;
             }
-            if unsafe { libc::write(remote, buf.as_ptr() as *const libc::c_void, n as usize) } <= 0 {
+            if !write_all(remote, &buf[..n as usize]) {
                 break;
             }
         }
@@ -176,7 +176,7 @@ fn proxy(client: libc::c_int, remote_ip: [u8; 4], remote_port: u16) {
             if n <= 0 {
                 break;
             }
-            if unsafe { libc::write(client, buf.as_ptr() as *const libc::c_void, n as usize) } <= 0 {
+            if !write_all(client, &buf[..n as usize]) {
                 break;
             }
         }
@@ -187,5 +187,66 @@ fn proxy(client: libc::c_int, remote_ip: [u8; 4], remote_port: u16) {
     unsafe {
         libc::close(remote);
         libc::close(client);
+    }
+}
+
+/// Writes the whole buffer, handling EINTR and short writes.
+fn write_all(fd: libc::c_int, buf: &[u8]) -> bool {
+    let mut done = 0;
+    while done < buf.len() {
+        let n = unsafe {
+            libc::write(
+                fd,
+                buf[done..].as_ptr() as *const libc::c_void,
+                buf.len() - done,
+            )
+        };
+        if n < 0 && std::io::Error::last_os_error().kind() == std::io::ErrorKind::Interrupted {
+            continue;
+        }
+        if n <= 0 {
+            return false;
+        }
+        done += n as usize;
+    }
+    true
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::{Read, Write};
+    use std::time::Duration;
+
+    #[test]
+    fn forwards_to_literal_loopback_ip() {
+        let echo = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let remote_port = echo.local_addr().unwrap().port();
+        std::thread::spawn(move || {
+            let (mut s, _) = echo.accept().unwrap();
+            let mut buf = [0u8; 64];
+            let n = s.read(&mut buf).unwrap();
+            s.write_all(&buf[..n]).unwrap();
+        });
+
+        let probe = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let local_port = probe.local_addr().unwrap().port();
+        drop(probe);
+        start(&format!("{}:127.0.0.1:{}", local_port, remote_port)).unwrap();
+
+        let mut client = None;
+        for _ in 0..50 {
+            if let Ok(s) = std::net::TcpStream::connect(("127.0.0.1", local_port)) {
+                client = Some(s);
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let mut client = client.expect("forwarder did not listen");
+        client.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+        client.write_all(b"hello").unwrap();
+        let mut buf = [0u8; 5];
+        client.read_exact(&mut buf).unwrap();
+        assert_eq!(&buf, b"hello");
     }
 }
