@@ -74,7 +74,7 @@ pub fn start(spec: &str) -> Result<(), String> {
     let mut addr: libc::sockaddr_in = unsafe { mem::zeroed() };
     addr.sin_family = libc::AF_INET as u16;
     addr.sin_port = local_port.to_be();
-    addr.sin_addr.s_addr = 0; // 0.0.0.0
+    addr.sin_addr.s_addr = u32::from_ne_bytes([127, 0, 0, 1]);
     let rc = unsafe {
         libc::bind(
             fd,
