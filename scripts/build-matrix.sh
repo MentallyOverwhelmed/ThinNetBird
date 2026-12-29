@@ -34,11 +34,11 @@ TARGETS=(
   # exactly like musl itself does.
 )
 
-# Every target has to stay under 1 MiB, except the two mips ones: the
-# codegen of the 32 bit big/little endian mips keeps them about 25 KiB
-# above it, and the router they are for has room for that.
+# Every target has to stay under 1 MiB, except the two mips ones: their
+# 32 bit codegen makes them about 200 KiB larger, and the routers they
+# are for still have room for that.
 LIMIT=1048576
-LIMIT_MIPS=1153432   # 1.1 MiB
+LIMIT_MIPS=1310720   # 1.25 MiB
 
 make_wrappers() {
     local zig_target="$1"

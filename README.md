@@ -6,7 +6,7 @@ ThinNetBird speaks the same protocol as the official NetBird client and joins
 real NetBird networks, but it is built to fit where the official client cannot:
 OpenWrt routers, handhelds, containers pinned in a few MiB of RAM, and read-only
 `squashfs` images. The official client (Go, userspace WireGuard) is **41 MB**;
-ThinNetBird is a static binary under a megabyte on the same platform.
+ThinNetBird is a small static binary on the same platform.
 
 [![build](https://github.com/MentallyOverwhelmed/ThinNetBird/actions/workflows/build.yml/badge.svg)](https://github.com/MentallyOverwhelmed/ThinNetBird/actions/workflows/build.yml)
 [![license: BSD-3-Clause](https://img.shields.io/badge/license-BSD--3--Clause-blue.svg)](LICENSE)
@@ -151,32 +151,21 @@ removed as well, because `panic=abort` never uses them. Current build:
 
 | Target | Bytes | KiB |
 |---|---:|---:|
-| `x86_64` | 766 656 | 748.7 |
-| `i686` | 727 424 | 710.4 |
-| `aarch64` | 658 848 | 643.4 |
-| `armv7` (hardfloat) | 802 564 | 783.8 |
-| `armv6` (softfloat) | 808 880 | 789.9 |
-| `mips` (BE) | 1 073 264 | 1 048.1 |
-| `mipsel` (LE) | 1 073 488 | 1 048.3 |
+| `x86_64` | 885 112 | 864.4 |
+| `i686` | 838 300 | 818.7 |
+| `aarch64` | 770 736 | 752.7 |
+| `armv7` (hardfloat) | 928 324 | 906.6 |
+| `armv6` (softfloat) | 938 688 | 916.7 |
+| `mips` (BE) | 1 247 968 | 1 218.7 |
+| `mipsel` (LE) | 1 247 824 | 1 218.6 |
 
 The Rosenpass exchange is always compiled in, so there is no smaller build
-without it. On `x86_64` the binary is over **50× smaller** than the 41 MB
+without it. On `x86_64` the binary is over **45× smaller** than the 41 MB
 official client. CI fails a target whose binary goes over 1 MiB, or over
-1.1 MiB for the two `mips` ones.
+1.25 MiB for the two `mips` ones.
 
-A size pass that predates Rosenpass brought five of the seven targets under
-512 KiB; returning the current tree there is open work that does not affect
-protocol or feature parity:
-
-| Target | Bytes | KiB | Under 512 KiB? |
-|---|---:|---:|---|
-| `aarch64` | 417 080 | 407.3 | yes |
-| `i686` | 433 120 | 423.0 | yes |
-| `x86_64` | 473 504 | 462.4 | yes |
-| `armv7` (hardfloat) | 492 268 | 480.7 | yes |
-| `armv6` (softfloat) | 497 176 | 485.5 | yes |
-| `mips` (BE) | 665 216 | 649.6 | no |
-| `mipsel` (LE) | 666 256 | 650.6 | no |
+An earlier size pass, before Rosenpass, put five of the seven targets under
+512 KiB; see [RESULTS.md](docs/RESULTS.md) for that history.
 
 ## Not supported
 
