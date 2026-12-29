@@ -2337,16 +2337,22 @@ pub fn run(
         let relayed: Vec<String> = client.relay_proxies.keys().cloned().collect();
         for peer in relayed {
             let mut buf = [0u8; 2048];
-            let n = match client.relay_proxies.get(&peer) {
-                Some(p) => match p.take_datagram(&mut buf) {
-                    Ok(n) => n,
-                    // No datagram right now: the socket is not ready.
-                    Err(_) => continue,
-                },
-                None => continue,
-            };
-            if let Err(e) = client.relay_send(&peer, &buf[..n]) {
-                eprintln!("  relay send to {}: {}", peer, e);
+            // Drain every pending datagram: one per loop let the socket fill
+            // under a bulk transfer until the ACKs were dropped and the TCP
+            // stream stalled.
+            loop {
+                let n = match client.relay_proxies.get(&peer) {
+                    Some(p) => match p.take_datagram(&mut buf) {
+                        Ok(n) => n,
+                        // No datagram right now: the socket is not ready.
+                        Err(_) => break,
+                    },
+                    None => break,
+                };
+                if let Err(e) = client.relay_send(&peer, &buf[..n]) {
+                    eprintln!("  relay send to {}: {}", peer, e);
+                    break;
+                }
             }
         }
 
