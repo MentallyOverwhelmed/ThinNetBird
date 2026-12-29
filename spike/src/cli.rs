@@ -810,14 +810,13 @@ Usage:
   thinnetbird expose <port> [flags]
 
 Examples:
-  thinnetbird expose --with-password safe-pass 8080
+  thinnetbird expose 8080
   thinnetbird expose --protocol tcp 5432
   thinnetbird expose --protocol tcp --with-external-port 5433 5432
-  thinnetbird expose --protocol tls --with-custom-domain tls.example.com 4443
 
 Flags:
   -h, --help                        help for expose
-      --protocol string             Protocol to use: http, https, tcp, udp, or tls (e.g. --protocol tcp) (default \"http\")
+      --protocol string             Protocol to use; only tcp is implemented (default \"tcp\")
       --with-custom-domain string   Custom domain for the exposed service, must be configured to your account (e.g. --with-custom-domain myapp.example.com)
       --with-external-port uint16   Public-facing external port on the proxy cluster (defaults to the target port for L4)
       --with-name-prefix string     Prefix for the generated service name (e.g. --with-name-prefix my-app)

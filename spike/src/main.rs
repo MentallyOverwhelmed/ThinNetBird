@@ -1286,7 +1286,14 @@ fn cmd_expose(c: &Cli) {
         eprintln!("expose: a port is required");
         std::process::exit(1);
     }
-    let protocol = c.flag_or("protocol", "http");
+    let protocol = c.flag_or("protocol", "tcp");
+    if !protocol.eq_ignore_ascii_case("tcp") {
+        eprintln!(
+            "expose: protocol {} is not supported; only tcp is implemented",
+            protocol
+        );
+        std::process::exit(1);
+    }
     let external = c.flag_or("with-external-port", &port);
     // The proxy listens on the external port and forwards to the local one.
     let spec = format!("{}:127.0.0.1:{}", external, port);
