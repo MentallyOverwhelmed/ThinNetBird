@@ -133,20 +133,22 @@ pub extern "C" fn pthread_setname_np(
 }
 
 fn main() {
-    // A program that writes to a closed pipe, `thinnetbird status | head` for
-    // instance, has to end the way any other command does.  Rust ignores
-    // SIGPIPE, so the write fails and the panic that follows aborts the
-    // process; restoring the default action avoids that.
-    unsafe {
-        libc::signal(libc::SIGPIPE, libc::SIG_DFL);
-    }
-
     let argv: Vec<String> = std::env::args().skip(1).collect();
     if argv.first().map(|s| s.as_str()) == Some("ssh-auth") {
         sshd::ssh_auth_main(&argv[1..]);
         return;
     }
     let c = Cli::parse(&argv);
+
+    // Short-lived commands restore the default SIGPIPE so `thinnetbird
+    // status | head` exits quietly. The daemon and `expose` (which keeps
+    // proxy connections open) keep Rust's ignored SIGPIPE: a closed peer must
+    // surface as EPIPE, not kill the process and skip cleanup.
+    if c.has("help") || c.has("h") || !matches!(c.command.as_str(), "up" | "expose") {
+        unsafe {
+            libc::signal(libc::SIGPIPE, libc::SIG_DFL);
+        }
+    }
 
     // The help of every command.
     if c.has("help") || c.has("h") {
