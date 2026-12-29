@@ -61,6 +61,12 @@ pub const PEER_ID_SIZE: usize = 4 + 32;
 /// messages that the client sends.
 const READ_TIMEOUT: Duration = Duration::from_millis(50);
 
+/// Largest WebSocket frame the client accepts from the relay.
+const MAX_FRAME: usize = 1 << 20;
+
+/// Header plus payload of the largest accepted frame.
+const MAX_BUFFER: usize = MAX_FRAME + 14;
+
 /// The hash of a peer id, the way the relay server identifies the peers.
 ///
 /// The peer id is the public key of the peer, and the server uses the hash
@@ -237,7 +243,23 @@ impl Relay {
 
     /// Does the WebSocket upgrade and the authentication.
     fn handshake(&mut self, key: &PeerKey, token: &[u8]) -> Result<(), String> {
-        let (host, _port) = split_relay_url(&self.address)?;
+        let (host, port) = split_relay_url(&self.address)?;
+        let default_port = if self.address.starts_with("rels://") || self.address.starts_with("wss://") {
+            443
+        } else {
+            80
+        };
+        let host_header = if host.contains(':') {
+            if port == default_port {
+                format!("[{}]", host)
+            } else {
+                format!("[{}]:{}", host, port)
+            }
+        } else if port == default_port {
+            host
+        } else {
+            format!("{}:{}", host, port)
+        };
         let request = format!(
             "GET /relay HTTP/1.1\r\n\
              Host: {}\r\n\
@@ -246,7 +268,7 @@ impl Relay {
              Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\
              Sec-WebSocket-Version: 13\r\n\
              \r\n",
-            host
+            host_header
         );
         self.socket
             .write_all(request.as_bytes())
@@ -333,7 +355,7 @@ impl Relay {
     pub fn read_message(&mut self) -> Result<Option<Message>, String> {
         loop {
             // The frames that are already in the buffer go first.
-            if let Some(frame) = self.take_frame() {
+            if let Some(frame) = parse_frame(&mut self.buf)? {
                 match frame {
                     Frame::Binary(payload) => {
                         if payload.len() < 2 {
@@ -370,65 +392,16 @@ impl Relay {
                 Ok(0) => {
                     return Err("relay: the server closed the connection".into())
                 }
-                Ok(n) => self.buf.extend_from_slice(&chunk[..n]),
+                Ok(n) => {
+                    self.buf.extend_from_slice(&chunk[..n]);
+                    if self.buf.len() > MAX_BUFFER {
+                        return Err("relay: the frame exceeds the size limit".into());
+                    }
+                }
                 Err(e) if Socket::is_timeout(&e) => return Ok(None),
                 Err(e) => return Err(format!("relay read: {}", e)),
             }
         }
-    }
-
-    /// Takes a frame from the buffer, when there is a complete one.
-    fn take_frame(&mut self) -> Option<Frame> {
-        let data = &self.buf;
-        if data.len() < 2 {
-            return None;
-        }
-        let opcode = data[0] & 0x0f;
-        let masked = data[1] & 0x80 != 0;
-        let mut len = (data[1] & 0x7f) as usize;
-        let mut head = 2;
-        if len == 126 {
-            if data.len() < 4 {
-                return None;
-            }
-            len = u16::from_be_bytes([data[2], data[3]]) as usize;
-            head = 4;
-        } else if len == 127 {
-            if data.len() < 10 {
-                return None;
-            }
-            let mut ext = [0u8; 8];
-            ext.copy_from_slice(&data[2..10]);
-            len = u64::from_be_bytes(ext) as usize;
-            head = 10;
-        }
-        if len > 1 << 20 {
-            return None;
-        }
-        let mut mask = [0u8; 4];
-        if masked {
-            if data.len() < head + 4 {
-                return None;
-            }
-            mask.copy_from_slice(&data[head..head + 4]);
-            head += 4;
-        }
-        if data.len() < head + len {
-            return None;
-        }
-        let mut payload = data[head..head + len].to_vec();
-        if masked {
-            for (i, b) in payload.iter_mut().enumerate() {
-                *b ^= mask[i % 4];
-            }
-        }
-        self.buf.drain(..head + len);
-        Some(match opcode {
-            0x2 => Frame::Binary(payload),
-            0x8 => Frame::Close,
-            0x9 => Frame::Ping(payload),
-            _ => Frame::Other,
-        })
     }
 
     /// Sends a message to the server.
@@ -469,6 +442,73 @@ impl Relay {
             .map_err(|e| format!("relay write: {}", e))
     }
 
+}
+
+/// Takes a frame from the buffer, when there is a complete one.
+fn parse_frame(data: &mut Vec<u8>) -> Result<Option<Frame>, String> {
+    if data.len() < 2 {
+        return Ok(None);
+    }
+    let opcode = data[0] & 0x0f;
+    let fin = data[0] & 0x80 != 0;
+    let masked = data[1] & 0x80 != 0;
+    let mut len = (data[1] & 0x7f) as usize;
+    let mut head = 2;
+    if len == 126 {
+        if data.len() < 4 {
+            return Ok(None);
+        }
+        len = u16::from_be_bytes([data[2], data[3]]) as usize;
+        head = 4;
+    } else if len == 127 {
+        if data.len() < 10 {
+            return Ok(None);
+        }
+        let mut ext = [0u8; 8];
+        ext.copy_from_slice(&data[2..10]);
+        let len64 = u64::from_be_bytes(ext);
+        if len64 > MAX_FRAME as u64 {
+            return Err(format!(
+                "relay: frame of {} bytes exceeds the size limit",
+                len64
+            ));
+        }
+        len = len64 as usize;
+        head = 10;
+    }
+    if len > MAX_FRAME {
+        return Err(format!(
+            "relay: frame of {} bytes exceeds the size limit",
+            len
+        ));
+    }
+    if !fin || opcode == 0 {
+        return Err("relay: fragmented frames are not supported".into());
+    }
+    let mut mask = [0u8; 4];
+    if masked {
+        if data.len() < head + 4 {
+            return Ok(None);
+        }
+        mask.copy_from_slice(&data[head..head + 4]);
+        head += 4;
+    }
+    if data.len() < head + len {
+        return Ok(None);
+    }
+    let mut payload = data[head..head + len].to_vec();
+    if masked {
+        for (i, b) in payload.iter_mut().enumerate() {
+            *b ^= mask[i % 4];
+        }
+    }
+    data.drain(..head + len);
+    Ok(Some(match opcode {
+        0x2 => Frame::Binary(payload),
+        0x8 => Frame::Close,
+        0x9 => Frame::Ping(payload),
+        _ => Frame::Other,
+    }))
 }
 
 /// A frame of the WebSocket protocol.
@@ -557,21 +597,92 @@ impl Proxy {
 
 /// Splits a `rel://` or `rels://` URL into the host and the port.
 pub fn split_relay_url(url: &str) -> Result<(String, u16), String> {
-    let rest = url
-        .strip_prefix("rels://")
-        .or_else(|| url.strip_prefix("rel://"))
-        .or_else(|| url.strip_prefix("wss://"))
-        .or_else(|| url.strip_prefix("ws://"))
+    let (scheme, rest) = url
+        .split_once("://")
         .ok_or_else(|| format!("relay: unsupported URL {}", url))?;
-    let rest = rest.split('/').next().unwrap_or(rest);
-    let (host, port) = match rest.rsplit_once(':') {
-        Some((h, p)) => (h.to_string(), p.parse().unwrap_or(80)),
-        None => (rest.to_string(), 80),
+    let default_port = match scheme {
+        "rels" | "wss" => 443,
+        "rel" | "ws" => 80,
+        _ => return Err(format!("relay: unsupported URL {}", url)),
+    };
+    let authority = rest.split('/').next().unwrap_or(rest);
+    let (host, port) = if let Some(after) = authority.strip_prefix('[') {
+        let end = after
+            .find(']')
+            .ok_or_else(|| format!("relay: malformed IPv6 URL {}", url))?;
+        let host = &after[..end];
+        let tail = &after[end + 1..];
+        let port = if tail.is_empty() {
+            default_port
+        } else if let Some(p) = tail.strip_prefix(':') {
+            p.parse::<u16>()
+                .map_err(|_| format!("relay: bad port in {}", url))?
+        } else {
+            return Err(format!("relay: malformed IPv6 URL {}", url));
+        };
+        (host.to_string(), port)
+    } else if let Some((h, p)) = authority.rsplit_once(':') {
+        if h.contains(':') {
+            // Unbracketed IPv6 literal without a port; IPv6 literals should be bracketed.
+            return Err(format!("relay: malformed IPv6 URL {}", url));
+        }
+        let port = p
+            .parse::<u16>()
+            .map_err(|_| format!("relay: bad port in {}", url))?;
+        (h.to_string(), port)
+    } else {
+        (authority.to_string(), default_port)
     };
     if host.is_empty() {
         return Err(format!("relay: the URL {} has no host", url));
     }
     Ok((host, port))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn relay_url_defaults_by_scheme() {
+        assert_eq!(split_relay_url("rel://relay.example").unwrap(), ("relay.example".into(), 80));
+        assert_eq!(split_relay_url("ws://relay.example").unwrap(), ("relay.example".into(), 80));
+        assert_eq!(split_relay_url("rels://relay.example").unwrap(), ("relay.example".into(), 443));
+        assert_eq!(split_relay_url("wss://relay.example").unwrap(), ("relay.example".into(), 443));
+        assert_eq!(split_relay_url("rels://relay.example:8443/path").unwrap(), ("relay.example".into(), 8443));
+    }
+
+    #[test]
+    fn relay_url_parses_ipv6_literals() {
+        assert_eq!(split_relay_url("rels://[2001:db8::1]").unwrap(), ("2001:db8::1".into(), 443));
+        assert_eq!(split_relay_url("rels://[2001:db8::1]:8443/").unwrap(), ("2001:db8::1".into(), 8443));
+        assert!(split_relay_url("rels://2001:db8::1").is_err());
+        assert!(split_relay_url("rels://relay.example:notaport").is_err());
+    }
+
+    #[test]
+    fn valid_binary_frame_is_parsed() {
+        let mut buf = vec![0x82, 0x03, 1, 2, 3];
+        match parse_frame(&mut buf).unwrap().unwrap() {
+            Frame::Binary(payload) => assert_eq!(payload, vec![1, 2, 3]),
+            _ => panic!("expected binary frame"),
+        }
+        assert!(buf.is_empty());
+    }
+
+    #[test]
+    fn oversized_frame_is_rejected_immediately() {
+        let mut buf = vec![0x82, 127, 0, 0, 0, 0, 0, 0x10, 0, 1];
+        assert!(parse_frame(&mut buf).is_err());
+    }
+
+    #[test]
+    fn fragmented_frame_is_rejected() {
+        let mut fin_false = vec![0x02, 0x01, b'x'];
+        assert!(parse_frame(&mut fin_false).is_err());
+        let mut continuation = vec![0x80, 0x00];
+        assert!(parse_frame(&mut continuation).is_err());
+    }
 }
 
 /// Finds the end of the HTTP headers.
