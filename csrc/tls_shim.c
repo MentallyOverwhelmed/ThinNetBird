@@ -334,6 +334,21 @@ tnb_tls *tnb_tls_new(void) {
     return tls;
 }
 
+/**
+ * \brief Accepts a certificate that is not valid yet.
+ *
+ * A device without a battery starts with a clock that is behind, and it may
+ * need the tunnel to set it. An expired certificate is refused: no clock that
+ * is behind makes a valid one look expired.
+ */
+static int accept_early(void *ctx, mbedtls_x509_crt *crt, int depth, uint32_t *flags) {
+    (void) ctx;
+    (void) crt;
+    (void) depth;
+    *flags &= ~(uint32_t) MBEDTLS_X509_BADCERT_FUTURE;
+    return 0;
+}
+
 /** Does the handshake of TLS over a socket. */
 int tnb_tls_handshake(tnb_tls *tls, int fd, const char *host, const char *alpn, int verify) {
     int ret = 0;
@@ -358,6 +373,7 @@ int tnb_tls_handshake(tnb_tls *tls, int fd, const char *host, const char *alpn, 
     if (verify) {
         mbedtls_ssl_conf_authmode(&tls->config, MBEDTLS_SSL_VERIFY_REQUIRED);
         mbedtls_ssl_conf_ca_chain(&tls->config, &tls->roots, NULL);
+        mbedtls_ssl_conf_verify(&tls->config, accept_early, NULL);
     } else {
         mbedtls_ssl_conf_authmode(&tls->config, MBEDTLS_SSL_VERIFY_NONE);
     }
@@ -389,6 +405,11 @@ int tnb_tls_handshake(tnb_tls *tls, int fd, const char *host, const char *alpn, 
             ret = MBEDTLS_ERR_SSL_TIMEOUT;
         }
         set_error(tls, ret);
+        if (ret == MBEDTLS_ERR_X509_CERT_VERIFY_FAILED &&
+            (mbedtls_ssl_get_verify_result(&tls->context) & MBEDTLS_X509_BADCERT_EXPIRED)) {
+            tnb_format(tls->error, sizeof(tls->error), "%s",
+                       "the certificate of the server has expired, or the clock is ahead");
+        }
         tnb_platform_printf("tls: the handshake failed with %d (0x%04x)\n", ret,
                             (unsigned int) -ret);
         goto cleanup;

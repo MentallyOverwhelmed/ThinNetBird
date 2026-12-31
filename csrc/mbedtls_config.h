@@ -16,6 +16,9 @@
 #define MBEDTLS_FS_IO
 #define MBEDTLS_ERROR_C
 #define MBEDTLS_VERSION_C
+/* The clock, for the dates of the certificates. */
+#define MBEDTLS_HAVE_TIME
+#define MBEDTLS_HAVE_TIME_DATE
 
 /* The messages of the library go to a formatter of the client, so the
  * printf of the C library does not have to be linked. */
