@@ -500,7 +500,7 @@ fn cmd_up(c: &Cli) {
         std::process::exit(1);
     };
     servers::load(&c.state_path());
-    let (host, setup_key) = credentials(c);
+    let (host, mut setup_key) = credentials(c);
     let hostname = c
         .flag("hostname")
         .map(|h| h.to_string())
@@ -601,8 +601,11 @@ fn cmd_up(c: &Cli) {
         };
         failures = 0;
         // The peer is registered now: the next reconnect uses its saved key
-        // and does not run the device authorization flow again.
+        // and does not run the device authorization flow again. The setup key
+        // has done its work: with it a peer that is deleted in the dashboard
+        // would register itself again.
         restored = true;
+        setup_key.clear();
 
         println!("connected to {}", host);
         println!("  interface : {}", c2.iface);
