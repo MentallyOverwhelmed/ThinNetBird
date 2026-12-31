@@ -456,10 +456,21 @@ fn credentials(c: &Cli) -> (String, String) {
     let key = c
         .flag("setup-key")
         .map(|k| k.to_string())
-        .or_else(|| c.flag("setup-key-file").and_then(|f| std::fs::read_to_string(f).ok()))
+        .or_else(|| c.flag("setup-key-file").and_then(read_setup_key))
         .or_else(|| std::env::var("NB_SETUP_KEY").ok())
         .unwrap_or_default();
     (host, key)
+}
+
+/// Reads the setup key of a file, without the newline that editors add.
+fn read_setup_key(path: &str) -> Option<String> {
+    match std::fs::read_to_string(path) {
+        Ok(key) => Some(key.trim().to_string()),
+        Err(e) => {
+            eprintln!("setup key file {}: {}", path, e);
+            None
+        }
+    }
 }
 
 /// Connects to the network and brings the tunnel up.
@@ -1466,5 +1477,19 @@ mod tests {
         );
         assert_eq!(missing("up", "TNB_PORT_FORWARD"), wanted(cfg!(feature = "portfwd"), "portfwd"));
         assert_eq!(missing("expose 80", ""), wanted(cfg!(feature = "portfwd"), "portfwd"));
+    }
+}
+
+#[cfg(test)]
+mod setup_key_tests {
+    use super::*;
+
+    #[test]
+    fn the_newline_of_the_setup_key_file_is_not_part_of_the_key() {
+        let path = std::env::temp_dir().join(format!("tnb-setup-key-{}", std::process::id()));
+        std::fs::write(&path, "A1B2-C3D4\n").unwrap();
+        let key = read_setup_key(path.to_str().unwrap());
+        std::fs::remove_file(&path).unwrap();
+        assert_eq!(key.as_deref(), Some("A1B2-C3D4"));
     }
 }
