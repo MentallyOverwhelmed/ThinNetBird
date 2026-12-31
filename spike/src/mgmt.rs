@@ -29,6 +29,10 @@ pub struct MgmtClient {
 /// How long the management server may take to answer a call.
 const REPLY_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
 
+/// The read timeout of the open stream: a quiet server is asked for a sign of
+/// life after 30 s and has 10 s to answer, like in the official client.
+const STREAM_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+
 impl MgmtClient {
     /// Connects to the management server and fetches its public key.
     ///
@@ -246,7 +250,7 @@ impl MgmtClient {
         let first = self.read_sync(stream_id)?;
         // The updates come when the network changes, which may take days.
         self.conn
-            .set_read_timeout(None)
+            .set_read_timeout(Some(STREAM_TIMEOUT))
             .map_err(|e| format!("read timeout: {}", e))?;
         Ok((first, stream_id))
     }
@@ -255,7 +259,7 @@ impl MgmtClient {
     ///
     /// It is `None` when the server closed the stream.
     pub fn sync_next(&mut self, stream_id: u32) -> Result<Option<pb::SyncResponse>, String> {
-        let msg = match self.conn.recv_message(stream_id).map_err(|e| e.to_string())? {
+        let msg = match self.conn.recv_message_alive(stream_id).map_err(|e| e.to_string())? {
             Some(m) => m,
             None => return Ok(None),
         };

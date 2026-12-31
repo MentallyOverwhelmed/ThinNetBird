@@ -88,10 +88,16 @@ pub struct H2Conn<S: Read + Write> {
     /// In-progress gRPC message buffer, one per stream: streams of a
     /// connection are multiplexed and their data must not be mixed.
     msgbuf: HashMap<u32, Vec<u8>>,
+    /// How many times bytes arrived.
+    arrivals: u64,
     /// The flags, the stream and the start of a header block that goes on in
     /// the next frame.
     headers: Option<(u8, u32, Vec<u8>)>,
 }
+
+/// The read timeouts in a row after which a quiet server is asked for a sign
+/// of life. The next one ends the connection.
+const QUIET_READS: u32 = 3;
 
 impl<S: Read + Write> H2Conn<S> {
     pub fn new(stream: S) -> Self {
@@ -101,6 +107,7 @@ impl<S: Read + Write> H2Conn<S> {
             next_stream_id: 1,
             inbuf: Vec::new(),
             msgbuf: HashMap::new(),
+            arrivals: 0,
             headers: None,
         }
     }
@@ -304,6 +311,33 @@ impl<S: Read + Write> H2Conn<S> {
         write_frame(&mut self.stream, FRAME_DATA, 0, stream_id, &framed)?;
         self.stream.flush()?;
         Ok(())
+    }
+
+    /// Reads the next gRPC message from a stream that may be quiet for days.
+    ///
+    /// A server that hangs still acknowledges at the TCP level, so a quiet one
+    /// gets a PING, and a read timeout is only an error when nothing comes
+    /// back. The connection needs a read timeout for that.
+    pub fn recv_message_alive(&mut self, stream_id: u32) -> Result<Option<Vec<u8>>, H2Error> {
+        let mut quiet = 0;
+        loop {
+            let arrivals = self.arrivals;
+            let error = match self.recv_message(stream_id) {
+                Err(H2Error::Io(e)) if e.kind() == io::ErrorKind::TimedOut => e,
+                other => return other,
+            };
+            if self.arrivals != arrivals {
+                quiet = 0;
+            }
+            quiet += 1;
+            if quiet > QUIET_READS {
+                return Err(H2Error::Io(error));
+            }
+            if quiet == QUIET_READS {
+                write_frame(&mut self.stream, FRAME_PING, 0, 0, &[0; 8])?;
+                self.stream.flush()?;
+            }
+        }
     }
 
     /// Reads the next gRPC message from a stream. `None` = end of stream.
@@ -554,6 +588,7 @@ impl<S: Read + Write> H2Conn<S> {
                 "end of connection",
             ));
         }
+        self.arrivals += 1;
         self.inbuf.extend_from_slice(&tmp[..n]);
         Ok(())
     }
@@ -811,6 +846,56 @@ mod tests {
         // Pad length 2, two bytes of content, two bytes of padding.
         let data = [2u8, b'a', b'b', 0, 0];
         assert_eq!(strip_padding(&data, FLAG_PADDED, false).unwrap(), b"ab");
+    }
+
+    /// A server that says nothing by itself. It answers `answers` PINGs.
+    struct Quiet {
+        answers: usize,
+        pings: usize,
+        reply: Vec<u8>,
+    }
+
+    impl Read for Quiet {
+        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            if self.reply.is_empty() {
+                return Err(io::ErrorKind::WouldBlock.into());
+            }
+            let n = self.reply.len();
+            buf[..n].copy_from_slice(&self.reply);
+            self.reply.clear();
+            Ok(n)
+        }
+    }
+
+    impl Write for Quiet {
+        fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+            Ok(buf.len())
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            self.pings += 1;
+            if self.pings <= self.answers {
+                write_frame(&mut self.reply, FRAME_PING, FLAG_ACK, 0, &[0; 8])?;
+            }
+            Ok(())
+        }
+    }
+
+    /// A quiet server is kept as long as it answers the PINGs.
+    #[test]
+    fn a_server_that_does_not_answer_a_ping_is_given_up() {
+        for answers in [0, 5] {
+            let mut conn = H2Conn::new(Quiet {
+                answers,
+                pings: 0,
+                reply: Vec::new(),
+            });
+            assert!(matches!(
+                conn.recv_message_alive(1),
+                Err(H2Error::Io(e)) if e.kind() == io::ErrorKind::TimedOut
+            ));
+            assert_eq!(conn.stream.pings, answers + 1);
+        }
     }
 
     #[test]
