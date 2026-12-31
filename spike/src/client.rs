@@ -2094,6 +2094,9 @@ where
         match opened {
             Ok(relay) => {
                 eprintln!("  relay connected: {} ({})", relay.address, relay.instance_url);
+                if let Ok((host, _)) = crate::relay::split_relay_url(&relay.address) {
+                    crate::servers::remember(&host, relay.server_ip());
+                }
                 return Ok(relay);
             }
             Err(e) => errors.push(e),

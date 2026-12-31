@@ -542,6 +542,7 @@ fn spawn_send_writer(
 /// Opens a TLS + HTTP/2 connection to the signal server.
 fn open_conn(host: &str, port: u16) -> Result<MgmtConn, String> {
     let stream = tls::connect(host, port, "h2").map_err(|e| format!("tls: {}", e))?;
+    crate::servers::remember(host, stream.peer_ip());
     let _ = stream.set_dead_path_timeout();
     H2Conn::new(stream).start().map_err(|e| format!("h2: {}", e))
 }
@@ -553,6 +554,7 @@ fn open_conn(host: &str, port: u16) -> Result<MgmtConn, String> {
 /// message queued behind it, which is exactly what was measured on the router.
 fn open_send_conn(host: &str, port: u16) -> Result<MgmtConn, String> {
     let stream = tls::connect(host, port, "h2").map_err(|e| format!("tls: {}", e))?;
+    crate::servers::remember(host, stream.peer_ip());
     let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(5)));
     let _ = stream.set_dead_path_timeout();
     H2Conn::new(stream).start().map_err(|e| format!("h2: {}", e))

@@ -55,6 +55,9 @@ pub fn resolve(host: &str, port: u16) -> io::Result<Vec<SocketAddr>> {
     }
     if out.is_empty() {
         eprintln!("the name {} does not resolve", host);
+        out = remembered(host, port);
+    }
+    if out.is_empty() {
         return Err(io::Error::new(io::ErrorKind::NotFound, "name does not resolve"));
     }
     Ok(out)
@@ -260,9 +263,24 @@ fn skip_name(msg: &[u8], mut off: usize) -> Option<usize> {
     }
 }
 
+/// The addresses that a server of the client had when it was last reached.
+fn remembered(host: &str, port: u16) -> Vec<SocketAddr> {
+    let addrs = crate::servers::addresses(host);
+    addrs.into_iter().map(|ip| SocketAddr::new(ip, port)).collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Only a server that was reached before has an address without the DNS.
+    #[test]
+    fn a_server_is_found_without_its_name() {
+        let addr: IpAddr = "192.0.2.7".parse().unwrap();
+        crate::servers::remember("known.invalid", Some(addr));
+        assert_eq!(remembered("known.invalid", 443), [SocketAddr::new(addr, 443)]);
+        assert!(remembered("other.invalid", 443).is_empty());
+    }
 
     /// The query has the id, the name and the type.
     #[test]

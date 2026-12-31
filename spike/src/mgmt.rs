@@ -46,6 +46,7 @@ impl MgmtClient {
         let (host, port, _, authority) =
             crate::tls::parse_https_url(&format!("https://{}", address))?;
         let stream = tls::connect(&host, port, "h2").map_err(|e| format!("tls: {}", e))?;
+        crate::servers::remember(&host, stream.peer_ip());
         // The management stream is idle when no map updates arrive; keepalive
         // probes keep the NAT mapping open and wake a dead read to reconnect.
         stream

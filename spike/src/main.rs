@@ -123,6 +123,7 @@ pub mod rosenpass;
 pub use without::rosenpass;
 pub mod proc;
 pub mod selector;
+pub mod servers;
 pub mod thread;
 pub mod sha1;
 pub mod signal;
@@ -495,6 +496,7 @@ fn cmd_up(c: &Cli) {
         libc::signal(libc::SIGINT, on_stop_signal as *const () as libc::sighandler_t);
     }
     let _running = state::mark_running(&c.state_path());
+    servers::load(&c.state_path());
     let (host, setup_key) = credentials(c);
     let hostname = c
         .flag("hostname")
@@ -1267,6 +1269,7 @@ fn cmd_logout(c: &Cli) {
     State::remove(&c.state_path());
     // The peer is gone: the key is of no use any more.
     state::remove_key(&c.state_path());
+    servers::remove(&c.state_path());
     println!(
         "removed the local state and key; the peer is still registered on {} (delete it in the dashboard)",
         host
