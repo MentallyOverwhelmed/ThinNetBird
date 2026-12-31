@@ -1286,20 +1286,22 @@ fn removal_attr(layout: Layout, public: &[u8; 32]) -> Vec<u8> {
 ///
 /// NOTE: in `sockaddr_in` the family is in HOST byte order (only the port is
 /// in network order). Using the wrong one makes the kernel silently ignore
-/// the endpoint.
+/// the endpoint, and so does another length than the one of the structure.
 fn encode_endpoint(ep: SocketAddr) -> Vec<u8> {
-    let mut v = Vec::with_capacity(20);
-    match ep.ip() {
-        IpAddr::V4(v4) => {
+    let mut v = Vec::with_capacity(28);
+    match ep {
+        SocketAddr::V4(v4) => {
             v.extend_from_slice(&2u16.to_ne_bytes()); // AF_INET
             v.extend_from_slice(&ep.port().to_be_bytes());
-            v.extend_from_slice(&v4.octets());
+            v.extend_from_slice(&v4.ip().octets());
             v.extend_from_slice(&[0u8; 8]);
         }
-        IpAddr::V6(v6) => {
+        SocketAddr::V6(v6) => {
             v.extend_from_slice(&10u16.to_ne_bytes()); // AF_INET6
             v.extend_from_slice(&ep.port().to_be_bytes());
-            v.extend_from_slice(&v6.octets());
+            v.extend_from_slice(&v6.flowinfo().to_be_bytes());
+            v.extend_from_slice(&v6.ip().octets());
+            v.extend_from_slice(&v6.scope_id().to_ne_bytes());
         }
     }
     v
@@ -1477,5 +1479,21 @@ mod tests {
                 (Layout::NEW.peer_flags, 1u32.to_ne_bytes().to_vec()),
             ]
         );
+    }
+}
+
+#[cfg(test)]
+mod endpoint_tests {
+    use super::*;
+
+    #[test]
+    fn the_endpoints_have_the_size_of_their_structure() {
+        let v4 = encode_endpoint("192.0.2.1:51820".parse().unwrap());
+        assert_eq!(v4.len(), std::mem::size_of::<libc::sockaddr_in>());
+        let v6 = encode_endpoint("[fe80::1%3]:51820".parse().unwrap());
+        assert_eq!(v6.len(), std::mem::size_of::<libc::sockaddr_in6>());
+        let ip: Ipv6Addr = "fe80::1".parse().unwrap();
+        assert_eq!(v6[8..24], ip.octets());
+        assert_eq!(v6[24..], 3u32.to_ne_bytes());
     }
 }
