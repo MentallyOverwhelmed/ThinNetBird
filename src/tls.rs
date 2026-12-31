@@ -470,6 +470,23 @@ mod tests {
     }
 
     #[test]
+    fn a_silent_server_ends_the_handshake() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let stream = std::net::TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let _server = listener.accept().unwrap();
+        stream.set_read_timeout(Some(std::time::Duration::from_millis(50))).unwrap();
+        let (done, result) = std::sync::mpsc::channel();
+        std::thread::spawn(move || unsafe {
+            let tls = ffi::tnb_tls_new();
+            let rc = ffi::tnb_tls_handshake(tls, stream.as_raw_fd(), c"test".as_ptr(), c"h2".as_ptr(), 0);
+            ffi::tnb_tls_free(tls);
+            let _ = done.send(rc);
+        });
+        let rc = result.recv_timeout(std::time::Duration::from_secs(10)).expect("the handshake ends");
+        assert_ne!(rc, 0);
+    }
+
+    #[test]
     fn an_answer_without_an_end_is_refused() {
         assert_eq!(read_answer(io::Cursor::new(b"abc")).unwrap(), b"abc");
         assert!(read_answer(io::repeat(b'x').take(2 * MAX_ANSWER)).is_err());

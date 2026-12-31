@@ -172,6 +172,8 @@ static const char *tnb_strerror(int code) {
             return "the data could not be sent";
         case MBEDTLS_ERR_NET_RECV_FAILED:
             return "the data could not be received";
+        case MBEDTLS_ERR_SSL_TIMEOUT:
+            return "the server did not answer in time";
         case MBEDTLS_ERR_X509_CERT_VERIFY_FAILED:
             return "the certificate of the server is not trusted";
         case MBEDTLS_ERR_ENTROPY_NO_SOURCES_DEFINED:
@@ -204,6 +206,8 @@ static void tnb_debug(const char *text) {
 /** The context of the input and the output of the stack. */
 struct net_ctx {
     int fd;
+    /** The last call ended without data: by the timeout or by a signal. */
+    int gave_up;
 };
 
 /** The state of a connection. */
@@ -235,6 +239,7 @@ static int net_send(void *ctx, const unsigned char *buf, size_t len) {
     n = send(fd, buf, len, MSG_NOSIGNAL);
     if (n < 0) {
         if (errno == EWOULDBLOCK || errno == EAGAIN || errno == EINTR) {
+            ((struct net_ctx *)ctx)->gave_up = 1;
             return MBEDTLS_ERR_SSL_WANT_WRITE;
         }
         if (errno == EPIPE || errno == ECONNRESET) {
@@ -258,6 +263,7 @@ static int net_recv(void *ctx, unsigned char *buf, size_t len) {
     n = recv(fd, buf, len, 0);
     if (n < 0) {
         if (errno == EWOULDBLOCK || errno == EAGAIN || errno == EINTR) {
+            ((struct net_ctx *)ctx)->gave_up = 1;
             return MBEDTLS_ERR_SSL_WANT_READ;
         }
         if (getenv("TNB_DEBUG_TLS") != NULL) {
@@ -373,7 +379,10 @@ int tnb_tls_handshake(tnb_tls *tls, int fd, const char *host, const char *alpn, 
 
     while ((ret = mbedtls_ssl_handshake(&tls->context)) != 0) {
         if (ret == MBEDTLS_ERR_SSL_WANT_READ || ret == MBEDTLS_ERR_SSL_WANT_WRITE) {
-            continue;
+            if (!tls->net.gave_up) {
+                continue;
+            }
+            ret = MBEDTLS_ERR_SSL_TIMEOUT;
         }
         set_error(tls, ret);
         tnb_platform_printf("tls: the handshake failed with %d (0x%04x)\n", ret,
