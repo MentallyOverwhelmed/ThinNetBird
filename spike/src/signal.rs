@@ -63,6 +63,18 @@ pub static TIMEOUTS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32
 /// Connections opened to the signal server: each one is a TLS handshake.
 pub static REOPENS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
 
+/// The generation of the sender connections, see `renew_senders`.
+static SENDER_GENERATION: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
+/// Makes every sender thread open a new connection for its next message.
+///
+/// The senders reach the server over the same path as the receive stream: when
+/// that one is lost, or the network changed, their connections are lost too,
+/// and each would only find out by losing messages.
+pub fn renew_senders() {
+    SENDER_GENERATION.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+}
+
 /// Signal exchange client.
 pub struct SignalClient {
     /// Connection with the receive stream (only for the receiver role).
@@ -426,6 +438,7 @@ fn spawn_send_writer(
     rx: std::sync::mpsc::Receiver<(String, sigpb::Body)>,
 ) {
     crate::thread::spawn_named("tnb-sigsend", move || {
+        let mut generation = SENDER_GENERATION.load(std::sync::atomic::Ordering::Relaxed);
         let mut conn = open_send_conn(&host, port).ok();
         REOPENS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         if conn.is_none() {
@@ -442,6 +455,11 @@ fn spawn_send_writer(
         while let Ok((remote_key, body)) = rx.recv() {
             SENT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             let started = std::time::Instant::now();
+            let current = SENDER_GENERATION.load(std::sync::atomic::Ordering::Relaxed);
+            if generation != current {
+                generation = current;
+                conn = None;
+            }
             if conn.is_none() {
                 match open_send_conn(&host, port) {
                     Ok(c) => {
@@ -506,6 +524,7 @@ fn spawn_send_writer(
 /// Opens a TLS + HTTP/2 connection to the signal server.
 fn open_conn(host: &str, port: u16) -> Result<MgmtConn, String> {
     let stream = tls::connect(host, port, "h2").map_err(|e| format!("tls: {}", e))?;
+    let _ = stream.set_dead_path_timeout();
     H2Conn::new(stream).start().map_err(|e| format!("h2: {}", e))
 }
 
@@ -517,6 +536,7 @@ fn open_conn(host: &str, port: u16) -> Result<MgmtConn, String> {
 fn open_send_conn(host: &str, port: u16) -> Result<MgmtConn, String> {
     let stream = tls::connect(host, port, "h2").map_err(|e| format!("tls: {}", e))?;
     let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(5)));
+    let _ = stream.set_dead_path_timeout();
     H2Conn::new(stream).start().map_err(|e| format!("h2: {}", e))
 }
 

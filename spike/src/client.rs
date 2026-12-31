@@ -2303,6 +2303,7 @@ pub fn spawn_signal_reader(
                     }
                 }
             }
+            crate::signal::renew_senders();
             let wait = stream_reconnect_delay(failures);
             failures = failures.saturating_add(1);
             control.signal_up(false);
@@ -2983,6 +2984,7 @@ impl Client {
             "network monitor: underlay {} change, renegotiating without restart",
             change.kind.as_str()
         );
+        crate::signal::renew_senders();
         // The cached STUN answer belongs to the old network: the next offer must
         // advertise the new one.
         self.public_addr = None;

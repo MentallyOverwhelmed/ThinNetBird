@@ -159,6 +159,12 @@ impl TlsStream {
         set_tcp_keepalive(self.socket.as_raw_fd(), idle_secs, interval_secs, count)
     }
 
+    /// Notices within seconds that the path to the server is gone, see
+    /// `set_dead_path_timeout`.
+    pub fn set_dead_path_timeout(&self) -> io::Result<()> {
+        set_dead_path_timeout(self.socket.as_raw_fd())
+    }
+
     /// The last error of the connection.
     pub fn error(&self) -> String {
         unsafe {
@@ -258,6 +264,33 @@ pub(crate) fn set_tcp_keepalive(
     Ok(())
 }
 
+/// How long the server may leave data or probes unacknowledged.
+const DEAD_PATH_TIMEOUT_MS: libc::c_int = 15_000;
+
+/// Ends a connection whose path is gone: the address of the host changed, or
+/// a NAT forgot the mapping.
+///
+/// The kernel acknowledges on its own, so a server that is only slow to answer
+/// keeps its connection. Without this limit the unacknowledged data is sent
+/// again for a quarter of an hour before the socket reports an error. An idle
+/// connection is probed after 10 s and ends when two probes are lost.
+pub(crate) fn set_dead_path_timeout(fd: std::os::fd::RawFd) -> io::Result<()> {
+    set_tcp_keepalive(fd, 10, 3, 3)?;
+    let rc = unsafe {
+        libc::setsockopt(
+            fd,
+            libc::IPPROTO_TCP,
+            libc::TCP_USER_TIMEOUT,
+            &DEAD_PATH_TIMEOUT_MS as *const _ as *const libc::c_void,
+            std::mem::size_of_val(&DEAD_PATH_TIMEOUT_MS) as libc::socklen_t,
+        )
+    };
+    if rc != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
+}
+
 impl Drop for TlsStream {
     fn drop(&mut self) {
         unsafe {
@@ -330,6 +363,26 @@ impl AsRawFd for TlsStream {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn dead_path_timeout_is_set() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let stream = std::net::TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        set_dead_path_timeout(stream.as_raw_fd()).unwrap();
+        let mut value: libc::c_int = 0;
+        let mut len = std::mem::size_of_val(&value) as libc::socklen_t;
+        let rc = unsafe {
+            libc::getsockopt(
+                stream.as_raw_fd(),
+                libc::IPPROTO_TCP,
+                libc::TCP_USER_TIMEOUT,
+                &mut value as *mut _ as *mut libc::c_void,
+                &mut len,
+            )
+        };
+        assert_eq!(rc, 0);
+        assert_eq!(value, DEAD_PATH_TIMEOUT_MS);
+    }
 
     #[test]
     fn tcp_keepalive_is_set() {

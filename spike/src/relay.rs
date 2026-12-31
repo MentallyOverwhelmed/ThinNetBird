@@ -21,6 +21,7 @@
 
 use std::io::{Read, Write};
 use std::net::{TcpStream, UdpSocket};
+use std::os::fd::AsRawFd;
 use std::sync::mpsc::Sender;
 use std::time::Duration;
 
@@ -224,11 +225,13 @@ impl Relay {
             // Plain WebSocket, without TLS.
             let sock = crate::resolve::connect_marked(host, port, crate::firewall::FW_MARK)
                 .map_err(|e| format!("relay connect {}: {}", url, e))?;
+            let _ = crate::tls::set_dead_path_timeout(sock.as_raw_fd());
             Socket::Plain(sock)
         } else {
             // TLS: the "rels://" scheme.
             let tls = crate::tls::connect(host, port, "http/1.1")
                 .map_err(|e| format!("relay tls {}: {}", url, e))?;
+            let _ = tls.set_dead_path_timeout();
             Socket::Tls(Box::new(tls))
         };
         let mut relay = Relay {
