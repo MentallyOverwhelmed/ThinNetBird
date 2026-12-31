@@ -68,7 +68,7 @@ OUT="$ROOT/dist/.mbedtls/$TARGET"
 mkdir -p "$OUT"
 
 # The configuration of the stack: only what the client needs.
-CONFIG="$ROOT/spike/csrc/mbedtls_config.h"
+CONFIG="$ROOT/csrc/mbedtls_config.h"
 
 cd "$CACHE/$VERSION/library" || exit 1
 make clean > /dev/null 2>&1
@@ -99,11 +99,11 @@ mkdir -p "$OUT/tls_shim"
 "$CC" -Os -flto -fno-asynchronous-unwind-tables -fno-unwind-tables -DHAVE_GETRANDOM -include sys/random.h -include sys/syscall.h -D__GLIBC__ \
     -DMBEDTLS_CONFIG_FILE="\"$CONFIG\"" \
     -I"$CACHE/$VERSION/include" \
-    -c "$ROOT/spike/csrc/tls_shim.c" -o "$OUT/tls_shim/tls_shim.o" || exit 1
+    -c "$ROOT/csrc/tls_shim.c" -o "$OUT/tls_shim/tls_shim.o" || exit 1
 "$CC" -Os -flto -fno-asynchronous-unwind-tables -fno-unwind-tables -DHAVE_GETRANDOM -include sys/random.h -include sys/syscall.h -D__GLIBC__ \
     -DMBEDTLS_CONFIG_FILE="\"$CONFIG\"" \
     -I"$CACHE/$VERSION/include" \
-    -c "$ROOT/spike/csrc/x25519.c" -o "$OUT/tls_shim/x25519.o" || exit 1
+    -c "$ROOT/csrc/x25519.c" -o "$OUT/tls_shim/x25519.o" || exit 1
 rm -f "$OUT/libtnbtls.a"
 zig ar rcs "$OUT/libtnbtls.a" "$OUT/tls_shim/tls_shim.o" "$OUT/tls_shim/x25519.o" || exit 1
 

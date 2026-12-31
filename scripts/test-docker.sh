@@ -11,7 +11,6 @@
 
 set -uo pipefail
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
-SPIKE="$ROOT/spike"
 IMAGE="${TNB_TEST_IMAGE:-debian:bookworm-slim}"
 # podman (rootless, no special permissions) or docker.
 DOCKER_CMD="${TNB_DOCKER:-podman}"
@@ -31,7 +30,7 @@ TARGETS=(
 
 run_target() {
     local target="$1" platform="$2" mode="$3"
-    local bin="$SPIKE/target/$target/release/thinnetbird-spike"
+    local bin="$ROOT/target/$target/release/thinnetbird-spike"
     if [ ! -f "$bin" ]; then
         printf '  %-32s %s\n' "$target" "NO BINARY"
         return 1

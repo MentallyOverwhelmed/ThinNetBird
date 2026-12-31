@@ -8,7 +8,7 @@ version = "0.49.0"
 edition = "2021"
 publish = false
 
-# Size spike: ALL the realistic dependencies of the final client.
+# Size: ALL the realistic dependencies of the final client.
 # A real client cannot be written without these pieces:
 #   mbed TLS (C)        -> TLS against the management, signal and relay servers
 #   prost              -> protobuf (gRPC brings no payload encoder)

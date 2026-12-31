@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Checks that the client compiles with any choice of its optional parts.
 #
-# The parts are the default features of spike/Cargo.toml. The client is
+# The parts are the default features of Cargo.toml. The client is
 # checked with all of them, with none and with each one alone; the unit tests
 # run with all and with none. The tests of Rosenpass are the slow ones.
 #
@@ -18,9 +18,9 @@ case "$TARGET" in
     *) echo "the tests can not run for $TARGET" >&2; exit 2 ;;
 esac
 
-PARTS="$(sed -n 's/^default = \[\(.*\)\]$/\1/p' "$ROOT/spike/Cargo.toml" | tr -d '",')"
+PARTS="$(sed -n 's/^default = \[\(.*\)\]$/\1/p' "$ROOT/Cargo.toml" | tr -d '",')"
 if [ -z "$PARTS" ]; then
-    echo "no default features in spike/Cargo.toml" >&2
+    echo "no default features in Cargo.toml" >&2
     exit 1
 fi
 
@@ -34,7 +34,7 @@ export RUSTFLAGS="-C relocation-model=static -C link-self-contained=no"
 run() {
     local command="$1"
     shift
-    ( cd "$ROOT/spike" && cargo +nightly "$command" --quiet \
+    ( cd "$ROOT" && cargo +nightly "$command" --quiet \
         -Zbuild-std=std,panic_abort,panic_unwind,test --target "$TARGET" "$@" )
 }
 

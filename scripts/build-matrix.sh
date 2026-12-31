@@ -13,7 +13,7 @@
 # Usage: scripts/build-matrix.sh [--features LIST] [target...]
 #
 # With --features only the optional parts of the list are built in (see the
-# features of spike/Cargo.toml; "" is none of them), and the binary is
+# features of Cargo.toml; "" is none of them), and the binary is
 # dist/<target>/thinnetbird-custom.
 
 set -uo pipefail
@@ -25,7 +25,6 @@ if [ "${1:-}" = "--features" ]; then
     shift 2
 fi
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
-SPIKE="$ROOT/spike"
 export PATH="$HOME/.cargo/bin:$PATH"
 
 WRAPDIR="$ROOT/.zigwrap"
@@ -143,14 +142,14 @@ build_one() {
     fi
 
     local log="$logdir/build-$rust_target.log"
-    if ! ( cd "$SPIKE" && cargo +nightly build --release -Zbuild-std=std,panic_abort \
+    if ! ( cd "$ROOT" && cargo +nightly build --release -Zbuild-std=std,panic_abort \
             --target "$rust_target" ${FEATURES[@]+"${FEATURES[@]}"} ) > "$log" 2>&1; then
         printf '  %-34s FAIL\n' "$rust_target"
         tail -6 "$log" | sed 's/^/      /'
         return 1
     fi
 
-    local bin="$SPIKE/target/$rust_target/release/thinnetbird-spike"
+    local bin="$ROOT/target/$rust_target/release/thinnetbird-spike"
     if [ ! -f "$bin" ]; then
         printf '  %-34s FAIL (no binary)\n' "$rust_target"
         return 1

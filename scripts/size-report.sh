@@ -8,9 +8,8 @@
 
 set -uo pipefail
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
-SPIKE="$ROOT/spike"
 TARGET="${1:-x86_64-unknown-linux-musl}"
-BIN="$SPIKE/target/$TARGET/release/thinnetbird-spike"
+BIN="$ROOT/target/$TARGET/release/thinnetbird-spike"
 
 if [ ! -f "$BIN" ]; then
     echo "the binary $BIN does not exist: run scripts/build-size.sh first" >&2

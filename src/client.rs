@@ -1,6 +1,6 @@
 //! The NetBird client: bring-up, teardown and status.
 //!
-//! This is the part that makes the spike a real client: it logs in against
+//! This is the part that makes the client real: it logs in against
 //! the management server, applies the network map to the kernel WireGuard
 //! interface and establishes peer to peer connections through the signal
 //! server.

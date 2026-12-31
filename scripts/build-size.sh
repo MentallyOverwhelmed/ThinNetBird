@@ -8,7 +8,6 @@
 
 set -uo pipefail
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
-SPIKE="$ROOT/spike"
 export PATH="$HOME/.cargo/bin:$PATH"
 
 TARGET="${1:-x86_64-unknown-linux-musl}"
@@ -66,10 +65,10 @@ export "CARGO_TARGET_${up}_LINKER=$WRAPDIR/cc-$ZIG_TARGET"
 export "CFLAGS_${under}=-fno-asynchronous-unwind-tables"
 export RUSTFLAGS="-C force-unwind-tables=no -C relocation-model=static -Zunstable-options -Cpanic=immediate-abort -C link-self-contained=no"
 
-cd "$SPIKE" && cargo +nightly build --release -Zbuild-std=std,panic_abort \
+cd "$ROOT" && cargo +nightly build --release -Zbuild-std=std,panic_abort \
     --target "$TARGET" --config 'profile.release.strip=false'
 
-BIN="$SPIKE/target/$TARGET/release/thinnetbird-spike"
+BIN="$ROOT/target/$TARGET/release/thinnetbird-spike"
 echo "== size of the binary with symbols =="
 size "$BIN" 2>/dev/null | tail -1
 echo "== biggest symbols =="

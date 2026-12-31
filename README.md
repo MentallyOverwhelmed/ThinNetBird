@@ -8,7 +8,6 @@ OpenWrt routers, handhelds, containers pinned in a few MiB of RAM, and read-only
 `squashfs` images. The official client (Go, userspace WireGuard) is **41 MB**;
 ThinNetBird is a small static binary on the same platform.
 
-[![build](https://github.com/MentallyOverwhelmed/ThinNetBird/actions/workflows/build.yml/badge.svg)](https://github.com/MentallyOverwhelmed/ThinNetBird/actions/workflows/build.yml)
 [![license: BSD-3-Clause](https://img.shields.io/badge/license-BSD--3--Clause-blue.svg)](LICENSE)
 
 ## Why
@@ -28,18 +27,18 @@ Usable, and exercised against a real self-hosted server: authentication, the
 signal channel, ICE/STUN connectivity checks, the relay fallback, the DNS
 resolver, exit nodes, route ACLs, port forwarding, the pre-shared key and the
 post-quantum Rosenpass exchange all work, in **both roles** (as a plain peer and
-as a router/exit node). See [Compatibility](#compatibility) and
-[Not supported](#not-supported) for the honest edges.
+as a router/exit node). See [Compatibility](#compatibility) for the honest
+edges.
 
 ## Install
 
 Download the archive for your architecture from the
 [releases](https://github.com/MentallyOverwhelmed/ThinNetBird/releases) page. The
-assets are named `thinnetbird-<version>-<arch>.tar.gz`, for example
-`thinnetbird-v0.48.0-x86-64.tar.gz`:
+assets are named `thinnetbird-<version>-<arch>.tar.gz`; use the tag of the
+release you pick as `V`:
 
 ```bash
-V=v0.48.0
+V=<release-tag>
 curl -LO https://github.com/MentallyOverwhelmed/ThinNetBird/releases/download/$V/thinnetbird-$V-x86-64.tar.gz
 tar xzf thinnetbird-$V-x86-64.tar.gz
 sudo install -m755 thinnetbird-$V-x86-64/thinnetbird /usr/local/bin/
@@ -144,36 +143,6 @@ Exit nodes are mutually exclusive, exactly as in the official client.
   tunnel carries traffic in both directions.
 - Setup-key authentication and the OAuth device flow.
 
-## Sizes
-
-Every archive is one static, stripped `musl` binary; the unwind tables are
-removed as well, because `panic=abort` never uses them. Current build:
-
-| Target | Bytes | KiB |
-|---|---:|---:|
-| `x86_64` | 897 960 | 876.9 |
-| `i686` | 850 012 | 830.1 |
-| `aarch64` | 781 264 | 763.0 |
-| `armv7` (hardfloat) | 940 420 | 918.4 |
-| `armv6` (softfloat) | 951 536 | 929.2 |
-| `mips` (BE) | 1 264 240 | 1 234.6 |
-| `mipsel` (LE) | 1 264 336 | 1 234.7 |
-
-Every optional part is compiled in; see [Building](#building) for a smaller
-binary without some of them. On `x86_64` the binary is over **45× smaller** than the 41 MB
-official client. The build fails a target whose binary goes over 1 MiB, or
-over 1.25 MiB for the two `mips` ones.
-
-An earlier size pass, before Rosenpass, put five of the seven targets under
-512 KiB; see [RESULTS.md](docs/RESULTS.md) for that history.
-
-## Not supported
-
-- **Expose with a public URL** — needs a management API that is not in the
-  protocol surface the client uses.
-- **Several interfaces at once** from a single process.
-- **Self-update** of the binary.
-
 ## Building
 
 Needs `nightly` Rust with the `rust-src` component, `zig` (the C compiler and
@@ -207,8 +176,8 @@ GitHub Actions only runs its copy of the workflow manually; pushes do not
 spend Actions minutes.
 
 The optional parts are Cargo features: `userspace-wg`, `rosenpass`, `ssh`,
-`socks`, `portfwd`, `oauth`, `dns` and `netmon`. This build has only the DNS,
-and `""` leaves all of them out:
+`socks`, `portfwd`, `oauth`, `dns` and `netmon`. The default build includes all
+of them; this builds only DNS, and `""` leaves all of them out:
 
 ```bash
 ./scripts/build-matrix.sh --features "dns" aarch64-unknown-linux-musl
@@ -226,7 +195,7 @@ and snapshots are published as prereleases tagged `vX.Y.Z-nightly.YYYYMMDD`
 releases are tagged `vX.Y.Z` there and marked Latest. Hotfixes start on
 `stable` and are merged back into `main`.
 
-`nightly` takes the version from `spike/Cargo.toml` plus the UTC date, builds
+`nightly` takes the version from `Cargo.toml` plus the UTC date, builds
 and tests the matrix, tags the commit and publishes the prerelease. Any tag
 containing `-nightly.` is published with `--prerelease` by `release` too.
 

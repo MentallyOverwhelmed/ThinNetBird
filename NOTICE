@@ -31,12 +31,12 @@ NetBird
 Third-party components
 ----------------------
 
-classic-mceliece-rust (vendored under spike/vendor/classic-mceliece-rust and
+classic-mceliece-rust (vendored under vendor/classic-mceliece-rust and
 adapted to the round-3 ciphertext used by the Rosenpass fork)
   https://github.com/Colfenor/classic-mceliece-rust
   Copyright (C) 2022 Bernhard Berg, Lukas Prokop, Daniel Kales, Linus Färnstrand
   MIT License. The full text is kept at
-  spike/vendor/classic-mceliece-rust/LICENSE.txt.
+  vendor/classic-mceliece-rust/LICENSE.txt.
 
 pqc_kyber (the Kyber-512 ephemeral KEM of the Rosenpass exchange)
   Apache-2.0 / MIT.
@@ -49,6 +49,6 @@ prost / prost-build (protobuf)
   Apache-2.0.
 
 Other Rust crates
-  See spike/Cargo.toml; every crate keeps its own license.
+  See Cargo.toml; every crate keeps its own license.
 
 WireGuard is a registered trademark of Jason A. Donenfeld.
