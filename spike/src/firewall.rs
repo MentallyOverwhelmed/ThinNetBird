@@ -1331,6 +1331,15 @@ pub fn apply_router(
     let mut result = Err("neither nft nor iptables is available for the router".to_string());
     if nft_available() {
         result = run_nft_script(&router_script(pairs, acls, iface, family6, forwarder));
+        if result.is_ok() {
+            let had_iptables = IPTABLES_ROUTER
+                .lock()
+                .map(|mut current| current.take().is_some())
+                .unwrap_or(false);
+            if had_iptables {
+                remove_iptables_router();
+            }
+        }
     }
     if result.is_err() && iptables_available() {
         let mut current = IPTABLES_ROUTER.lock().map_err(|e| e.to_string())?;
@@ -1344,6 +1353,8 @@ pub fn apply_router(
         result = router.apply();
         if result.is_ok() {
             *current = Some(router);
+            drop(current);
+            remove_nft_router();
         } else {
             remove_iptables_router();
         }
@@ -1490,8 +1501,8 @@ fn router_script(
     script
 }
 
-/// Removes the routing of the routed networks and restores the forwarding.
-pub fn teardown_router() {
+/// Removes the nftables table of the router, when present.
+fn remove_nft_router() {
     if nft_available() {
         let _ = Command::new("nft")
             .args(["delete", "table", "inet", ROUTER_TABLE])
@@ -1499,6 +1510,11 @@ pub fn teardown_router() {
             .stderr(Stdio::Null)
             .status();
     }
+}
+
+/// Removes the routing of the routed networks and restores the forwarding.
+pub fn teardown_router() {
+    remove_nft_router();
     if let Ok(mut current) = IPTABLES_ROUTER.lock() {
         *current = None;
         remove_iptables_router();
