@@ -40,8 +40,12 @@ impl MgmtClient {
     /// a client that logs in again as a peer that is already registered
     /// needs its original key, because the setup key is single use and the
     /// management server refuses to add the same key twice.
-    pub fn connect(host: &str, port: u16, key: PeerKey) -> Result<Self, String> {
-        let stream = tls::connect(host, port, "h2").map_err(|e| format!("tls: {}", e))?;
+    ///
+    /// The address is a host with an optional port, 443 by default.
+    pub fn connect(address: &str, key: PeerKey) -> Result<Self, String> {
+        let (host, port, _, authority) =
+            crate::tls::parse_https_url(&format!("https://{}", address))?;
+        let stream = tls::connect(&host, port, "h2").map_err(|e| format!("tls: {}", e))?;
         // The management stream is idle when no map updates arrive; keepalive
         // probes keep the NAT mapping open and wake a dead read to reconnect.
         stream
@@ -58,7 +62,7 @@ impl MgmtClient {
             conn,
             key,
             server_key: [0u8; 32],
-            authority: host.to_string(),
+            authority,
             token: None,
         };
         me.server_key = me.get_server_key()?;

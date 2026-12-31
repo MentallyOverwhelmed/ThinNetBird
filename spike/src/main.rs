@@ -364,7 +364,7 @@ fn sync_only(host: &str, setup_key: &str, hostname: &str, state_path: &std::path
             }
         }
     };
-    let mut mgmt = match mgmt::MgmtClient::connect(host, 443, key) {
+    let mut mgmt = match mgmt::MgmtClient::connect(host, key) {
         Ok(m) => m,
         Err(e) => {
             eprintln!("sync failed: {}", e);

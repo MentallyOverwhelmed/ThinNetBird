@@ -1298,7 +1298,7 @@ pub fn up(
 ) -> Result<(Client, Vec<crate::thread::Joined>), String> {
     let iface = opts.interface.as_str();
     let mut opts = opts.clone();
-    let mut mgmt = MgmtClient::connect(host, 443, key)?;
+    let mut mgmt = MgmtClient::connect(host, key)?;
     // The capabilities of the peer are announced in the login, the way the
     // official client does: `SourcePrefixes` always, `IPv6Overlay` only when
     // the overlay IPv6 is not disabled (`--disable-ipv6`).
@@ -1421,7 +1421,7 @@ pub fn up(
                     if mgmt_stop.tripped() {
                         return;
                     }
-                    match MgmtClient::connect(&mgmt_host, 443, thread_key.clone()).and_then(|mut m| {
+                    match MgmtClient::connect(&mgmt_host, thread_key.clone()).and_then(|mut m| {
                         let (first, id) = m.sync_stream()?;
                         Ok((m, first, id))
                     }) {

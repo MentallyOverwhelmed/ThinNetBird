@@ -376,6 +376,70 @@ impl AsRawFd for TlsStream {
     }
 }
 
+/// Splits an HTTPS URL into host, port, path and Host header.
+pub fn parse_https_url(url: &str) -> Result<(String, u16, String, String), String> {
+    let rest = url
+        .strip_prefix("https://")
+        .ok_or_else(|| format!("URL is not https: {}", url))?;
+    let end = rest
+        .find(|c| c == '/' || c == '?' || c == '#')
+        .unwrap_or(rest.len());
+    let authority = &rest[..end];
+    let suffix = &rest[end..];
+    let (host, port) = if let Some(after) = authority.strip_prefix('[') {
+        let close = after
+            .find(']')
+            .ok_or_else(|| format!("malformed IPv6 URL {}", url))?;
+        let host = &after[..close];
+        let tail = &after[close + 1..];
+        let port = if tail.is_empty() {
+            443
+        } else if let Some(p) = tail.strip_prefix(':') {
+            p.parse::<u16>()
+                .map_err(|_| format!("bad port in {}", url))?
+        } else {
+            return Err(format!("malformed IPv6 URL {}", url));
+        };
+        (host.to_string(), port)
+    } else if let Some((h, p)) = authority.rsplit_once(':') {
+        if h.contains(':') {
+            return Err(format!("malformed IPv6 URL {}", url));
+        }
+        let port = p
+            .parse::<u16>()
+            .map_err(|_| format!("bad port in {}", url))?;
+        (h.to_string(), port)
+    } else {
+        (authority.to_string(), 443)
+    };
+    if host.is_empty() {
+        return Err(format!("the URL {} has no host", url));
+    }
+    let path = if suffix.is_empty() || suffix.starts_with('#') {
+        "/".to_string()
+    } else if suffix.starts_with('/') {
+        let path = suffix.split('#').next().unwrap_or(suffix);
+        path.to_string()
+    } else if suffix.starts_with('?') {
+        let path = suffix.split('#').next().unwrap_or(suffix);
+        format!("/{}", path)
+    } else {
+        "/".to_string()
+    };
+    let host_header = if host.contains(':') {
+        if port == 443 {
+            format!("[{}]", host)
+        } else {
+            format!("[{}]:{}", host, port)
+        }
+    } else if port == 443 {
+        host.clone()
+    } else {
+        format!("{}:{}", host, port)
+    };
+    Ok((host, port, path, host_header))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
