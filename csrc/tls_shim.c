@@ -64,6 +64,7 @@ static size_t tnb_vformat(char *out, size_t size, const char *format, va_list ap
                 while (*s != '\0' && len < size - 1) {
                     out[len++] = *s++;
                 }
+                format++;
                 continue;
             }
             case 'c':
@@ -112,6 +113,9 @@ static size_t tnb_vformat(char *out, size_t size, const char *format, va_list ap
         }
         for (int i = 0; i < n && len < size - 1; i++) {
             out[len++] = tmp[i];
+        }
+        if (*format != '\0') {
+            format++;
         }
     }
     out[len] = '\0';
