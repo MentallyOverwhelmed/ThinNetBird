@@ -167,6 +167,31 @@ impl Stop {
     }
 }
 
+/// Trips a flag when it is dropped, unless it was disarmed.
+///
+/// A start that fails half way returns from the middle of its work: the
+/// readers it already started have to end with it.
+pub struct TripOnDrop(Option<std::sync::Arc<Stop>>);
+
+impl TripOnDrop {
+    pub fn new(stop: std::sync::Arc<Stop>) -> TripOnDrop {
+        TripOnDrop(Some(stop))
+    }
+
+    /// Leaves the flag alone from here on.
+    pub fn disarm(mut self) {
+        self.0 = None;
+    }
+}
+
+impl Drop for TripOnDrop {
+    fn drop(&mut self) {
+        if let Some(stop) = &self.0 {
+            stop.trip();
+        }
+    }
+}
+
 /// The function that the thread runs.
 extern "C" fn trampoline(raw: *mut c_void) -> *mut c_void {
     let task = unsafe { Box::from_raw(raw as *mut Task) };
@@ -200,5 +225,20 @@ fn set_name_directly(name: &std::ffi::CString) {
             eprintln!("thread: the name was not written: {}", std::io::Error::last_os_error());
         }
         libc::close(fd);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A start that fails trips the flag, one that works leaves it alone.
+    #[test]
+    fn a_failed_start_trips_the_flag() {
+        let stop = Stop::new();
+        TripOnDrop::new(stop.clone()).disarm();
+        assert!(!stop.tripped());
+        drop(TripOnDrop::new(stop.clone()));
+        assert!(stop.tripped());
     }
 }

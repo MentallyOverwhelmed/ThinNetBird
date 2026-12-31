@@ -1379,6 +1379,7 @@ pub fn up(
     control.mgmt_up(true);
     // The cancellation flag of the readers of this session.
     let stop = crate::thread::Stop::new();
+    let stop_on_error = crate::thread::TripOnDrop::new(stop.clone());
     let (sync_tx, sync_rx) = std::sync::mpsc::channel::<pb::SyncResponse>();
     let mgmt_host = host.to_string();
     let mgmt_control = control.clone();
@@ -1864,6 +1865,8 @@ pub fn up(
         resolver.set_observer(domain_tx);
     }
 
+    // From here on the client itself trips the flag when it goes away.
+    stop_on_error.disarm();
     let mut client = Client {
         mgmt_key,
         sync_events: sync_rx,
