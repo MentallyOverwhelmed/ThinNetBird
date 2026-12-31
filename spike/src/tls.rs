@@ -144,6 +144,11 @@ impl TlsStream {
         })
     }
 
+    /// The address of the server.
+    pub fn peer_ip(&self) -> Option<std::net::IpAddr> {
+        self.socket.peer_addr().ok().map(|a| a.ip())
+    }
+
     /// Sets the time the reads wait for the server.
     pub fn set_read_timeout(&self, timeout: Option<std::time::Duration>) -> io::Result<()> {
         self.socket.set_read_timeout(timeout)

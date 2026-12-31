@@ -141,6 +141,14 @@ pub enum Socket {
 }
 
 impl Socket {
+    /// The address of the server.
+    fn peer_ip(&self) -> Option<std::net::IpAddr> {
+        match self {
+            Socket::Plain(s) => s.peer_addr().ok().map(|a| a.ip()),
+            Socket::Tls(s) => s.peer_ip(),
+        }
+    }
+
     /// Sets the time the reads wait for the server.
     fn set_read_timeout(&mut self, timeout: Option<Duration>) -> std::io::Result<()> {
         match self {
@@ -237,6 +245,16 @@ impl Relay {
             let _ = tls.set_dead_path_timeout();
             Socket::Tls(Box::new(tls))
         };
+        Relay::login(socket, url, key, token)
+    }
+
+    /// Authenticates on a connection that is open already.
+    pub fn login(
+        socket: Socket,
+        url: &str,
+        key: &PeerKey,
+        token: &[u8],
+    ) -> Result<Relay, String> {
         let mut relay = Relay {
             socket,
             address: url.to_string(),
@@ -245,6 +263,11 @@ impl Relay {
         };
         relay.handshake(key, token)?;
         Ok(relay)
+    }
+
+    /// The address of the server, for the peers that can not resolve its name.
+    pub fn server_ip(&self) -> Option<std::net::IpAddr> {
+        self.socket.peer_ip()
     }
 
     /// Does the WebSocket upgrade and the authentication.
