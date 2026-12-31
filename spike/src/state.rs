@@ -413,6 +413,66 @@ fn private_dir(dir: &Path) -> std::io::Result<()> {
     std::fs::create_dir_all(dir)
 }
 
+/// The file that a running client keeps locked, with its process id.
+fn running_path(state_path: &Path) -> PathBuf {
+    let dir = state_path.parent().unwrap_or(Path::new("."));
+    dir.join("client.pid")
+}
+
+/// Takes the lock of a file, when nobody holds it.
+fn try_lock(file: &std::fs::File) -> bool {
+    use std::os::fd::AsRawFd;
+    unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) == 0 }
+}
+
+/// Marks this process as the running client, for the `down` of another one.
+///
+/// The mark lasts as long as the returned file: the kernel frees the lock when
+/// the process ends, however it ends, so a mark is never stale.
+pub fn mark_running(state_path: &Path) -> Option<std::fs::File> {
+    let path = running_path(state_path);
+    private_dir(path.parent()?).ok()?;
+    let mut file = std::fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(path)
+        .ok()?;
+    if !try_lock(&file) {
+        return None;
+    }
+    file.set_len(0).ok()?;
+    write!(file, "{}", std::process::id()).ok()?;
+    Some(file)
+}
+
+/// Asks the running client to stop and waits until it did.
+///
+/// `None` when no client runs, otherwise whether it ended within `limit`.
+pub fn stop_running(state_path: &Path, limit: std::time::Duration) -> Option<bool> {
+    let mut file = std::fs::File::open(running_path(state_path)).ok()?;
+    if try_lock(&file) {
+        return None;
+    }
+    let mut text = String::new();
+    let _ = file.read_to_string(&mut text);
+    let Ok(pid) = text.trim_ascii().parse::<libc::pid_t>() else { return Some(false) };
+    // Seen from another pid namespace the number may belong to any process.
+    let name = |pid: &str| std::fs::read(format!("/proc/{}/comm", pid)).ok();
+    if pid < 1 || name(&pid.to_string()).is_none_or(|n| Some(n) != name("self")) {
+        return Some(false);
+    }
+    unsafe { libc::kill(pid, libc::SIGTERM) };
+    let end = std::time::Instant::now() + limit;
+    while !try_lock(&file) {
+        if std::time::Instant::now() >= end {
+            return Some(false);
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+    Some(true)
+}
+
 /// The file that a new text is written to before it takes the place of the old.
 fn temp_path(path: &Path) -> PathBuf {
     let mut name = path.as_os_str().to_owned();
@@ -676,6 +736,25 @@ impl HostState {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Only one process is the running client, and the mark goes with it.
+    #[test]
+    fn the_running_client_holds_the_mark() {
+        let dir = std::env::temp_dir().join("tnb-running-test");
+        let _ = std::fs::create_dir_all(&dir);
+        let path = dir.join("state.conf");
+        let limit = std::time::Duration::ZERO;
+        assert_eq!(stop_running(&dir.join("none").join("state.conf"), limit), None);
+        let mark = mark_running(&path).expect("the mark is taken");
+        assert!(mark_running(&path).is_none());
+        assert_eq!(
+            std::fs::read_to_string(running_path(&path)).unwrap(),
+            std::process::id().to_string()
+        );
+        drop(mark);
+        assert_eq!(stop_running(&path, limit), None);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn host_state_round_trips_through_the_text() {

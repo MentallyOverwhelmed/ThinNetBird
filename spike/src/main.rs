@@ -487,6 +487,7 @@ fn cmd_up(c: &Cli) {
         libc::signal(libc::SIGTERM, on_stop_signal as *const () as libc::sighandler_t);
         libc::signal(libc::SIGINT, on_stop_signal as *const () as libc::sighandler_t);
     }
+    let _running = state::mark_running(&c.state_path());
     let (host, setup_key) = credentials(c);
     let hostname = c
         .flag("hostname")
@@ -1201,9 +1202,22 @@ fn other_exit_ids(nets: &[state::NetworkEntry], requested: &[String]) -> Vec<Str
 /// Disconnects from the network.
 fn cmd_down(c: &Cli) {
     let iface = c.flag_or("interface-name", "thinwg0");
+    // A running client cleans up by itself; what follows is for one that died.
+    let stopped = match state::stop_running(&c.state_path(), Duration::from_secs(20)) {
+        Some(true) => {
+            println!("client stopped");
+            true
+        }
+        Some(false) => {
+            eprintln!("the running client did not stop");
+            false
+        }
+        None => false,
+    };
     crate::sshd::stop();
     match netlink::delete_interface(&iface) {
         Ok(()) => println!("interface {} removed", iface),
+        Err(_) if stopped => {}
         Err(e) => println!("could not remove {}: {}", iface, e),
     }
     // The record of a run that died without cleaning up is honoured here too:
@@ -1228,16 +1242,13 @@ fn cmd_status(c: &Cli) {
         return;
     }
     // The status of a client that runs in another process comes from the
-    // state file; otherwise the network map is fetched from the server.
+    // state file. The server is not asked: a login here would register a peer.
     let state = match State::load(&c.state_path()) {
         Some(s) if s.connected => s,
-        _ => match live_state(c) {
-            Some(s) => s,
-            None => {
-                eprintln!("status: the client is not connected");
-                std::process::exit(1);
-            }
-        },
+        _ => {
+            eprintln!("status: the client is not connected");
+            std::process::exit(1);
+        }
     };
 
     if c.has("ipv4") {
@@ -1267,95 +1278,6 @@ fn cmd_status(c: &Cli) {
     cli::print_status(&state, c.has("detail"));
 }
 
-/// Fetches the state of the network from the management server.
-fn live_state(c: &Cli) -> Option<State> {
-    let (host, setup_key) = credentials(c);
-    let hostname = c
-        .flag("hostname")
-        .map(|h| h.to_string())
-        .or_else(|| std::env::var("NB_HOSTNAME").ok())
-        .unwrap_or_else(|| "thinnetbird".to_string());
-    let (peer_key, _) = mgmt::MgmtClient::resolve_key();
-    let mut mgmt = mgmt::MgmtClient::connect(&host, 443, peer_key).ok()?;
-    if !setup_key.is_empty() {
-        let meta = mgmt::MgmtClient::peer_meta(&hostname);
-        mgmt.login(&setup_key, "", meta).ok()?;
-    }
-    let (sync, _stream) = mgmt.sync_stream().ok()?;
-    let nc = sync.netbird_config.clone().unwrap_or_default();
-    let nm = sync.network_map.clone().unwrap_or_default();
-    let pc = nm.peer_config.clone().unwrap_or_default();
-    let dns_servers: Vec<String> = nm
-        .dns_config
-        .as_ref()
-        .map(|dc| {
-            dc.name_server_groups
-                .iter()
-                .flat_map(|g| g.name_servers.iter().map(|n| n.ip.clone()))
-                .collect()
-        })
-        .unwrap_or_default();
-    let relay_servers = nc.relay.as_ref().map(|r| r.urls.clone()).unwrap_or_default();
-    let stun_servers = nc.stuns.iter().map(|s| s.uri.clone()).collect();
-    let signal_server = nc.signal.as_ref().map(|s| s.uri.clone()).unwrap_or_default();
-    let routes: Vec<(String, String)> = nm
-        .routes
-        .iter()
-        .map(|r| (r.network.clone(), r.peer.clone()))
-        .collect();
-    let peers: Vec<client::PeerInfo> = nm
-        .remote_peers
-        .iter()
-        .map(|p| client::PeerInfo {
-            wg_pubkey: p.wg_pub_key.clone(),
-            allowed_ips: p.allowed_ips.clone(),
-            fqdn: p.fqdn.clone(),
-            endpoint: None,
-            connected: false,
-            last_handshake: None,
-        })
-        .collect();
-    Some(State {
-        interface: c.flag_or("interface-name", "thinwg0"),
-        management_url: host,
-        overlay_ip: pc.address.split('/').next().unwrap_or("").to_string(),
-        overlay_ip6: String::new(),
-        fqdn: pc.fqdn.clone(),
-        public_key: String::new(),
-        mtu: pc.mtu as u16,
-        wg_port: 0,
-        dns_servers,
-        relay_servers,
-        stun_servers,
-        signal_server,
-        routes,
-        peers: cli::peer_states(&peers, &Default::default()),
-        connected: false,
-        userspace: false,
-        ssh_enabled: false,
-        exit_node: false,
-        firewall: true,
-        routing: false,
-        port_forwarding: false,
-        relay: false,
-        log_level: String::new(),
-        cpu_profile: false,
-        persistence: true,
-        selected_networks: Vec::new(),
-        networks: client::networks_from_map(
-            &nm,
-            &selector::RouteSelector::load(&selector::path(&c.state_path())),
-            &Default::default(),
-        ),
-        profiles: Vec::new(),
-        service_disable_networks: false,
-        service_disable_profiles: false,
-        service_disable_update_settings: false,
-        service_enable_capture: false,
-        service_json_socket: String::new(),
-    })
-}
-
 /// Enrolls the peer without keeping the tunnel up.
 fn cmd_logout(c: &Cli) {
     let (host, _) = credentials(c);
@@ -1376,13 +1298,10 @@ fn cmd_peers(c: &Cli) {
     }
     let state = match State::load(&c.state_path()) {
         Some(s) => s,
-        None => match live_state(c) {
-            Some(s) => s,
-            None => {
-                eprintln!("peers: the client is not connected");
-                std::process::exit(1);
-            }
-        },
+        None => {
+            eprintln!("peers: the client is not connected");
+            std::process::exit(1);
+        }
     };
     cli::print_peers(&state);
 }
