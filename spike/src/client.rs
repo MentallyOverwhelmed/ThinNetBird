@@ -465,7 +465,7 @@ pub struct Client {
     /// Events coming from the ICE socket reader thread.
     ice_events: Receiver<IceEvent>,
     /// Pending STUN transaction used to discover the reflexive address.
-    pending_stun: Option<([u8; 12], SocketAddr)>,
+    pending_stun: Option<StunRequest>,
     /// Fingerprint of the candidate list already queued for every peer, so the
     /// trickle does not become a flood.
     sent_candidates: HashMap<String, u64>,
@@ -2353,6 +2353,9 @@ pub fn run(
                     // The addresses of the peers may have changed while the
                     // stream was down: every guard tries again from scratch.
                     eprintln!("signal reconnected: the peers are offered again");
+                    // So may our own public address.
+                    client.public_addr = None;
+                    client.pending_stun = None;
                     client.reset_guards();
                 }
             }
@@ -2409,8 +2412,8 @@ pub fn run(
                         if let Some(msg) = crate::stun::StunMessage::parse(&data) {
                             match msg.msg_type {
                                 crate::stun::BINDING_SUCCESS => {
-                                    if let Some((tx_id, _)) = &client.pending_stun {
-                                        if *tx_id == msg.tx_id {
+                                    if let Some(request) = &client.pending_stun {
+                                        if request.tx_id == msg.tx_id {
                                             if let Some(addr) = msg.xor_mapped_address {
                                                 if crate::debug::on("ICE") {
                                                     eprintln!(
@@ -2717,6 +2720,7 @@ pub fn run(
         // handshake of the ones that do, so a peer that comes up later and a
         // tunnel that died silently are both handled.
         client.run_guards();
+        client.repeat_stun(Instant::now());
 
         // The safety net of a redial: when the control plane is not back within
         // `RECOVERY_TIMEOUT` after a network change, the client is restarted
@@ -2776,6 +2780,25 @@ pub fn run(
             );
             phase = [0i64; 5];
         }
+    }
+}
+
+/// A question for our public address that waits for its answer.
+struct StunRequest {
+    tx_id: [u8; 12],
+    server: SocketAddr,
+    /// When it was last sent.
+    asked: Instant,
+    /// How many times it was sent again.
+    repeats: u32,
+}
+
+impl StunRequest {
+    /// Whether the answer is overdue: 1 s after the first question, twice as
+    /// long after each repetition, a minute at most.
+    fn overdue(&self, now: Instant) -> bool {
+        let wait = Duration::from_secs((1u64 << self.repeats.min(6)).min(60));
+        now.saturating_duration_since(self.asked) >= wait
     }
 }
 
@@ -3501,13 +3524,33 @@ impl Client {
                         if crate::debug::on("ICE") {
                             eprintln!("  stun request sent to {}", server);
                         }
-                        self.pending_stun = Some((tx_id, server));
+                        self.pending_stun = Some(StunRequest {
+                            tx_id,
+                            server,
+                            asked: Instant::now(),
+                            repeats: 0,
+                        });
                     }
                     Err(e) => eprintln!("  stun error: {}", e),
                 }
             }
             Err(e) => eprintln!("  stun error: {}", e),
         }
+    }
+
+    /// Repeats the question for our public address when its answer is overdue:
+    /// UDP loses datagrams, and without the address a peer behind another NAT
+    /// has no candidate that works.
+    fn repeat_stun(&mut self, now: Instant) {
+        let Some(request) = self.pending_stun.as_mut() else { return };
+        if !request.overdue(now) {
+            return;
+        }
+        request.asked = now;
+        request.repeats = request.repeats.saturating_add(1);
+        let _ = self
+            .ice
+            .send(&ice::srflx_request(&request.tx_id), request.server);
     }
 
     /// Marks a peer as connected and configures its endpoint.
@@ -5342,6 +5385,27 @@ mod tests {
         assert_eq!(of_the_reader.current(), [&[1u8, 3, 4][..], b"200"].concat());
         token.update(&config("", ""));
         assert_eq!(of_the_reader.current(), [&[1u8, 3, 4][..], b"200"].concat());
+    }
+
+    /// The question for the public address is repeated, less often each time.
+    #[test]
+    fn an_unanswered_stun_request_is_repeated() {
+        let asked = Instant::now();
+        let overdue = |repeats: u32, secs: u64| {
+            StunRequest {
+                tx_id: [0; 12],
+                server: "192.0.2.1:3478".parse().unwrap(),
+                asked,
+                repeats,
+            }
+            .overdue(asked + Duration::from_secs(secs))
+        };
+        assert!(!overdue(0, 0));
+        assert!(overdue(0, 1));
+        assert!(!overdue(2, 3));
+        assert!(overdue(2, 4));
+        assert!(!overdue(40, 59));
+        assert!(overdue(40, 60));
     }
 
     #[test]
