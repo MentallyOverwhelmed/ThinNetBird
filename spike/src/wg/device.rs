@@ -18,8 +18,49 @@ use crate::wg::noise::{
 
 /// The type of the message of the transport.
 const TRANSPORT_HEADER: usize = 16;
-/// The size of the window of the messages that are accepted.
-const REJECT_AFTER_MESSAGES: u64 = 2_000_000;
+/// The words of the replay window, of 64 messages each.
+const WINDOW_WORDS: usize = 32;
+/// How far behind the newest message a late one may be.
+const WINDOW: u64 = WINDOW_WORDS as u64 * 64;
+
+/// The numbers of the messages that arrived, for the ones that the network
+/// repeats or delivers out of order.
+#[derive(Default)]
+struct ReplayWindow {
+    /// The number after the newest message.
+    next: u64,
+    /// One bit for each of the last `WINDOW` messages.
+    seen: [u64; WINDOW_WORDS],
+}
+
+impl ReplayWindow {
+    fn bit(counter: u64) -> (usize, u64) {
+        ((counter % WINDOW / 64) as usize, 1 << (counter % 64))
+    }
+
+    /// Whether a message is new.
+    fn is_new(&self, counter: u64) -> bool {
+        let (word, bit) = Self::bit(counter);
+        counter >= self.next || (self.next - counter <= WINDOW && self.seen[word] & bit == 0)
+    }
+
+    /// Records a message whose tag is right.
+    fn record(&mut self, counter: u64) {
+        if counter >= self.next {
+            if counter - self.next >= WINDOW {
+                self.seen = [0; WINDOW_WORDS];
+            } else {
+                for skipped in self.next..counter {
+                    let (word, bit) = Self::bit(skipped);
+                    self.seen[word] &= !bit;
+                }
+            }
+            self.next = counter.saturating_add(1);
+        }
+        let (word, bit) = Self::bit(counter);
+        self.seen[word] |= bit;
+    }
+}
 
 /// A peer of the tunnel.
 pub struct Peer {
@@ -37,12 +78,10 @@ pub struct Peer {
     pub recv_key: Option<[u8; KEY_SIZE]>,
     /// The number of the last message that was sent.
     pub send_counter: u64,
-    /// The number of the last message that was received.
-    pub recv_counter: u64,
-    /// The number of the last message that was accepted.
-    pub last_received: u64,
-    /// Whether the messages that arrive are new.
-    pub replay_protected: bool,
+    /// The messages of the session that arrived.
+    replay: ReplayWindow,
+    /// The timestamp of the newest initiation of the peer.
+    last_timestamp: Option<[u8; TIMESTAMP_SIZE]>,
     /// The time of the last handshake.
     pub last_handshake: Option<Instant>,
     /// The time the peer was last used.
@@ -98,9 +137,8 @@ impl Peer {
             send_key: None,
             recv_key: None,
             send_counter: 0,
-            recv_counter: 0,
-            last_received: 0,
-            replay_protected: false,
+            replay: ReplayWindow::default(),
+            last_timestamp: None,
             last_handshake: None,
             last_used: Instant::now(),
             keepalive: false,
@@ -130,32 +168,8 @@ impl Peer {
         self.send_key = Some(send_key);
         self.recv_key = Some(recv_key);
         self.send_counter = 0;
-        self.recv_counter = 0;
-        self.last_received = 0;
-        self.replay_protected = false;
+        self.replay = ReplayWindow::default();
         self.last_handshake = Some(Instant::now());
-    }
-
-    /// Whether the message that arrives is new.
-    ///
-    /// The window of the messages that are accepted moves forward with
-    /// every message, so a message that arrives twice is rejected.
-    fn check_replay(&mut self, counter: u64) -> bool {
-        if counter < self.last_received {
-            return false;
-        }
-        if counter > self.last_received + REJECT_AFTER_MESSAGES {
-            // The peer was away for too long: the window starts again.
-            self.last_received = counter;
-            self.replay_protected = false;
-            return true;
-        }
-        if self.replay_protected && counter <= self.last_received {
-            return false;
-        }
-        self.last_received = counter;
-        self.replay_protected = true;
-        true
     }
 }
 
@@ -347,6 +361,12 @@ impl Device {
             }
             return None;
         }
+        if !self.has_valid_mac1(msg) {
+            if crate::debug::on("WG") {
+                eprintln!("  wg consume_initiation: bad mac1");
+            }
+            return None;
+        }
         let mut ephemeral_public = [0u8; 32];
         ephemeral_public.copy_from_slice(&msg[8..40]);
         let static_enc = &msg[40..88];
@@ -414,9 +434,20 @@ impl Device {
         };
         let (chain_key2, enc_key) = noise::kdf2(&chain_key, &static_static);
         chain_key = chain_key2;
-        if noise::open(&enc_key, &hash, &msg[88..116]).is_none() {
+        let mut timestamp = [0u8; TIMESTAMP_SIZE];
+        match noise::open(&enc_key, &hash, &msg[88..116]) {
+            Some(v) => timestamp.copy_from_slice(&v),
+            None => {
+                if crate::debug::on("WG") {
+                    eprintln!("  wg consume_initiation: timestamp does not open");
+                }
+                return None;
+            }
+        }
+        // A recorded initiation must not replace the session.
+        if self.peers.get(&peer_public).and_then(|p| p.last_timestamp) >= Some(timestamp) {
             if crate::debug::on("WG") {
-                eprintln!("  wg consume_initiation: timestamp does not open");
+                eprintln!("  wg consume_initiation: the timestamp is not new");
             }
             return None;
         }
@@ -487,13 +518,22 @@ impl Device {
         let peer = self.add_peer(peer_public);
         peer.handshake = hs;
         peer.index = index;
+        peer.last_timestamp = Some(timestamp);
         peer.install_keys(send_key, recv_key);
         Some((peer_public, response))
     }
 
+    /// Whether the first authentication code of a handshake message is right:
+    /// the sender knows the public key of this side.
+    fn has_valid_mac1(&self, msg: &[u8]) -> bool {
+        let start = msg.len() - 2 * MAC_SIZE;
+        let mac1 = noise::blake2s128(&noise::mac1_key(&self.public), &msg[..start]);
+        crate::sha1::equal(&mac1, &msg[start..start + MAC_SIZE])
+    }
+
     /// Reads the response of a peer and finishes the handshake.
     pub fn consume_response(&mut self, msg: &[u8], receiver: u32) -> Option<[u8; 32]> {
-        if msg.len() != RESPONSE_SIZE {
+        if msg.len() != RESPONSE_SIZE || !self.has_valid_mac1(msg) {
             return None;
         }
         let sender = u32::from_le_bytes([msg[4], msg[5], msg[6], msg[7]]);
@@ -603,13 +643,14 @@ impl Device {
             .map(|(k, _)| k)?;
         let peer = self.peers.get_mut(&key)?;
         let enc_key = peer.recv_key?;
-        if !peer.check_replay(counter) {
+        if !peer.replay.is_new(counter) {
             return None;
         }
 
         let mut nonce = [0u8; 12];
         nonce[4..].copy_from_slice(&counter.to_le_bytes());
         let plain = crate::cipher::open(&enc_key, &nonce, &[], &msg[TRANSPORT_HEADER..])?;
+        peer.replay.record(counter);
         peer.last_used = Instant::now();
         Some((key, plain))
     }
@@ -784,6 +825,62 @@ ce9d3c24e47ae3b6dc73b630320113c2859619534173ed3027df820000000000000000\
         // The response carries the index of the initiation of this side.
         let receiver = u32::from_le_bytes([response[8], response[9], response[10], response[11]]);
         a.consume_response(&response, receiver).is_some()
+    }
+
+    /// Two devices with a session, and the initiation that started it.
+    fn session() -> (Device, Device, Vec<u8>) {
+        let mut a = Device::new([1u8; 32]);
+        let mut b = Device::new([2u8; 32]);
+        a.add_peer(b.public);
+        b.add_peer(a.public);
+        let initiation = a.create_initiation(&b.public).unwrap();
+        let (_, response) = b.consume_initiation(&initiation).unwrap();
+        let receiver = u32::from_le_bytes(response[8..12].try_into().unwrap());
+        a.consume_response(&response, receiver).unwrap();
+        (a, b, initiation)
+    }
+
+    #[test]
+    fn a_repeated_initiation_is_refused() {
+        let (mut a, mut b, initiation) = session();
+        assert!(b.consume_initiation(&initiation).is_none());
+        let msg = a.encrypt(&b.public, b"packet").unwrap();
+        assert!(b.decrypt(&msg).is_some());
+    }
+
+    #[test]
+    fn an_initiation_with_a_wrong_mac_is_refused() {
+        let mut a = Device::new([1u8; 32]);
+        let mut b = Device::new([2u8; 32]);
+        b.add_peer(a.public);
+        let mut initiation = a.create_initiation(&b.public).unwrap();
+        initiation[INITIATION_SIZE - 2 * MAC_SIZE] ^= 1;
+        assert!(b.consume_initiation(&initiation).is_none());
+        initiation[INITIATION_SIZE - 2 * MAC_SIZE] ^= 1;
+        assert!(b.consume_initiation(&initiation).is_some());
+    }
+
+    #[test]
+    fn a_forged_packet_does_not_end_the_session() {
+        let (mut a, mut b, _) = session();
+        let mut forged = a.encrypt(&b.public, b"packet").unwrap();
+        forged[8..16].copy_from_slice(&(u64::MAX - 1).to_le_bytes());
+        assert!(b.decrypt(&forged).is_none());
+        let msg = a.encrypt(&b.public, b"packet").unwrap();
+        assert!(b.decrypt(&msg).is_some());
+    }
+
+    #[test]
+    fn late_packets_are_accepted_once() {
+        let (mut a, mut b, _) = session();
+        let sent: Vec<Vec<u8>> = (0..WINDOW + 1)
+            .map(|_| a.encrypt(&b.public, b"packet").unwrap())
+            .collect();
+        for i in [5, 3, 4, WINDOW as usize, 6] {
+            assert!(b.decrypt(&sent[i]).is_some(), "packet {}", i);
+            assert!(b.decrypt(&sent[i]).is_none(), "packet {} again", i);
+        }
+        assert!(b.decrypt(&sent[0]).is_none(), "older than the window");
     }
 
     /// Two peers with the same pre-shared key finish the handshake.
