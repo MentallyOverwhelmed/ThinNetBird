@@ -100,7 +100,8 @@ pub struct StunMessage {
     /// The ICE role of the sender: true = controlling, false = controlled.
     pub is_controlling: Option<bool>,
     pub xor_mapped_address: Option<std::net::SocketAddr>,
-    pub has_integrity: bool,
+    /// Where the MESSAGE-INTEGRITY starts.
+    pub integrity: Option<usize>,
 }
 
 impl StunMessage {
@@ -129,7 +130,7 @@ impl StunMessage {
         let mut username = None;
         let mut is_controlling = None;
         let mut xor_mapped = None;
-        let mut has_integrity = false;
+        let mut integrity = None;
 
         let end = (HEADER_LEN + len).min(data.len());
         let mut off = HEADER_LEN;
@@ -149,7 +150,11 @@ impl StunMessage {
                 ATTR_XOR_MAPPED_ADDRESS => {
                     xor_mapped = parse_xor_mapped(value);
                 }
-                ATTR_MESSAGE_INTEGRITY => has_integrity = true,
+                ATTR_MESSAGE_INTEGRITY => {
+                    // What follows is not covered by it, so it is not read.
+                    integrity = Some(off);
+                    break;
+                }
                 _ => {}
             }
             off += ATTR_HEADER_LEN + alen;
@@ -163,14 +168,24 @@ impl StunMessage {
             username,
             is_controlling,
             xor_mapped_address: xor_mapped,
-            has_integrity,
+            integrity,
         })
     }
 
     /// Verifies the MESSAGE-INTEGRITY of the message with the given password.
     pub fn verify_integrity(&self, data: &[u8], password: &str) -> bool {
-        let tag = crate::sha1::hmac_sha1(password.as_bytes(), &strip_integrity(data));
-        crate::sha1::equal(&tag, &expected_tag(data))
+        let Some(start) = self.integrity else {
+            return false;
+        };
+        let (Some(covered), Some(tag)) = (
+            data.get(..start),
+            data.get(start + ATTR_HEADER_LEN..start + MI_LEN),
+        ) else {
+            return false;
+        };
+        let mut covered = covered.to_vec();
+        patch_length(&mut covered, start - HEADER_LEN + MI_LEN);
+        crate::sha1::equal(&compute_tag(&covered, password), tag)
     }
 }
 
@@ -340,22 +355,6 @@ pub fn binding_success(
     msg
 }
 
-/// The expected integrity tag of a message (the last 20 bytes before the
-/// attributes that follow it).
-fn expected_tag(data: &[u8]) -> &[u8] {
-    &data[data.len().saturating_sub(20)..]
-}
-
-/// The message without the integrity attribute (with its header still in
-/// place, as the HMAC covers it).
-fn strip_integrity(data: &[u8]) -> Vec<u8> {
-    let mut out = data.to_vec();
-    if out.len() >= MI_LEN {
-        out.truncate(out.len() - MI_LEN);
-    }
-    out
-}
-
 /// Computes the MESSAGE-INTEGRITY tag over the message.
 fn compute_tag(data: &[u8], password: &str) -> [u8; 20] {
     crate::sha1::hmac_sha1(password.as_bytes(), data)
@@ -483,6 +482,35 @@ mod tests {
         let parsed = StunMessage::parse(&msg).unwrap();
         assert_eq!(parsed.username.as_deref(), Some("c:a"));
         assert_eq!(parsed.is_controlling, Some(true));
-        assert!(parsed.has_integrity);
+        assert!(parsed.integrity.is_some());
+    }
+
+    /// The sample request of RFC 5769, section 2.1.
+    #[test]
+    fn the_integrity_of_the_sample_request_is_right() {
+        let hex = "\
+            000100582112a442b7e7a701bc34d686fa87dfae802200105354554e20746573\
+            7420636c69656e74002400046e0001ff80290008932ff9b151263b3600060009\
+            6576746a3a68367659202020000800149aeaa70cbfd8cb56781ef2b5b2d3f249\
+            c1b571a280280004e57a3bcf";
+        let mut data: Vec<u8> = (0..hex.len())
+            .step_by(2)
+            .map(|i| u8::from_str_radix(&hex[i..i + 2], 16).unwrap())
+            .collect();
+        let password = "VOkJxbRl1RmTxUk/WvJxBt";
+        let valid = |data: &[u8], password: &str| {
+            StunMessage::parse(data).unwrap().verify_integrity(data, password)
+        };
+        assert!(valid(&data, password));
+        assert!(!valid(&data, "another"));
+        data[30] ^= 1;
+        assert!(!valid(&data, password));
+    }
+
+    #[test]
+    fn a_message_without_integrity_is_not_valid() {
+        let mut data = vec![0, 1, 0, 0, 0x21, 0x12, 0xa4, 0x42];
+        data.extend_from_slice(&[1; 12]);
+        assert!(!StunMessage::parse(&data).unwrap().verify_integrity(&data, ""));
     }
 }

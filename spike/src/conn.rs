@@ -334,11 +334,25 @@ impl IceRunner {
         Vec::new()
     }
 
+    /// Whether a check comes from a peer that has our password.
+    pub fn is_authentic_check(&self, msg: &stun::StunMessage, data: &[u8]) -> bool {
+        msg.verify_integrity(data, &self.creds.pwd)
+    }
+
     /// Handles a STUN response: returns the selected address of the peer.
+    ///
+    /// The peer signs it with its password; another one is ignored, and the
+    /// check goes on waiting for the answer of the peer.
     pub fn on_stun_response(
         &mut self,
         msg: &stun::StunMessage,
+        data: &[u8],
     ) -> Option<(String, SocketAddr)> {
+        let (peer, _) = self.pending.get(&msg.tx_id)?;
+        let remote = self.sessions.get(peer)?.remote_creds.as_ref()?;
+        if !msg.verify_integrity(data, &remote.pwd) {
+            return None;
+        }
         let peer = self.pending.remove(&msg.tx_id)?.0;
         let session = self.sessions.get_mut(&peer)?;
         let addr = session.on_response(msg)?;
@@ -547,5 +561,52 @@ fn transparent_socket(addr: SocketAddr) -> io::Result<UdpSocket> {
             }
             Err(e)
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn creds(ufrag: &str, pwd: &str) -> IceCredentials {
+        IceCredentials {
+            ufrag: ufrag.to_string(),
+            pwd: pwd.to_string(),
+        }
+    }
+
+    #[test]
+    fn only_the_peer_can_answer_a_check() {
+        let (mut ice, _events) = IceRunner::new(0, None, creds("ours", "our password")).unwrap();
+        ice.add_session("peer", creds("theirs", "their password"), None);
+        let peer = UdpSocket::bind("127.0.0.1:0").unwrap();
+        peer.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        let addr = peer.local_addr().unwrap();
+        let candidate = Candidate::new(crate::ice::CandidateType::Host, addr.ip(), addr.port(), 1);
+        ice.add_candidate("peer", candidate);
+        ice.run_checks();
+        let mut buf = [0u8; 512];
+        let n = peer.recv(&mut buf).unwrap();
+        let check = stun::StunMessage::parse(&buf[..n]).unwrap();
+        assert!(check.verify_integrity(&buf[..n], "their password"));
+
+        let mut answer = |password: &str| {
+            let data = stun::binding_success(&check.tx_id, addr, password);
+            ice.on_stun_response(&stun::StunMessage::parse(&data).unwrap(), &data)
+        };
+        assert_eq!(answer("a guess"), None);
+        assert_eq!(answer("their password"), Some(("peer".to_string(), addr)));
+    }
+
+    #[test]
+    fn a_check_needs_our_password() {
+        let (ice, _events) = IceRunner::new(0, None, creds("ours", "our password")).unwrap();
+        let authentic = |password: &str| {
+            let theirs = creds("theirs", "their password");
+            let data = stun::binding_request(&theirs, "ours", password, &[1; 12], 1, true);
+            ice.is_authentic_check(&stun::StunMessage::parse(&data).unwrap(), &data)
+        };
+        assert!(authentic("our password"));
+        assert!(!authentic("a guess"));
     }
 }

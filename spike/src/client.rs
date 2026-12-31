@@ -2460,7 +2460,7 @@ pub fn run(
                                     // The answer to one of our checks: the
                                     // candidate we checked works, so the peer
                                     // is reachable at that address.
-                                    if let Some((peer, addr)) = client.ice.on_stun_response(&msg)
+                                    if let Some((peer, addr)) = client.ice.on_stun_response(&msg, &data)
                                     {
                                         if crate::debug::on("ICE") {
                                             eprintln!(
@@ -2471,7 +2471,9 @@ pub fn run(
                                         client.mark_connected(&peer, addr, true);
                                     }
                                 }
-                                crate::stun::BINDING_REQUEST => {
+                                crate::stun::BINDING_REQUEST
+                                    if client.ice.is_authentic_check(&msg, &data) =>
+                                {
                                     // The peer is checking us: answer it and
                                     // learn its endpoint from the source
                                     // address (peer reflexive candidate).

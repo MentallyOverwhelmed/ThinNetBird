@@ -522,7 +522,7 @@ mod tests {
             username: None,
             is_controlling: None,
             xor_mapped_address: None,
-            has_integrity: true,
+            integrity: None,
         }), Some("203.0.113.7:51820".parse().unwrap()));
 
         // Peer is controlling: we must not send USE-CANDIDATE.
