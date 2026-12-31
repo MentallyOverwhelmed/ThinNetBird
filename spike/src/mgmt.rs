@@ -26,6 +26,9 @@ pub struct MgmtClient {
     token: Option<String>,
 }
 
+/// How long the management server may take to answer a call.
+const REPLY_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
+
 impl MgmtClient {
     /// Connects to the management server and fetches its public key.
     ///
@@ -40,6 +43,11 @@ impl MgmtClient {
         stream
             .set_keepalive(30, 10, 3)
             .map_err(|e| format!("keepalive: {}", e))?;
+        // A server that accepts the connection and stays silent keeps the
+        // keepalive happy: only a limit on the reads ends the wait.
+        stream
+            .set_read_timeout(Some(REPLY_TIMEOUT))
+            .map_err(|e| format!("read timeout: {}", e))?;
         let conn = H2Conn::new(stream).start().map_err(|e| format!("h2: {}", e))?;
 
         let mut me = Self {
@@ -236,6 +244,10 @@ impl MgmtClient {
             .map_err(|e| e.to_string())?;
 
         let first = self.read_sync(stream_id)?;
+        // The updates come when the network changes, which may take days.
+        self.conn
+            .set_read_timeout(None)
+            .map_err(|e| format!("read timeout: {}", e))?;
         Ok((first, stream_id))
     }
 

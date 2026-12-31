@@ -199,6 +199,9 @@ pub struct Relay {
     buf: Vec<u8>,
 }
 
+/// How long the relay server may take for each answer of the handshake.
+const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(15);
+
 impl Relay {
     /// Connects to the relay server and authenticates.
     ///
@@ -273,6 +276,9 @@ impl Relay {
              \r\n",
             host_header
         );
+        self.socket
+            .set_read_timeout(Some(HANDSHAKE_TIMEOUT))
+            .map_err(|e| format!("relay timeout: {}", e))?;
         self.socket
             .write_all(request.as_bytes())
             .map_err(|e| format!("relay handshake: {}", e))?;
