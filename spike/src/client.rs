@@ -4116,7 +4116,7 @@ impl Client {
                 }
                 continue;
             }
-            if r.network.is_empty() {
+            if netlink::AllowedIp::parse(&r.network).is_none() {
                 continue;
             }
             pairs.push(crate::firewall::RouterPair {
@@ -4333,7 +4333,7 @@ impl Client {
                         crate::firewall::default_prefix(&rule.source_ranges[0]).to_string(),
                     )
                 }
-            } else if rule.destination.is_empty() {
+            } else if netlink::AllowedIp::parse(&rule.destination).is_none() {
                 continue;
             } else {
                 (Vec::new(), rule.destination.clone())
