@@ -1103,23 +1103,17 @@ fn route_acl_rule(acl: &RouteAcl) -> String {
     }
     // The protocol and the ports: an empty protocol means "any", and the ports
     // only exist for TCP and UDP (the official converts them to a set). The
-    // ICMP match goes through `meta l4proto`, which is the protocol the kernel
-    // finds after the IPv6 extension headers.
-    let (proto, port_token) = match acl.protocol.as_str() {
-        "tcp" => ("tcp", "dport"),
-        "udp" => ("udp", "dport"),
-        "icmp" => (if family == "ip6" { "meta l4proto ipv6-icmp" } else { "meta l4proto icmp" }, ""),
-        _ => ("", ""),
-    };
-    if !proto.is_empty() {
-        rule.push_str(&format!(" {}", proto));
-        if !port_token.is_empty() && !acl.ports.is_empty() {
-            if acl.ports.len() == 1 {
-                rule.push_str(&format!(" {} {}", port_token, acl.ports[0]));
-            } else {
-                rule.push_str(&format!(" {} {{ {} }}", port_token, acl.ports.join(", ")));
-            }
+    // protocols go by number, as in `nft_rule`.
+    match (acl.protocol.as_str(), acl.ports.as_slice()) {
+        ("tcp", []) => rule.push_str(" meta l4proto 6"),
+        ("udp", []) => rule.push_str(" meta l4proto 17"),
+        ("tcp" | "udp", [port]) => rule.push_str(&format!(" {} dport {}", acl.protocol, port)),
+        ("tcp" | "udp", ports) => {
+            rule.push_str(&format!(" {} dport {{ {} }}", acl.protocol, ports.join(", ")))
         }
+        ("icmp", _) if family == "ip6" => rule.push_str(" meta l4proto 58"),
+        ("icmp", _) => rule.push_str(" meta l4proto 1"),
+        _ => {}
     }
     let action = if acl.action == "drop" { "drop" } else { "accept" };
     format!("    {} {}\n", rule.trim_start(), action)
@@ -1611,6 +1605,31 @@ mod tests {
             forwarder: None,
             resolved: Default::default(),
         }
+    }
+
+    /// Without ports a rule is for every port of its protocol.
+    #[test]
+    fn the_route_rules_name_the_protocol_with_and_without_ports() {
+        let rule = |protocol: &str, ports: &[&str], v6: bool| {
+            let (source, destination) =
+                if v6 { ("fd00::2/128", "fd01::/64") } else { ("100.64.0.2/32", "10.9.0.0/24") };
+            let text = route_acl_rule(&RouteAcl {
+                sources: vec![source.into()],
+                destination: destination.into(),
+                protocol: protocol.into(),
+                ports: ports.iter().map(|p| p.to_string()).collect(),
+                action: "accept".into(),
+                domains: Vec::new(),
+            });
+            text.trim().split_once(&format!("daddr {} ", destination)).unwrap().1.to_string()
+        };
+        assert_eq!(rule("tcp", &[], false), "meta l4proto 6 accept");
+        assert_eq!(rule("udp", &[], true), "meta l4proto 17 accept");
+        assert_eq!(rule("tcp", &["80"], false), "tcp dport 80 accept");
+        assert_eq!(rule("udp", &["53", "1000-2000"], false), "udp dport { 53, 1000-2000 } accept");
+        assert_eq!(rule("icmp", &[], false), "meta l4proto 1 accept");
+        assert_eq!(rule("icmp", &[], true), "meta l4proto 58 accept");
+        assert_eq!(rule("", &[], false), "accept");
     }
 
     #[test]
