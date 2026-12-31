@@ -1043,6 +1043,9 @@ fn peer_key_bytes(key: &str) -> Option<[u8; 32]> {
     Some(out)
 }
 
+/// The type of a UDP name server in the network map; 0 is an invalid one.
+const UDP_NAME_SERVER: i64 = 1;
+
 /// Reads the DNS of the network map.
 ///
 /// Returns the flat list of the addresses (for the state file and the
@@ -1072,7 +1075,7 @@ fn parse_dns(
         let mut servers: Vec<std::net::SocketAddr> = Vec::new();
         for ns in &g.name_servers {
             // Only the UDP servers are used, as the official client does.
-            if ns.ns_type != 0 {
+            if ns.ns_type != UDP_NAME_SERVER {
                 continue;
             }
             let ip: std::net::IpAddr = match ns.ip.parse() {
@@ -4961,6 +4964,30 @@ fn handle_signal_message(client: &mut Client, from: &str, body: &sigpb::Body) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_the_udp_name_servers_are_used() {
+        let server = |ip: &str, ns_type| pb::NameServer {
+            ip: ip.to_string(),
+            ns_type,
+            port: 53,
+        };
+        let nm = pb::NetworkMap {
+            dns_config: Some(pb::DnsConfig {
+                service_enable: true,
+                name_server_groups: vec![pb::NameServerGroup {
+                    name_servers: vec![server("192.0.2.1", 1), server("192.0.2.2", 0)],
+                    primary: true,
+                    ..Default::default()
+                }],
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let (_, groups) = parse_dns(&nm, false);
+        assert_eq!(groups.len(), 1);
+        assert_eq!(groups[0].servers, ["192.0.2.1:53".parse().unwrap()]);
+    }
 
     /// The Rosenpass seed key is the same on both ends and matches the one
     /// the official client derives: the first 16 characters of the two keys,
