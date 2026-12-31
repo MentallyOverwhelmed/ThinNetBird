@@ -9,12 +9,12 @@
 use std::collections::BTreeMap;
 use std::io::{Read, Write};
 use std::path::Path;
-use std::process::Command;
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use crate::client::Options;
 use crate::pb;
+use crate::proc::{Command, Stdio};
 
 const SSHD_CONFIG: &str = "/run/thinnetbird-sshd.conf";
 const SSHD_PID: &str = "/run/thinnetbird-sshd.pid";
@@ -155,7 +155,13 @@ session required pam_permit.so\n",
         remove_runtime_files();
         return;
     };
-    let out = Command::new(sshd).arg("-f").arg(SSHD_CONFIG).output();
+    let out = Command::new(sshd)
+        .arg("-f")
+        .arg(SSHD_CONFIG)
+        .stdin(Stdio::Null)
+        .stdout(Stdio::Piped)
+        .stderr(Stdio::Piped)
+        .output();
     match out {
         Ok(o) if o.status.success() => {
             let pid = read_pid();
@@ -260,6 +266,9 @@ fn ensure_host_key() -> Result<(), String> {
     let out = Command::new("ssh-keygen")
         .args(["-q", "-t", "ed25519", "-N", "", "-f"])
         .arg(path)
+        .stdin(Stdio::Null)
+        .stdout(Stdio::Piped)
+        .stderr(Stdio::Piped)
         .output()
         .map_err(|e| format!("ssh-keygen failed: {}", e))?;
     if !out.status.success() {

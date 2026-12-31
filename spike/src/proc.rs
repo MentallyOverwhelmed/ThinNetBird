@@ -10,6 +10,11 @@
 use std::ffi::CString;
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::io::FromRawFd;
+use std::time::{Duration, Instant};
+
+/// How long a program may run. The main loop waits for it, and a program can
+/// wait for ever: `iptables -w` does while another one holds the lock.
+const LIMIT: Duration = Duration::from_secs(10);
 
 /// Where the standard output of a program goes.
 #[derive(Clone, Copy, PartialEq)]
@@ -50,6 +55,7 @@ impl std::fmt::Display for Status {
 pub struct Child {
     /// The pipe of the standard input of the program.
     pub stdin: Option<std::fs::File>,
+    program: CString,
     pid: libc::pid_t,
     out_fd: Option<i32>,
     err_fd: Option<i32>,
@@ -61,14 +67,7 @@ impl Child {
         // The pipe of the input is closed, so the program sees the end of
         // it and does not wait for more.
         self.stdin = None;
-        let out = read_all(self.out_fd);
-        let err = read_all(self.err_fd);
-        let status = wait(self.pid);
-        Ok(Output {
-            stdout: out,
-            stderr: err,
-            status,
-        })
+        Ok(finish(&self.program, self.pid, self.out_fd, self.err_fd, LIMIT))
     }
 }
 
@@ -143,22 +142,13 @@ impl Command {
     /// Runs the program and waits for it.
     pub fn status(&mut self) -> std::io::Result<Status> {
         let (pid, out_fd, err_fd) = self.spawn_raw()?;
-        let _ = read_all(out_fd);
-        let _ = read_all(err_fd);
-        Ok(wait(pid))
+        Ok(finish(&self.program, pid, out_fd, err_fd, LIMIT).status)
     }
 
     /// Runs the program and waits for it, reading what it writes.
     pub fn output(&mut self) -> std::io::Result<Output> {
         let (pid, out_fd, err_fd) = self.spawn_raw()?;
-        let out = read_all(out_fd);
-        let err = read_all(err_fd);
-        let status = wait(pid);
-        Ok(Output {
-            stdout: out,
-            stderr: err,
-            status,
-        })
+        Ok(finish(&self.program, pid, out_fd, err_fd, LIMIT))
     }
 
     /// Runs the program and leaves it running, with the pipe of its
@@ -197,6 +187,7 @@ impl Command {
         };
         Ok(Child {
             stdin,
+            program: self.program.clone(),
             pid,
             out_fd,
             err_fd,
@@ -332,7 +323,7 @@ impl Command {
 /// Makes a pipe.
 ///
 /// `O_CLOEXEC` on both ends: a child of the client must not inherit the ends of
-/// a pipe that belongs to the client, or `read_all` never sees the end of the
+/// a pipe that belongs to the client, or `finish` never sees the end of the
 /// stream (the child keeps the write end open) and the descriptor stays alive
 /// as long as that child runs.
 fn pipe(fds: &mut [i32; 2]) -> std::io::Result<()> {
@@ -343,38 +334,91 @@ fn pipe(fds: &mut [i32; 2]) -> std::io::Result<()> {
     Ok(())
 }
 
-/// Reads all of a pipe and closes it.
-fn read_all(fd: Option<i32>) -> Vec<u8> {
-    let fd = match fd {
-        Some(fd) => fd,
-        None => return Vec::new(),
-    };
-    let mut out = Vec::new();
+/// Reads what a program writes until it ends, and kills it after `limit`.
+///
+/// Both pipes are read together: a program that fills one of them waits until
+/// somebody reads it.
+fn finish(
+    program: &CString,
+    pid: libc::pid_t,
+    out_fd: Option<i32>,
+    err_fd: Option<i32>,
+    limit: Duration,
+) -> Output {
+    let deadline = Instant::now() + limit;
+    let mut fds = [out_fd, err_fd];
+    let mut data = [Vec::new(), Vec::new()];
     let mut buf = [0u8; 4096];
-    loop {
-        let n = unsafe { libc::read(fd, buf.as_mut_ptr() as *mut libc::c_void, buf.len()) };
-        if n <= 0 {
+    while fds.iter().any(|fd| fd.is_some()) {
+        let mut polls = fds.map(|fd| libc::pollfd {
+            fd: fd.unwrap_or(-1),
+            events: libc::POLLIN,
+            revents: 0,
+        });
+        let left = deadline.saturating_duration_since(Instant::now()).as_millis();
+        let rc = unsafe { libc::poll(polls.as_mut_ptr(), 2, left as libc::c_int) };
+        if rc < 0 && interrupted() {
+            continue;
+        }
+        if rc <= 0 {
             break;
         }
-        out.extend_from_slice(&buf[..n as usize]);
+        for i in 0..fds.len() {
+            let Some(fd) = fds[i] else { continue };
+            if polls[i].revents == 0 {
+                continue;
+            }
+            let n = unsafe { libc::read(fd, buf.as_mut_ptr() as *mut libc::c_void, buf.len()) };
+            if n > 0 {
+                data[i].extend_from_slice(&buf[..n as usize]);
+            } else if n == 0 || !interrupted() {
+                unsafe { libc::close(fd) };
+                fds[i] = None;
+            }
+        }
     }
-    unsafe {
-        libc::close(fd);
+    for fd in fds.into_iter().flatten() {
+        unsafe { libc::close(fd) };
     }
-    out
+    let status = wait(program, pid, deadline);
+    let [stdout, stderr] = data;
+    Output {
+        stdout,
+        stderr,
+        status,
+    }
 }
 
-/// Waits for a process and returns how it finished.
-fn wait(pid: libc::pid_t) -> Status {
+/// Whether the last system call was interrupted by a signal.
+fn interrupted() -> bool {
+    std::io::Error::last_os_error().kind() == std::io::ErrorKind::Interrupted
+}
+
+/// Waits for a process and returns how it finished. One that is still running
+/// at the deadline is killed.
+fn wait(program: &CString, pid: libc::pid_t, deadline: Instant) -> Status {
     let mut status: libc::c_int = 0;
+    let mut pause = Duration::from_millis(1);
+    let mut flags = libc::WNOHANG;
     loop {
-        let rc = unsafe { libc::waitpid(pid, &mut status, 0) };
+        let rc = unsafe { libc::waitpid(pid, &mut status, flags) };
         if rc == pid {
             break;
         }
         if rc < 0 {
+            if interrupted() {
+                continue;
+            }
             return Status { code: -1 };
         }
+        if Instant::now() >= deadline {
+            eprintln!("{} did not end in time and was killed", program.to_string_lossy());
+            unsafe { libc::kill(pid, libc::SIGKILL) };
+            flags = 0;
+            continue;
+        }
+        std::thread::sleep(pause);
+        pause = (pause * 2).min(Duration::from_millis(20));
     }
     // The code of the exit, or -1 if it died with a signal.
     let code = if libc::WIFEXITED(status) {
@@ -401,4 +445,41 @@ pub fn spawn(program: &str, args: &[&str]) -> std::io::Result<()> {
     }
     let _ = pid;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn shell(script: &str, limit: Duration) -> Output {
+        let mut cmd = Command::new("sh");
+        cmd.args(["-c", script]).stdout(Stdio::Piped).stderr(Stdio::Piped);
+        let (pid, out, err) = cmd.spawn_raw().unwrap();
+        finish(&cmd.program, pid, out, err, limit)
+    }
+
+    #[test]
+    fn the_output_and_the_code_are_read() {
+        let out = shell("echo a; echo b >&2; exit 3", LIMIT);
+        assert_eq!(out.stdout, b"a\n");
+        assert_eq!(out.stderr, b"b\n");
+        assert_eq!(out.status.code, 3);
+    }
+
+    /// A program that fills the pipe of its errors first does not get stuck.
+    #[test]
+    fn both_pipes_are_read_together() {
+        let out = shell("head -c 200000 /dev/zero >&2; echo a", LIMIT);
+        assert_eq!(out.stderr.len(), 200000);
+        assert_eq!(out.stdout, b"a\n");
+        assert!(out.status.success());
+    }
+
+    #[test]
+    fn a_program_that_does_not_end_is_killed() {
+        let start = Instant::now();
+        let out = shell("exec sleep 30", Duration::from_millis(100));
+        assert_eq!(out.status.code, -1);
+        assert!(start.elapsed() < Duration::from_secs(10));
+    }
 }
