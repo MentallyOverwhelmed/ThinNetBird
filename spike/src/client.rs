@@ -457,9 +457,10 @@ pub struct Client {
     last_wg_scan: Instant,
     /// Our public address and mapped port, discovered with STUN.
     public_addr: Option<SocketAddr>,
-    /// The session id of the handshake. The recent versions of NetBird only
-    /// start the ICE negotiation when the offer carries one.
-    session_id: Vec<u8>,
+    /// Our session id for every peer. The recent versions of NetBird only
+    /// start the ICE negotiation when the offer carries one, and they start it
+    /// again when it changes.
+    session_ids: HashMap<String, Vec<u8>>,
     /// Events coming from the ICE socket reader thread.
     ice_events: Receiver<IceEvent>,
     /// Pending STUN transaction used to discover the reflexive address.
@@ -1917,7 +1918,7 @@ pub fn up(
         route_domains,
         dynamic_routed: HashMap::new(),
         dynamic_owner: HashMap::new(),
-        session_id: random_session_id(),
+        session_ids: HashMap::new(),
         public_addr: None,
         ice_events: events,
         pending_stun: None,
@@ -2968,10 +2969,11 @@ impl Client {
         let creds = self.ice.creds.clone();
         let payload = format!("{}:{}", creds.ufrag, creds.pwd);
         let rosenpass_config = self.rosenpass_config();
+        let session_id = session_id_for(&mut self.session_ids, peer);
         let body = sigpb::Body {
             r#type: sigpb::body::Type::Offer as i32,
             payload,
-            session_id: Some(self.session_id.clone()),
+            session_id: Some(session_id),
             // The peers send their WireGuard traffic to this port: it is
             // the port the kernel listens on, or the ICE socket in userspace,
             // so the packets reach the tunnel without any forwarding.
@@ -3181,8 +3183,10 @@ impl Client {
             p.connected = false;
         }
         // The pair is dropped, so a peer that answers again nominates from a
-        // clean state (`closeAgent` renews the session of the official).
+        // clean state, and the next offer starts it on the other side too
+        // (`closeAgent` renews the session of the official).
         self.ice.reset_selected(peer);
+        self.session_ids.remove(peer);
         // The relay takes over while P2P renegotiates (`isReadyToUpgrade`,
         // which resumes `wgProxyRelay`). Without a relay the endpoint of the
         // peer is removed (`RemoveEndpointAddress`).
@@ -3304,6 +3308,15 @@ impl Client {
         // The peers that left the map leave their guard.
         self.guards.retain(|k, _| peers.contains(k));
         self.ice.retain_sessions(&peers);
+        // A peer that comes back starts anew: its answer and its candidates
+        // are sent again.
+        self.local_endpoints.retain(|k, _| peers.contains(k));
+        self.sent_candidates.retain(|k, _| peers.contains(k));
+        self.last_offer_to.retain(|k, _| peers.contains(k));
+        self.answered.retain(|k, _| peers.contains(k));
+        self.session_ids.retain(|k, _| peers.contains(k));
+        self.last_refresh.retain(|k, _| peers.contains(k));
+        self.remote_rosenpass.retain(|k, _| peers.contains(k));
         if offered {
             self.send_candidates();
         }
@@ -3464,13 +3477,13 @@ impl Client {
                 }
                 continue;
             }
-            let session_id = self.ice.session_id(&peer);
+            let session_id = session_id_for(&mut self.session_ids, &peer);
             let mut queued = true;
             for c in &candidates {
                 let body = sigpb::Body {
                     r#type: sigpb::body::Type::Candidate as i32,
                     payload: c.to_ice_string(),
-                    session_id: session_id.clone(),
+                    session_id: Some(session_id.clone()),
                     wg_listen_port: self.wg_listen_port(),
                     net_bird_version: "0.81.2".to_string(),
                     mode: Some(sigpb::Mode { direct: Some(true) }),
@@ -4740,6 +4753,13 @@ impl Client {
     }
 }
 
+/// Our session id for a peer: the same one until it is removed.
+fn session_id_for(ids: &mut HashMap<String, Vec<u8>>, peer: &str) -> Vec<u8> {
+    ids.entry(peer.to_string())
+        .or_insert_with(random_session_id)
+        .clone()
+}
+
 /// Generates a random session id (5 bytes, like the upstream client).
 fn random_session_id() -> Vec<u8> {
     let mut id = vec![0u8; 5];
@@ -4893,12 +4913,9 @@ fn handle_signal_message(client: &mut Client, from: &str, body: &sigpb::Body) {
                         from, creds.ufrag, body.wg_listen_port, body.net_bird_version
                     );
                 }
-                if let Some(sid) = &body.session_id {
-                    client.session_id = sid.clone();
-                }
                 client
                     .ice
-                    .add_session(from, creds.clone(), body.session_id.clone());
+                    .add_session(from, creds.clone());
                 let peer_ctrl = client.peer_controlling_for(from);
                 client.ice.set_peer_role(from, peer_ctrl);
                 remember_rosenpass(client, from, body);
@@ -4923,7 +4940,7 @@ fn handle_signal_message(client: &mut Client, from: &str, body: &sigpb::Body) {
                     let answer = sigpb::Body {
                         r#type: sigpb::body::Type::Answer as i32,
                         payload,
-                        session_id: body.session_id.clone(),
+                        session_id: Some(session_id_for(&mut client.session_ids, from)),
                         wg_listen_port: client.wg_listen_port(),
                         net_bird_version: "0.81.2".to_string(),
                         mode: Some(sigpb::Mode { direct: Some(true) }),
@@ -4957,12 +4974,9 @@ fn handle_signal_message(client: &mut Client, from: &str, body: &sigpb::Body) {
                         from, creds.ufrag, body.wg_listen_port
                     );
                 }
-                if let Some(sid) = &body.session_id {
-                    client.session_id = sid.clone();
-                }
                 client
                     .ice
-                    .add_session(from, creds, body.session_id.clone());
+                    .add_session(from, creds);
                 let peer_ctrl = client.peer_controlling_for(from);
                 client.ice.set_peer_role(from, peer_ctrl);
                 remember_rosenpass(client, from, body);
@@ -5020,6 +5034,16 @@ mod tests {
         let (_, groups) = parse_dns(&nm, false);
         assert_eq!(groups.len(), 1);
         assert_eq!(groups[0].servers, ["192.0.2.1:53".parse().unwrap()]);
+    }
+
+    #[test]
+    fn every_peer_has_its_own_session_id() {
+        let mut ids = HashMap::new();
+        let a = session_id_for(&mut ids, "a");
+        assert_ne!(session_id_for(&mut ids, "b"), a);
+        assert_eq!(session_id_for(&mut ids, "a"), a);
+        ids.remove("a");
+        assert_ne!(session_id_for(&mut ids, "a"), a);
     }
 
     #[test]

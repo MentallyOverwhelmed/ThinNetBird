@@ -291,9 +291,6 @@ pub struct PendingCheck {
 pub struct IceSession {
     pub creds: IceCredentials,
     pub remote_creds: Option<IceCredentials>,
-    /// The session id of the peer: the recent versions of NetBird reject
-    /// the messages that do not carry the same one.
-    pub session_id: Option<Vec<u8>>,
     /// The ICE role of the peer: we must use the opposite one, otherwise
     /// the peer rejects our checks with a role conflict.
     pub peer_controlling: Option<bool>,
@@ -322,7 +319,6 @@ impl IceSession {
         Self {
             creds,
             remote_creds: None,
-            session_id: None,
             peer_controlling: None,
             local_port,
             remote_candidates: Vec::new(),

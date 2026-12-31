@@ -145,35 +145,18 @@ impl IceRunner {
     }
 
     /// Registers a peer session (after the offer/answer exchange).
-    pub fn add_session(
-        &mut self,
-        peer: &str,
-        remote: IceCredentials,
-        session_id: Option<Vec<u8>>,
-    ) {
-        // Only create a new session if we don't have one, or if the remote
-        // credentials changed (the peer rotated its keys).
-        let session = self.sessions.entry(peer.to_string()).or_insert_with(|| {
-            let mut s = IceSession::new(self.creds.clone(), self.local_port);
-            s.remote_creds = Some(remote.clone());
-            s.session_id = session_id.clone();
-            s
-        });
+    pub fn add_session(&mut self, peer: &str, remote: IceCredentials) {
+        let session = self
+            .sessions
+            .entry(peer.to_string())
+            .or_insert_with(|| IceSession::new(self.creds.clone(), self.local_port));
         session.remote_creds = Some(remote);
-        if session_id.is_some() {
-            session.session_id = session_id;
-        }
     }
 
     /// Forgets the sessions of the peers that left the network.
     pub fn retain_sessions(&mut self, peers: &[String]) {
         self.sessions.retain(|k, _| peers.contains(k));
         self.last_check.retain(|k, _| peers.contains(k));
-    }
-
-    /// The session id of a peer, if it is known.
-    pub fn session_id(&self, peer: &str) -> Option<Vec<u8>> {
-        self.sessions.get(peer).and_then(|s| s.session_id.clone())
     }
 
     /// Records the ICE role of a peer: we have to use the opposite one.
@@ -574,7 +557,7 @@ mod tests {
     #[test]
     fn only_the_peer_can_answer_a_check() {
         let (mut ice, _events) = IceRunner::new(0, None, creds("ours", "our password")).unwrap();
-        ice.add_session("peer", creds("theirs", "their password"), None);
+        ice.add_session("peer", creds("theirs", "their password"));
         let peer = UdpSocket::bind("127.0.0.1:0").unwrap();
         peer.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
         let addr = peer.local_addr().unwrap();
