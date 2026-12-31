@@ -1197,8 +1197,8 @@ fn cmd_down(c: &Cli) {
             true
         }
         Some(false) => {
-            eprintln!("the running client did not stop");
-            false
+            eprintln!("the running client did not stop; the host state is left in place");
+            std::process::exit(1);
         }
         None => false,
     };
