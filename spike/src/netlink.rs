@@ -1021,19 +1021,8 @@ pub fn detect_layout(
         if !found {
             continue;
         }
-        // The probe peer is not needed anymore: an empty list of allowed
-        // addresses removes it from the device.
-        let _ = set_peers(
-            layout,
-            ifname,
-            &[Peer {
-                public_key: probe_key,
-                allowed_ips: Vec::new(),
-                endpoint: None,
-                keepalive: 0,
-                preshared_key: None,
-            }],
-        );
+        // The probe peer is not needed anymore.
+        let _ = remove_peer(layout, ifname, &probe_key);
         return Ok(layout);
     }
     Ok(Layout::OLD)
@@ -1257,6 +1246,42 @@ pub fn set_preshared_key(
     result
 }
 
+/// Removes a peer from the interface, with its keys and its session.
+///
+/// A peer that is not configured is not an error for the kernel.
+pub fn remove_peer(layout: Layout, ifname: &str, public: &[u8; 32]) -> io::Result<()> {
+    if layout.peer_flags == 0 {
+        return Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "the module has no peer flags attribute",
+        ));
+    }
+    let family = wireguard_family_id()?;
+    let fd = Fd(open_netlink()?);
+
+    let mut attrs = Vec::new();
+    attrs.extend_from_slice(&nlattr(layout.ifname, &nul_str(ifname)));
+    attrs.extend_from_slice(&nlattr_nested(layout.peers, &removal_attr(layout, public)));
+    let seq = next_seq();
+    let msg = if layout.ynl {
+        ynl_message(NLMSG_WIREGUARD, seq, &attrs)
+    } else {
+        genl_message(family, CMD_SET_DEVICE, seq, &attrs)
+    };
+    match send_and_wait(fd.0, &msg, seq)? {
+        0 => Ok(()),
+        e => Err(io::Error::from_raw_os_error(e)),
+    }
+}
+
+/// The entry of the PEERS attribute that removes a peer: its key and the
+/// flag `WGPEER_F_REMOVE_ME`.
+fn removal_attr(layout: Layout, public: &[u8; 32]) -> Vec<u8> {
+    let mut one = nlattr(layout.peer_public_key, public);
+    one.extend_from_slice(&nlattr(layout.peer_flags, &1u32.to_ne_bytes()));
+    nlattr_nested(0, &one)
+}
+
 /// Encodes an endpoint as a `sockaddr_in`/`sockaddr_in6`.
 ///
 /// NOTE: in `sockaddr_in` the family is in HOST byte order (only the port is
@@ -1434,3 +1459,23 @@ pub fn del_rule(rule: &Rule) -> io::Result<()> {
 /// Placeholders to avoid warnings from unused imports in partial builds.
 #[allow(dead_code)]
 fn _unused(_: Ipv4Addr, _: Ipv6Addr) {}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_removed_peer_carries_the_remove_flag() {
+        let key = [9u8; 32];
+        let peers = parse_attrs(&removal_attr(Layout::NEW, &key));
+        assert_eq!(peers.len(), 1);
+        let peer = parse_attrs(&peers[0].1);
+        assert_eq!(
+            peer,
+            vec![
+                (Layout::NEW.peer_public_key, key.to_vec()),
+                (Layout::NEW.peer_flags, 1u32.to_ne_bytes().to_vec()),
+            ]
+        );
+    }
+}

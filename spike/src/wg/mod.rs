@@ -113,6 +113,20 @@ impl Tunnel {
         }
     }
 
+    /// Removes a peer from the tunnel.
+    pub fn remove_peer(&mut self, public: &[u8; 32]) -> Result<(), String> {
+        match self {
+            Tunnel::Kernel { layout, iface, .. } => {
+                crate::netlink::remove_peer(*layout, iface, public)
+                    .map_err(|e| format!("remove_peer: {}", e))
+            }
+            Tunnel::Userspace { device, .. } => {
+                device.remove_peer(public);
+                Ok(())
+            }
+        }
+    }
+
     /// Sets only the pre-shared key of one peer, the `SetPresharedKey` of the
     /// official client. The allowed IPs and the endpoint are not touched.
     ///
@@ -424,5 +438,30 @@ mod tests {
         let mut p = [0u8; 24];
         p[0] = 0x60;
         assert_eq!(destination_of(&p), None);
+    }
+
+    /// A removed peer has no session any more: neither its packets nor a new
+    /// handshake with its key are accepted.
+    #[test]
+    fn a_removed_peer_can_not_use_the_userspace_tunnel() {
+        let null = std::fs::File::options().read(true).write(true).open("/dev/null").unwrap();
+        let tun = tun::Tun::from_fd(std::os::fd::IntoRawFd::into_raw_fd(null)).unwrap();
+        let mut remote = Device::new([1u8; 32]);
+        let device = Device::new([2u8; 32]);
+        let local_pub = device.public;
+        let from: SocketAddr = "192.0.2.1:51820".parse().unwrap();
+        let mut tunnel = Tunnel::Userspace { device, tun };
+
+        remote.add_peer(local_pub);
+        tunnel.set_peer(&remote.public, &[], Some(from), 0, None).unwrap();
+        let initiation = remote.create_initiation(&local_pub).unwrap();
+        assert!(tunnel.receive(from, &initiation).is_some());
+        assert!(tunnel.encrypt_for(&remote.public, b"packet").is_some());
+
+        tunnel.remove_peer(&remote.public).unwrap();
+        assert!(tunnel.peers().is_empty());
+        assert!(tunnel.encrypt_for(&remote.public, b"packet").is_none());
+        let initiation = remote.create_initiation(&local_pub).unwrap();
+        assert!(tunnel.receive(from, &initiation).is_none());
     }
 }

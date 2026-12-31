@@ -211,6 +211,11 @@ impl Device {
         self.peers.entry(public).or_insert_with(|| Peer::new(public))
     }
 
+    /// Removes a peer with its session: its packets are not read any more.
+    pub fn remove_peer(&mut self, public: &[u8; 32]) {
+        self.peers.remove(public);
+    }
+
     /// The peer with the public key, if it is known.
     pub fn peer(&self, public: &[u8; 32]) -> Option<&Peer> {
         self.peers.get(public)
@@ -382,6 +387,14 @@ impl Device {
                 }
                 return None;
             }
+        }
+
+        // Only the peers of the network get an answer.
+        if !self.peers.contains_key(&peer_public) {
+            if crate::debug::on("WG") {
+                eprintln!("  wg consume_initiation: unknown peer");
+            }
+            return None;
         }
 
         buf.clear();
@@ -703,6 +716,7 @@ ce9d3c24e47ae3b6dc73b630320113c2859619534173ed3027df820000000000000000\
             .collect();
 
         let mut device = Device::new(our_priv);
+        device.add_peer(peer_pub);
         if crate::debug::on("WG") {
             let mut eph = [0u8; 32];
             eph.copy_from_slice(&message[8..40]);

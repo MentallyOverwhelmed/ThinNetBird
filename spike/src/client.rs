@@ -1585,7 +1585,11 @@ pub fn up(
         },
         None => {
             let tun = tun.ok_or("the TUN device of the tunnel is not open")?;
-            let device = crate::wg::device::Device::new(priv_key);
+            let mut device = crate::wg::device::Device::new(priv_key);
+            // A peer may start its handshake before this side configures it.
+            for key in peers.iter().filter_map(|p| peer_key_bytes(&p.wg_pubkey)) {
+                device.add_peer(key);
+            }
             crate::wg::Tunnel::Userspace { device, tun }
         }
     };
@@ -3549,6 +3553,11 @@ impl Client {
         for peer in gone {
             eprintln!("peer gone: {}", peer);
             self.connected.remove(&peer);
+            if let Some(key) = peer_key_bytes(&peer) {
+                if let Err(e) = self.tunnel.remove_peer(&key) {
+                    eprintln!("  {}", e);
+                }
+            }
             // `OnDisconnected`: the exchange drops the peer as well.
             if let (Some(rp), Some(wg_key)) =
                 (self.rosenpass.as_mut(), peer_key_bytes(&peer))
