@@ -8,7 +8,7 @@
 
 use std::collections::HashMap;
 use std::net::SocketAddr;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use crate::wg::noise::{
     self, State, HASH_SIZE, INITIATION_SIZE, KEY_SIZE, MAC_SIZE, MESSAGE_COOKIE_REPLY,
@@ -62,6 +62,44 @@ impl ReplayWindow {
     }
 }
 
+/// The age at which the side that started a session renews it.
+const REKEY_AFTER: Duration = Duration::from_secs(120);
+/// The age at which a session ends.
+const REJECT_AFTER: Duration = Duration::from_secs(180);
+/// The time between two initiations.
+const REKEY_TIMEOUT: Duration = Duration::from_secs(5);
+/// How many initiations are sent without an answer.
+const MAX_INITIATIONS: u32 = 18;
+/// The time after which a packet of the peer is acknowledged with an empty one.
+const KEEPALIVE: Duration = Duration::from_secs(10);
+/// The time between two packets to a peer that is kept awake.
+const PERSISTENT_KEEPALIVE: Duration = Duration::from_secs(25);
+
+/// The keys of a finished handshake.
+struct Session {
+    /// The key that encrypts the messages that go to the peer.
+    send_key: [u8; KEY_SIZE],
+    /// The key that decrypts the messages that come from the peer.
+    recv_key: [u8; KEY_SIZE],
+    /// The index of this side, in the messages that arrive.
+    local_index: u32,
+    /// The index of the peer, in the messages that leave.
+    remote_index: u32,
+    /// The number of the next message that is sent.
+    send_counter: u64,
+    /// The messages that arrived.
+    replay: ReplayWindow,
+    /// The time of the handshake.
+    started: Instant,
+    /// Whether this side started the handshake.
+    initiated: bool,
+}
+
+/// Whether more than `limit` passed since a time.
+fn passed(since: Instant, now: Instant, limit: Duration) -> bool {
+    now.saturating_duration_since(since) >= limit
+}
+
 /// A peer of the tunnel.
 pub struct Peer {
     /// The public key of the peer.
@@ -72,14 +110,20 @@ pub struct Peer {
     pub allowed_ips: Vec<(std::net::IpAddr, u8)>,
     /// The handshake in course.
     pub handshake: noise::Handshake,
-    /// The key that encrypts the messages that go to the peer.
-    pub send_key: Option<[u8; KEY_SIZE]>,
-    /// The key that decrypts the messages that come from the peer.
-    pub recv_key: Option<[u8; KEY_SIZE]>,
-    /// The number of the last message that was sent.
-    pub send_counter: u64,
-    /// The messages of the session that arrived.
-    replay: ReplayWindow,
+    /// The session in use.
+    session: Option<Session>,
+    /// The session before it, for the messages that are on their way.
+    previous: Option<Session>,
+    /// The time of the last initiation.
+    last_initiation: Option<Instant>,
+    /// The initiations that were sent since the last handshake.
+    initiations: u32,
+    /// The time of the last packet to the peer.
+    last_sent: Instant,
+    /// The time of the first packet that the peer did not answer yet.
+    unanswered: Option<Instant>,
+    /// The time of the first packet of the peer that was not answered yet.
+    unacknowledged: Option<Instant>,
     /// The timestamp of the newest initiation of the peer.
     last_timestamp: Option<[u8; TIMESTAMP_SIZE]>,
     /// The time of the last handshake.
@@ -134,10 +178,13 @@ impl Peer {
             endpoint: None,
             allowed_ips: Vec::new(),
             handshake: noise::Handshake::default(),
-            send_key: None,
-            recv_key: None,
-            send_counter: 0,
-            replay: ReplayWindow::default(),
+            session: None,
+            previous: None,
+            last_initiation: None,
+            initiations: 0,
+            last_sent: Instant::now(),
+            unanswered: None,
+            unacknowledged: None,
             last_timestamp: None,
             last_handshake: None,
             last_used: Instant::now(),
@@ -150,7 +197,7 @@ impl Peer {
     /// Sets the pre-shared key of the peer, the one of Rosenpass.
     /// Whether the tunnel of the peer is ready.
     pub fn is_up(&self) -> bool {
-        self.send_key.is_some() && self.recv_key.is_some()
+        self.session.is_some()
     }
 
     /// The addresses the peer may use as the source.
@@ -164,12 +211,72 @@ impl Peer {
     ///
     /// Every handshake starts its transport counters at zero again, so the
     /// replay state of the previous session cannot be kept.
-    fn install_keys(&mut self, send_key: [u8; KEY_SIZE], recv_key: [u8; KEY_SIZE]) {
-        self.send_key = Some(send_key);
-        self.recv_key = Some(recv_key);
-        self.send_counter = 0;
-        self.replay = ReplayWindow::default();
-        self.last_handshake = Some(Instant::now());
+    fn install_keys(&mut self, send_key: [u8; KEY_SIZE], recv_key: [u8; KEY_SIZE], initiated: bool) {
+        let now = Instant::now();
+        self.previous = self.session.take();
+        self.session = Some(Session {
+            send_key,
+            recv_key,
+            local_index: self.handshake.local_index,
+            remote_index: self.handshake.remote_index,
+            send_counter: 0,
+            replay: ReplayWindow::default(),
+            started: now,
+            initiated,
+        });
+        self.initiations = 0;
+        self.unanswered = None;
+        self.last_handshake = Some(now);
+    }
+
+    /// The session whose messages have this index.
+    fn session_of(&mut self, index: u32) -> Option<&mut Session> {
+        self.session
+            .as_mut()
+            .into_iter()
+            .chain(self.previous.as_mut())
+            .find(|s| s.local_index == index)
+    }
+
+    /// Whether an initiation may be sent: not more than one in five seconds.
+    pub fn may_initiate(&self, now: Instant) -> bool {
+        self.last_initiation.is_none_or(|t| passed(t, now, REKEY_TIMEOUT))
+    }
+
+    /// Lets the next packet start a handshake at once and with all its tries,
+    /// for a peer that is reached in another way.
+    pub fn retry_at_once(&mut self) {
+        self.last_initiation = None;
+        self.initiations = 0;
+    }
+
+    /// Ends the sessions that are too old, and tells whether the peer needs a
+    /// new handshake.
+    fn needs_handshake(&mut self, now: Instant) -> bool {
+        for session in [&mut self.session, &mut self.previous] {
+            if session.as_ref().is_some_and(|s| passed(s.started, now, REJECT_AFTER)) {
+                *session = None;
+            }
+        }
+        let old = self.session.as_ref().is_some_and(|s| {
+            s.initiated && passed(s.started, now, REKEY_AFTER) && self.last_sent > s.started
+        });
+        let silent = self
+            .unanswered
+            .is_some_and(|t| passed(t, now, KEEPALIVE + REKEY_TIMEOUT));
+        if silent {
+            self.unanswered = None;
+        }
+        let waiting = self.handshake.state == State::InitiationCreated
+            && self.initiations < MAX_INITIATIONS;
+        let wanted = self.session.is_none() && self.keepalive_due(now);
+        (old || silent || waiting || wanted) && self.may_initiate(now)
+    }
+
+    /// Whether the peer needs an empty packet.
+    fn keepalive_due(&self, now: Instant) -> bool {
+        self.keepalive && passed(self.last_sent, now, PERSISTENT_KEEPALIVE)
+            || self.unacknowledged.is_some_and(|t| passed(t, now, KEEPALIVE))
     }
 }
 
@@ -328,6 +435,8 @@ impl Device {
         let peer = self.add_peer(*peer_key);
         peer.handshake = hs;
         peer.index = index;
+        peer.last_initiation = Some(Instant::now());
+        peer.initiations += 1;
 
         let mut msg = Vec::with_capacity(INITIATION_SIZE);
         msg.extend_from_slice(&MESSAGE_INITIATION.to_le_bytes());
@@ -519,7 +628,7 @@ impl Device {
         peer.handshake = hs;
         peer.index = index;
         peer.last_timestamp = Some(timestamp);
-        peer.install_keys(send_key, recv_key);
+        peer.install_keys(send_key, recv_key, false);
         Some((peer_public, response))
     }
 
@@ -592,17 +701,24 @@ impl Device {
         peer.handshake.chain_key = chain_key;
         peer.handshake.remote_index = sender;
         peer.handshake.state = State::ResponseConsumed;
-        peer.install_keys(send_key, recv_key);
+        peer.install_keys(send_key, recv_key, true);
         Some(key)
     }
 
     /// Encrypts a packet for a peer.
     pub fn encrypt(&mut self, peer_key: &[u8; 32], packet: &[u8]) -> Option<Vec<u8>> {
         let peer = self.peers.get_mut(peer_key)?;
-        let key = peer.send_key?;
-        let counter = peer.send_counter;
-        peer.send_counter = peer.send_counter.wrapping_add(1);
-        peer.last_used = Instant::now();
+        let session = peer.session.as_mut()?;
+        let (key, remote_index) = (session.send_key, session.remote_index);
+        let counter = session.send_counter;
+        session.send_counter = session.send_counter.wrapping_add(1);
+        let now = Instant::now();
+        peer.last_used = now;
+        peer.last_sent = now;
+        peer.unacknowledged = None;
+        if !packet.is_empty() {
+            peer.unanswered.get_or_insert(now);
+        }
 
         // The data is padded to the size of the block of the cipher.
         let padded_len = packet.len().div_ceil(16) * 16;
@@ -616,7 +732,7 @@ impl Device {
 
         let mut out = Vec::with_capacity(TRANSPORT_HEADER + enc.len());
         out.extend_from_slice(&MESSAGE_TRANSPORT.to_le_bytes());
-        out.extend_from_slice(&peer.handshake.remote_index.to_le_bytes());
+        out.extend_from_slice(&remote_index.to_le_bytes());
         out.extend_from_slice(&counter.to_le_bytes());
         out.extend_from_slice(&enc);
         Some(out)
@@ -636,23 +752,53 @@ impl Device {
 
         // The peer whose session the message belongs to: the index of the
         // message is the one this side gave to the handshake.
-        let key = *self
+        let (key, session) = self
             .peers
-            .iter()
-            .find(|(_, p)| p.handshake.local_index == receiver && p.is_up())
-            .map(|(k, _)| k)?;
-        let peer = self.peers.get_mut(&key)?;
-        let enc_key = peer.recv_key?;
-        if !peer.replay.is_new(counter) {
+            .iter_mut()
+            .find_map(|(k, p)| p.session_of(receiver).map(|s| (*k, s)))?;
+        if !session.replay.is_new(counter) {
             return None;
         }
 
         let mut nonce = [0u8; 12];
         nonce[4..].copy_from_slice(&counter.to_le_bytes());
-        let plain = crate::cipher::open(&enc_key, &nonce, &[], &msg[TRANSPORT_HEADER..])?;
-        peer.replay.record(counter);
-        peer.last_used = Instant::now();
+        let plain = crate::cipher::open(&session.recv_key, &nonce, &[], &msg[TRANSPORT_HEADER..])?;
+        session.replay.record(counter);
+        let peer = self.peers.get_mut(&key)?;
+        let now = Instant::now();
+        peer.last_used = now;
+        peer.unanswered = None;
+        if !plain.is_empty() {
+            peer.unacknowledged.get_or_insert(now);
+        }
         Some((key, plain))
+    }
+
+    /// The messages that are due by time: the handshakes that renew a session
+    /// and the empty packets that keep it awake.
+    pub fn run_timers(&mut self, now: Instant) -> Vec<(SocketAddr, Vec<u8>)> {
+        let mut out = Vec::new();
+        let keys: Vec<[u8; 32]> = self.peers.keys().copied().collect();
+        for key in keys {
+            let Some(peer) = self.peers.get_mut(&key) else {
+                continue;
+            };
+            let Some(endpoint) = peer.endpoint else {
+                continue;
+            };
+            let handshake = peer.needs_handshake(now);
+            if !peer.is_up() {
+                peer.unacknowledged = None;
+            }
+            let keepalive = peer.is_up() && peer.keepalive_due(now);
+            if handshake {
+                out.extend(self.create_initiation(&key).map(|m| (endpoint, m)));
+            }
+            if keepalive {
+                out.extend(self.encrypt(&key, &[]).map(|m| (endpoint, m)));
+            }
+        }
+        out
     }
 }
 
@@ -901,6 +1047,76 @@ ce9d3c24e47ae3b6dc73b630320113c2859619534173ed3027df820000000000000000\
     #[test]
     fn handshake_with_no_preshared_key_works() {
         assert!(handshake([0u8; 32], [0u8; 32]));
+    }
+
+    /// Two devices that know each other, with a session that the first started.
+    fn connected() -> (Device, Device) {
+        let (mut a, mut b) = (Device::new([1; 32]), Device::new([2; 32]));
+        a.add_peer(b.public).endpoint = Some("192.0.2.2:51820".parse().unwrap());
+        b.add_peer(a.public).endpoint = Some("192.0.2.1:51820".parse().unwrap());
+        let initiation = a.create_initiation(&b.public).unwrap();
+        finish(&mut a, &mut b, &initiation);
+        (a, b)
+    }
+
+    fn finish(a: &mut Device, b: &mut Device, initiation: &[u8]) {
+        let (_, response) = b.consume_initiation(initiation).unwrap();
+        let index = u32::from_le_bytes(response[8..12].try_into().unwrap());
+        a.consume_response(&response, index).unwrap();
+    }
+
+    #[test]
+    fn a_session_is_renewed_and_goes_on_meanwhile() {
+        let (mut a, mut b) = connected();
+        let first = a.encrypt(&b.public, b"packet").unwrap();
+        b.decrypt(&first).unwrap();
+        let start = Instant::now();
+        assert!(a.run_timers(start + Duration::from_secs(9)).is_empty());
+        a.peers.get_mut(&b.public).unwrap().unanswered = None;
+
+        let due = a.run_timers(start + Duration::from_secs(121));
+        assert_eq!(due.len(), 1);
+        assert_eq!(due[0].1.len(), INITIATION_SIZE);
+        let late = a.encrypt(&b.public, b"packet").unwrap();
+        assert!(b.decrypt(&late).is_some());
+        let late = a.encrypt(&b.public, b"packet").unwrap();
+        finish(&mut a, &mut b, &due[0].1);
+        assert!(b.decrypt(&late).is_some());
+        let new = a.encrypt(&b.public, b"packet").unwrap();
+        assert!(b.decrypt(&new).is_some());
+    }
+
+    #[test]
+    fn an_old_session_ends() {
+        let (mut a, b) = connected();
+        a.run_timers(Instant::now() + Duration::from_secs(181));
+        assert!(a.encrypt(&b.public, b"packet").is_none());
+    }
+
+    #[test]
+    fn a_silent_peer_gets_a_new_handshake() {
+        let (mut a, b) = connected();
+        a.peers.get_mut(&b.public).unwrap().last_initiation = None;
+        a.encrypt(&b.public, b"packet").unwrap();
+        let due = a.run_timers(Instant::now() + Duration::from_secs(16));
+        assert_eq!(due.len(), 1);
+        assert_eq!(due[0].1.len(), INITIATION_SIZE);
+        assert!(a.run_timers(Instant::now() + Duration::from_secs(1)).is_empty());
+    }
+
+    #[test]
+    fn the_peer_is_kept_awake() {
+        let (mut a, mut b) = connected();
+        let packet = a.encrypt(&b.public, b"packet").unwrap();
+        b.decrypt(&packet).unwrap();
+        let due = b.run_timers(Instant::now() + Duration::from_secs(11));
+        assert_eq!(due.len(), 1);
+        assert_eq!(a.decrypt(&due[0].1).unwrap().1, b"");
+
+        let (mut a, b) = connected();
+        a.add_peer(b.public).keepalive = true;
+        assert!(a.run_timers(Instant::now() + Duration::from_secs(20)).is_empty());
+        assert_eq!(a.run_timers(Instant::now() + Duration::from_secs(26)).len(), 1);
     }
 
     /// A rekey starts the transport counters at zero and still decrypts:

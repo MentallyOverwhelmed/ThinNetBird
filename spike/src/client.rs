@@ -2711,6 +2711,12 @@ pub fn run(
             }
         }
 
+        for (to, datagram) in client.tunnel.run_timers() {
+            if let Err(e) = client.ice.send(&datagram, to) {
+                eprintln!("  wireguard: {}", e);
+            }
+        }
+
         // Send the connectivity checks that are due.
         client.ice.run_checks();
         let m2 = crate::counting_alloc::net();

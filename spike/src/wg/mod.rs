@@ -113,6 +113,9 @@ impl Tunnel {
             Tunnel::Userspace { device, .. } => {
                 let peer = device.add_peer(*public);
                 peer.allowed_ips = allowed.to_vec();
+                if peer.endpoint != endpoint {
+                    peer.retry_at_once();
+                }
                 peer.endpoint = endpoint;
                 peer.keepalive = keepalive > 0;
                 peer.preshared_key = preshared_key.unwrap_or([0u8; 32]);
@@ -218,7 +221,9 @@ impl Tunnel {
                         if let Some(p) = device.peers.get_mut(&peer) {
                             p.endpoint = Some(from);
                         }
-                        None
+                        // The peer uses the session once a packet arrived
+                        // with it.
+                        device.encrypt(&peer, &[]).map(|m| (from, m))
                     }
                     b if b == noise::MESSAGE_TRANSPORT as u8 => {
                         let (peer, plain) = device.decrypt(data)?;
@@ -277,9 +282,24 @@ impl Tunnel {
                     return Some((endpoint, encrypted));
                 }
                 // The session is not ready: the handshake starts again.
+                let now = std::time::Instant::now();
+                if !device.peer(peer)?.may_initiate(now) {
+                    return None;
+                }
+                device.peers.get_mut(peer)?.retry_at_once();
                 let msg = device.create_initiation(peer)?;
                 Some((endpoint, msg))
             }
+        }
+    }
+
+    /// The messages of the tunnel that are due by time.
+    pub fn run_timers(&mut self) -> Vec<(SocketAddr, Vec<u8>)> {
+        match self {
+            // The module of the kernel has its own timers.
+            Tunnel::Kernel { .. } => Vec::new(),
+            #[cfg(feature = "userspace-wg")]
+            Tunnel::Userspace { device, .. } => device.run_timers(std::time::Instant::now()),
         }
     }
 
