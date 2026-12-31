@@ -21,7 +21,7 @@ fn main() {
 
     // The TLS stack.
     let target = std::env::var("TARGET").unwrap_or_default();
-    let dir = PathBuf::from("../dist/.mbedtls").join(&target);
+    let dir = PathBuf::from("dist/.mbedtls").join(&target);
     let dir = dir.canonicalize().unwrap_or(dir);
     println!("cargo:rustc-link-search=native={}", dir.display());
     // The wrapper of the library goes first: it depends on mbed TLS, and with

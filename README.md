@@ -183,7 +183,7 @@ and snapshots are published as prereleases tagged `vX.Y.Z-nightly.YYYYMMDD`
 releases are tagged `vX.Y.Z` there and marked Latest. Hotfixes start on
 `stable` and are merged back into `main`.
 
-`nightly` takes the version from `spike/Cargo.toml` plus the UTC date, builds
+`nightly` takes the version from `Cargo.toml` plus the UTC date, builds
 and tests the matrix, tags the commit and publishes the prerelease. Any tag
 containing `-nightly.` is published with `--prerelease` by `release` too.
 

@@ -14,7 +14,6 @@
 
 set -uo pipefail
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
-SPIKE="$ROOT/spike"
 export PATH="$HOME/.cargo/bin:$PATH"
 
 WRAPDIR="$ROOT/.zigwrap"
@@ -129,14 +128,14 @@ build_one() {
     fi
 
     local log="$logdir/build-$rust_target.log"
-    if ! ( cd "$SPIKE" && cargo +nightly build --release -Zbuild-std=std,panic_abort \
+    if ! ( cd "$ROOT" && cargo +nightly build --release -Zbuild-std=std,panic_abort \
             --target "$rust_target" ) > "$log" 2>&1; then
         printf '  %-34s FAIL\n' "$rust_target"
         tail -6 "$log" | sed 's/^/      /'
         return 1
     fi
 
-    local bin="$SPIKE/target/$rust_target/release/thinnetbird-spike"
+    local bin="$ROOT/target/$rust_target/release/thinnetbird-spike"
     if [ ! -f "$bin" ]; then
         printf '  %-34s FAIL (no binary)\n' "$rust_target"
         return 1

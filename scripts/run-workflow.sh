@@ -106,7 +106,7 @@ release() {
 nightly() {
     local tag="${1:-}" version
     if [ -z "$tag" ]; then
-        version="$(sed -n 's/^version = "\([^"]*\)"/\1/p' "$ROOT/spike/Cargo.toml" | head -n1)"
+        version="$(sed -n 's/^version = "\([^"]*\)"/\1/p' "$ROOT/Cargo.toml" | head -n1)"
         tag="v${version}-nightly.$(date -u +%Y%m%d)"
     fi
     case "$tag" in
