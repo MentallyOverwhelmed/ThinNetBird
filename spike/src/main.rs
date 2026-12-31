@@ -644,33 +644,9 @@ fn cmd_up(c: &Cli) {
             c2.send_offers();
         }
 
-        // Port forwarding: a local port is forwarded to a remote address
-        // through the tunnel. The specification has the form
-        // `local_port:remote_host:remote_port`. It is an extra of
-        // ThinNetBird, not a flag of the official client, so it is read from
-        // the environment.
-        if let Ok(spec) = std::env::var("TNB_PORT_FORWARD") {
-            for s in spec.split(',') {
-                let s = s.trim();
-                if s.is_empty() {
-                    continue;
-                }
-                if let Err(e) = crate::portfwd::start(s) {
-                    eprintln!("  {}", e);
-                }
-            }
-        }
-
-        // SOCKS5 proxy: a local proxy that forwards through the tunnel. The
-        // official client exposes it through the same environment variable,
-        // so the surface stays the one of the official client.
-        if let Ok(port) = std::env::var("NB_SOCKS5_LISTENER_PORT") {
-            if let Ok(p) = port.parse::<u16>() {
-                if let Err(e) = crate::socks::start(p) {
-                    eprintln!("  {}", e);
-                }
-            }
-        }
+        // Both proxies go on listening when the tunnel is built again.
+        static PROXIES: std::sync::Once = std::sync::Once::new();
+        PROXIES.call_once(start_proxies);
 
         // The state file is refreshed while the client runs, so the status of
         // the peers stays up to date.
@@ -1311,6 +1287,37 @@ fn cmd_peers(c: &Cli) {
         }
     };
     cli::print_peers(&state);
+}
+
+/// Starts the local proxies that the environment asks for.
+fn start_proxies() {
+    // Port forwarding: a local port is forwarded to a remote address
+    // through the tunnel. The specification has the form
+    // `local_port:remote_host:remote_port`. It is an extra of
+    // ThinNetBird, not a flag of the official client, so it is read from
+    // the environment.
+    if let Ok(spec) = std::env::var("TNB_PORT_FORWARD") {
+        for s in spec.split(',') {
+            let s = s.trim();
+            if s.is_empty() {
+                continue;
+            }
+            if let Err(e) = crate::portfwd::start(s) {
+                eprintln!("  {}", e);
+            }
+        }
+    }
+
+    // SOCKS5 proxy: a local proxy that forwards through the tunnel. The
+    // official client exposes it through the same environment variable,
+    // so the surface stays the one of the official client.
+    if let Ok(port) = std::env::var("NB_SOCKS5_LISTENER_PORT") {
+        if let Ok(p) = port.parse::<u16>() {
+            if let Err(e) = crate::socks::start(p) {
+                eprintln!("  {}", e);
+            }
+        }
+    }
 }
 
 /// Lists, selects and deselects the networks of the network map.
