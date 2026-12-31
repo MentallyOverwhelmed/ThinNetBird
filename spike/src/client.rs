@@ -1560,6 +1560,9 @@ pub fn up(
                     Some(l)
                 }
                 Err(e) => {
+                    if let Err(ed) = netlink::delete_interface(iface) {
+                        eprintln!("  delete_interface({}) after layout failure: {}", iface, ed);
+                    }
                     fall_back_to_userspace(&e.to_string())?;
                     None
                 }
