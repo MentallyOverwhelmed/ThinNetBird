@@ -715,6 +715,178 @@ fn port_tokens(info: Option<&pb::PortInfo>) -> Vec<String> {
     }
 }
 
+/// The networks of the peers that a rule of the map names.
+///
+/// The current servers send `sourcePrefixes` and the old ones only the address
+/// of the peer, where the unspecified one means every peer. `None` is a rule
+/// that can not be read.
+#[allow(deprecated)]
+fn rule_peers(rule: &pb::FirewallRule) -> Option<Vec<netlink::AllowedIp>> {
+    if rule.source_prefixes.is_empty() {
+        let addr: std::net::IpAddr = rule.peer_ip.parse().ok()?;
+        let mut peer = netlink::AllowedIp::host(addr);
+        if addr.is_unspecified() {
+            peer.prefix = 0;
+        }
+        return Some(vec![peer]);
+    }
+    rule.source_prefixes
+        .iter()
+        .map(|raw| {
+            let (prefix, addr) = raw.split_last()?;
+            let addr = if let Ok(v4) = <[u8; 4]>::try_from(addr) {
+                std::net::IpAddr::from(v4)
+            } else {
+                std::net::IpAddr::from(<[u8; 16]>::try_from(addr).ok()?)
+            };
+            let max = netlink::AllowedIp::host(addr).prefix;
+            (*prefix <= max).then_some(netlink::AllowedIp { addr, prefix: *prefix })
+        })
+        .collect()
+}
+
+/// The destination port of a rule of the map: a port, a range or, for every
+/// port, an empty text. `None` is a rule that can not be read.
+///
+/// The text of the server never goes to the firewall, only the numbers in it.
+/// A server that means every port may send the range 0-0.
+fn rule_port(rule: &pb::FirewallRule) -> Option<String> {
+    let (start, end) = match rule.port_info.as_ref().and_then(|i| i.port_selection.as_ref()) {
+        Some(pb::port_info::PortSelection::Port(p)) if *p != 0 => (*p, *p),
+        Some(pb::port_info::PortSelection::Range(r)) if r.start != 0 && r.end != 0 => {
+            (r.start, r.end)
+        }
+        _ if rule.port.is_empty() => return Some(String::new()),
+        _ => {
+            let port = rule.port.parse().ok()?;
+            (port, port)
+        }
+    };
+    let named = rule.protocol == pb::RuleProtocol::Tcp as i32
+        || rule.protocol == pb::RuleProtocol::Udp as i32;
+    if !named || start == 0 || start > end || end > 65535 {
+        return None;
+    }
+    Some(if start == end { start.to_string() } else { format!("{}-{}", start, end) })
+}
+
+/// The firewall rules of the map, with the ones of the options of this host.
+///
+/// `rosenpass` is the port of the post-quantum exchange, when it is on. It and
+/// the DNS forwarder of a routing peer are services of the client itself, which
+/// no rule of the map names.
+fn firewall_rules(
+    nm: &pb::NetworkMap,
+    opts: &Options,
+    public_key: &str,
+    rosenpass: Option<u16>,
+) -> crate::firewall::FirewallRules {
+    let rule = |direction: &str, protocol: &str, port: String, action: &str| {
+        crate::firewall::FirewallRule {
+            direction: direction.to_string(),
+            protocol: protocol.to_string(),
+            port,
+            action: action.to_string(),
+            peers: Vec::new(),
+            destination: String::new(),
+        }
+    };
+    let mut forward = Vec::new();
+    let mut input: Vec<crate::firewall::FirewallRule> = Vec::new();
+    if let Some(port) = rosenpass {
+        input.push(rule("in", "udp", port.to_string(), "accept"));
+    }
+    if opts.block_inbound {
+        forward.push(rule("in", "any", String::new(), "drop"));
+        return crate::firewall::FirewallRules { forward, input };
+    }
+    // A server without access rules says so by leaving the flag out: every
+    // peer has access, as in the official client.
+    if nm.firewall_rules.is_empty() && !nm.firewall_rules_is_empty {
+        input.push(rule("in", "any", String::new(), "accept"));
+    }
+    for r in &nm.firewall_rules {
+        let drop = r.action == pb::RuleAction::Drop as i32;
+        // A rule that can not be read never opens anything: one that accepts
+        // is skipped, and one that drops takes in every protocol, port and peer.
+        let protocol = match r.protocol {
+            x if x == pb::RuleProtocol::Tcp as i32 => "tcp",
+            x if x == pb::RuleProtocol::Udp as i32 => "udp",
+            x if x == pb::RuleProtocol::Icmp as i32 => "icmp",
+            x if x == pb::RuleProtocol::All as i32 || drop => "any",
+            _ => continue,
+        };
+        let port = match rule_port(r) {
+            Some(port) => port,
+            None if drop => String::new(),
+            None => continue,
+        };
+        let peers = match rule_peers(r) {
+            Some(peers) => peers,
+            None if drop => Vec::new(),
+            None => continue,
+        };
+        let inbound = r.direction == pb::RuleDirection::In as i32;
+        let direction = if inbound { "in" } else { "out" };
+        let rule = rule(direction, protocol, port, if drop { "drop" } else { "accept" });
+        forward.push(rule.clone());
+        if !inbound {
+            continue;
+        }
+        if peers.is_empty() {
+            input.push(rule.clone());
+        }
+        // The server sends a rule per peer: the ones that only differ in the
+        // address become one.
+        for peer in peers {
+            let whole = peer.prefix == netlink::AllowedIp::host(peer.addr).prefix;
+            let text = if whole {
+                peer.addr.to_string()
+            } else {
+                format!("{}/{}", peer.addr, peer.prefix)
+            };
+            let same = input.iter_mut().find(|i| {
+                whole
+                    && i.protocol == rule.protocol
+                    && i.port == rule.port
+                    && i.action == rule.action
+                    && i.peers.first().is_some_and(|p| {
+                        !p.contains('/') && p.contains(':') == peer.addr.is_ipv6()
+                    })
+            });
+            match same {
+                Some(i) if i.peers.contains(&text) => {}
+                Some(i) => i.peers.push(text),
+                None => input.push(crate::firewall::FirewallRule {
+                    peers: vec![text],
+                    ..rule.clone()
+                }),
+            }
+        }
+    }
+    // Block access to the local networks from the tunnel.
+    if opts.block_lan_access {
+        for net in &["10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16"] {
+            forward.push(crate::firewall::FirewallRule {
+                destination: net.to_string(),
+                ..rule("in", "any", String::new(), "drop")
+            });
+        }
+    }
+    let resolves_domains = nm
+        .peer_config
+        .as_ref()
+        .is_some_and(|c| c.routing_peer_dns_resolution_enabled)
+        && nm.routes.iter().any(|r| r.peer == public_key && !r.domains.is_empty());
+    if resolves_domains && !opts.disable_server_routes {
+        for protocol in ["udp", "tcp"] {
+            let port = crate::dns::forwarder_server_port().to_string();
+            input.push(rule("in", protocol, port, "accept"));
+        }
+    }
+    crate::firewall::FirewallRules { forward, input }
+}
+
 /// Options of the connection, taken from the command line.
 #[derive(Clone, Debug)]
 pub struct Options {
@@ -1385,6 +1557,39 @@ pub fn up(
         None
     };
 
+    let public_key = mgmt_key.public_base64();
+    // The post-quantum exchange, when `--enable-rosenpass` is on: the server
+    // starts here, before the first offer, so the offers carry its key.
+    let rosenpass = if opts.enable_rosenpass {
+        match crate::rosenpass::integration::Integration::start(
+            public_key.clone(),
+            opts.preshared_key,
+        ) {
+            Ok(rp) => {
+                eprintln!("rosenpass: the post-quantum exchange is on");
+                Some(rp)
+            }
+            Err(e) => {
+                eprintln!("  rosenpass: the server does not start: {}", e);
+                None
+            }
+        }
+    } else {
+        None
+    };
+    // The firewall of the peers, unless it is disabled. The rules come from
+    // the map of the network, and they are in place before the interface is up.
+    if !opts.disable_firewall {
+        let port = rosenpass.as_ref().map(|rp| rp.port());
+        let rules = firewall_rules(&nm, &opts, &public_key, port);
+        if let Err(e) = crate::firewall::apply_firewall(&rules, iface) {
+            if opts.block_inbound {
+                return Err(format!("--block-inbound needs the firewall: {}", e));
+            }
+            eprintln!("  firewall: the access rules are NOT applied to this host: {}", e);
+        }
+    }
+
     // Our overlay address, and bring the interface up so that the kernel
     // installs the routes for the peers allowed IPs.
     #[cfg(not(target_os = "android"))]
@@ -1500,53 +1705,6 @@ pub fn up(
 
     // The SSH server is not launched: there is no management JWT
     // authentication, so system sshd is refused in `cmd_up`.
-
-    // The firewall of the peers, unless it is disabled. The rules come
-    // from the map of the network.
-    if !opts.disable_firewall {
-        let mut rules: Vec<crate::firewall::FirewallRule> = Vec::new();
-        for r in &nm.firewall_rules {
-            let direction = if r.direction == pb::RuleDirection::In as i32 {
-                "in".to_string()
-            } else {
-                "out".to_string()
-            };
-            let protocol = match r.protocol {
-                x if x == pb::RuleProtocol::Tcp as i32 => "tcp",
-                x if x == pb::RuleProtocol::Udp as i32 => "udp",
-                _ => "any",
-            };
-            let action = if r.action == pb::RuleAction::Drop as i32 {
-                "drop"
-            } else {
-                "accept"
-            };
-            rules.push(crate::firewall::FirewallRule {
-                direction,
-                protocol: protocol.to_string(),
-                port: r.port.clone(),
-                action: action.to_string(),
-                source: String::new(),
-                destination: String::new(),
-            });
-        }
-        // Block access to the local networks from the tunnel.
-        if opts.block_lan_access {
-            for net in &["10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16"] {
-                rules.push(crate::firewall::FirewallRule {
-                    direction: "in".to_string(),
-                    protocol: "any".to_string(),
-                    port: String::new(),
-                    action: "drop".to_string(),
-                    source: String::new(),
-                    destination: net.to_string(),
-                });
-            }
-        }
-        if let Err(e) = crate::firewall::apply_firewall(&rules, &opts.interface) {
-            eprintln!("  firewall: {}", e);
-        }
-    }
 
     // The relay server is used when the peers cannot reach each other
     // directly. The official client keeps the connection to the relay up as
@@ -1692,26 +1850,6 @@ pub fn up(
         resolver.set_observer(domain_tx);
     }
 
-    let public_key = mgmt_key.public_base64();
-    // The post-quantum exchange, when `--enable-rosenpass` is on: the server
-    // starts here, before the first offer, so the offers carry its key.
-    let rosenpass = if opts.enable_rosenpass {
-        match crate::rosenpass::integration::Integration::start(
-            public_key.clone(),
-            opts.preshared_key,
-        ) {
-            Ok(rp) => {
-                eprintln!("rosenpass: the post-quantum exchange is on");
-                Some(rp)
-            }
-            Err(e) => {
-                eprintln!("  rosenpass: the server does not start: {}", e);
-                None
-            }
-        }
-    } else {
-        None
-    };
     let mut client = Client {
         mgmt_key,
         sync_events: sync_rx,
@@ -3477,33 +3615,11 @@ impl Client {
         // The firewall rules of the network: the management server sends
         // them with the map, and the client applies them with nftables.
         if !self.options.disable_firewall {
-            let mut rules: Vec<crate::firewall::FirewallRule> = Vec::new();
-            for r in &nm.firewall_rules {
-                let direction = if r.direction == pb::RuleDirection::In as i32 {
-                    "in".to_string()
-                } else {
-                    "out".to_string()
-                };
-                let protocol = match r.protocol {
-                    x if x == pb::RuleProtocol::Tcp as i32 => "tcp",
-                    x if x == pb::RuleProtocol::Udp as i32 => "udp",
-                    _ => "any",
-                };
-                let action = if r.action == pb::RuleAction::Drop as i32 {
-                    "drop"
-                } else {
-                    "accept"
-                };
-                rules.push(crate::firewall::FirewallRule {
-                    direction,
-                    protocol: protocol.to_string(),
-                    port: r.port.clone(),
-                    action: action.to_string(),
-                    source: String::new(),
-                    destination: String::new(),
-                });
+            let port = self.rosenpass.as_ref().map(|rp| rp.port());
+            let rules = firewall_rules(&nm, &self.options, &self.public_key, port);
+            if let Err(e) = crate::firewall::apply_firewall(&rules, &self.iface) {
+                eprintln!("  firewall: the rules were not updated: {}", e);
             }
-            let _ = crate::firewall::apply_firewall(&rules, &self.iface);
         }
 
         // The DNS of the network may have changed with the map: the resolver
@@ -3834,9 +3950,13 @@ impl Client {
     /// the kernel forwards it, the traffic is masqueraded when the route asks
     /// for it, and the ACLs of the route filter it. The forwarding is turned
     /// on when there is a network to serve and off when the last one goes.
-    /// `--disable-server-routes` (and `--disable-firewall`) keep it off.
+    /// `--disable-server-routes`, `--disable-firewall` and `--block-inbound`
+    /// keep it off.
     fn apply_server_routes(&mut self, nm: &pb::NetworkMap) {
-        if self.options.disable_server_routes || self.options.disable_firewall {
+        if self.options.disable_server_routes
+            || self.options.disable_firewall
+            || self.options.block_inbound
+        {
             self.stop_forwarder();
             if self.router_active {
                 crate::firewall::teardown_router();
@@ -3900,9 +4020,9 @@ impl Client {
         }
 
         // The DNS forwarder of the routed domains, when the management turned
-        // the feature on and the peer does not refuse the inbound connections.
+        // the feature on.
         let mut forwarder_local: Option<String> = None;
-        if dns_route && !self.options.block_inbound && !entries.is_empty() {
+        if dns_route && !entries.is_empty() {
             let count: usize = entries.iter().map(|e| e.domains.len()).sum();
             match self.ensure_forwarder(&entries) {
                 Ok(local) => {
@@ -4817,6 +4937,119 @@ mod tests {
             connected: false,
             last_handshake: None,
         }
+    }
+
+    #[allow(deprecated)]
+    fn acl(peer: &str, protocol: pb::RuleProtocol, port: &str) -> pb::FirewallRule {
+        pb::FirewallRule {
+            peer_ip: peer.to_string(),
+            protocol: protocol as i32,
+            port: port.to_string(),
+            ..Default::default()
+        }
+    }
+
+    fn input_of(nm: &pb::NetworkMap, opts: &Options) -> Vec<String> {
+        firewall_rules(nm, opts, "own", None)
+            .input
+            .iter()
+            .map(|r| format!("{} {} {} {}", r.peers.join(","), r.protocol, r.port, r.action))
+            .collect()
+    }
+
+    /// The input rules keep the address of the peer, in the old form and in
+    /// the current one, and a rule per peer becomes one with all of them.
+    #[test]
+    fn the_rules_of_the_map_keep_their_peers() {
+        let v6: std::net::Ipv6Addr = "fd00::7".parse().unwrap();
+        let mut compact = acl("fd00::7", pb::RuleProtocol::Icmp, "");
+        compact.source_prefixes = vec![[&v6.octets()[..], &[128]].concat().into()];
+        let mut range = acl("0.0.0.0", pb::RuleProtocol::Udp, "");
+        range.source_prefixes = vec![vec![0u8; 5].into()];
+        range.port_info = Some(pb::PortInfo {
+            port_selection: Some(pb::port_info::PortSelection::Range(pb::port_info::Range {
+                start: 1000,
+                end: 2000,
+            })),
+        });
+        let mut out = acl("100.64.0.9", pb::RuleProtocol::All, "");
+        out.direction = pb::RuleDirection::Out as i32;
+        let nm = pb::NetworkMap {
+            firewall_rules: vec![
+                acl("100.64.0.1", pb::RuleProtocol::Tcp, "22"),
+                acl("100.64.0.2", pb::RuleProtocol::Tcp, "22"),
+                acl("100.64.0.1", pb::RuleProtocol::Tcp, "22"),
+                acl("fd00::1", pb::RuleProtocol::Tcp, "22"),
+                compact,
+                range,
+                out,
+            ],
+            ..Default::default()
+        };
+        assert_eq!(
+            input_of(&nm, &Options::default()),
+            [
+                "100.64.0.1,100.64.0.2 tcp 22 accept",
+                "fd00::1 tcp 22 accept",
+                "fd00::7 icmp  accept",
+                "0.0.0.0/0 udp 1000-2000 accept",
+            ]
+        );
+    }
+
+    /// A rule that can not be read never opens the host.
+    #[test]
+    fn unreadable_rules_do_not_open_the_input() {
+        let mut deny = acl("?", pb::RuleProtocol::Custom, "");
+        deny.action = pb::RuleAction::Drop as i32;
+        let nm = pb::NetworkMap {
+            firewall_rules: vec![
+                acl("?", pb::RuleProtocol::Tcp, "22"),
+                acl("100.64.0.1", pb::RuleProtocol::Custom, ""),
+                deny,
+            ],
+            ..Default::default()
+        };
+        assert_eq!(input_of(&nm, &Options::default()), [" any  drop"]);
+    }
+
+    /// The ports reach the firewall as numbers, and the range 0-0 that the
+    /// servers send for a policy without ports is every port.
+    #[test]
+    fn the_ports_of_the_rules_are_checked() {
+        let range = |start, end| {
+            let mut rule = acl("100.64.0.1", pb::RuleProtocol::Tcp, "");
+            rule.port_info = Some(pb::PortInfo {
+                port_selection: Some(pb::port_info::PortSelection::Range(
+                    pb::port_info::Range { start, end },
+                )),
+            });
+            rule_port(&rule)
+        };
+        let port = |text| rule_port(&acl("100.64.0.1", pb::RuleProtocol::Tcp, text));
+        assert_eq!(range(0, 0).as_deref(), Some(""));
+        assert_eq!(range(1000, 2000).as_deref(), Some("1000-2000"));
+        assert_eq!(range(22, 22).as_deref(), Some("22"));
+        assert_eq!(range(2000, 1000), None);
+        assert_eq!(range(1, 70000), None);
+        assert_eq!(port("").as_deref(), Some(""));
+        assert_eq!(port("22").as_deref(), Some("22"));
+        assert_eq!(port("0"), None);
+        assert_eq!(port("22 accept"), None);
+        // A port without TCP or UDP has no meaning.
+        assert_eq!(rule_port(&acl("100.64.0.1", pb::RuleProtocol::All, "22")), None);
+    }
+
+    /// An empty list closes the host only when the server means it, and
+    /// `--block-inbound` closes it in any case.
+    #[test]
+    fn an_empty_list_of_rules_depends_on_the_flag_of_the_server() {
+        let mut nm = pb::NetworkMap::default();
+        let blocked = Options { block_inbound: true, ..Default::default() };
+        assert_eq!(input_of(&nm, &Options::default()), [" any  accept"]);
+        assert!(input_of(&nm, &blocked).is_empty());
+        nm.firewall_rules_is_empty = true;
+        assert!(input_of(&nm, &Options::default()).is_empty());
     }
 
     /// The peers of the map: the new ones are added and the ones that go

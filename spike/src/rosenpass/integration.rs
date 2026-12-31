@@ -83,6 +83,11 @@ impl Integration {
         format!(":{}", self.manager.port())
     }
 
+    /// The UDP port where the peers reach the server, through the tunnel.
+    pub fn port(&self) -> u16 {
+        self.manager.port()
+    }
+
     /// Whether Rosenpass has set a managed PSK for the peer, the validator of
     /// `presharedKey` that stops `UpdatePeer` from overwriting it.
     pub fn is_initialized(&self, wg_key: &[u8; 32]) -> bool {

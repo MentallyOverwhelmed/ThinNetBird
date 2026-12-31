@@ -650,14 +650,16 @@ fn cmd_up(c: &Cli) {
         // The networks that this peer served for the others go first: the
         // masquerade, the route ACLs and the forwarding.
         firewall::teardown_router();
-        if !disable_firewall {
-            firewall::flush_firewall();
-        }
         firewall::flush_routes(&c2.iface);
         // The rules, the table and the sysctls of the tunnel go away with the
         // client.
         firewall::cleanup_routing();
         let _ = netlink::delete_interface(&c2.iface);
+        // The firewall is the last to go: it filters as long as there is an
+        // interface.
+        if !disable_firewall {
+            firewall::flush_firewall();
+        }
         State::remove(&c.state_path());
         // The host is clean again: the record of its changes is dropped with
         // the other resources.
@@ -760,6 +762,11 @@ fn cleanup_residual(state_path: &std::path::Path) {
     eprintln!("cleaning up the state of a previous run");
     if host.router {
         firewall::teardown_router();
+    }
+    // A run that was killed leaves its interface up: it goes away before the
+    // rules that filter it.
+    if !host.interface.is_empty() {
+        let _ = netlink::delete_interface(&host.interface);
     }
     if host.firewall {
         firewall::flush_firewall();

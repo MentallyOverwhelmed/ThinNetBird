@@ -392,186 +392,246 @@ pub fn flush_routes(iface: &str) {
 }
 
 /// The rules of the firewall of a peer.
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct FirewallRule {
     /// The direction: "in" or "out".
     pub direction: String,
-    /// The protocol: "tcp", "udp" or "any".
+    /// The protocol: "tcp", "udp", "icmp" or "any".
     pub protocol: String,
-    /// The port, when the rule has one.
+    /// The port or the range (`1000-2000`), when the rule has one.
     pub port: String,
     /// The action: "accept" or "drop".
     pub action: String,
-    /// The source address, when the rule has one.
-    pub source: String,
+    /// The addresses of the peers that the rule names, all of one family.
+    /// Without any the rule is for every peer.
+    pub peers: Vec<String>,
     /// The destination address, when the rule has one.
     pub destination: String,
 }
 
-/// Installs the firewall rules of the peers with nftables.
+impl FirewallRule {
+    /// The family of the addresses of the rule: IPv6 or IPv4, if it has any.
+    fn is_v6(&self) -> Option<bool> {
+        self.peers
+            .first()
+            .or(Some(&self.destination).filter(|d| !d.is_empty()))
+            .map(|a| a.contains(':'))
+    }
+}
+
+/// The rules of the two chains of the client.
+pub struct FirewallRules {
+    /// The traffic that the host forwards from or to the tunnel. What no rule
+    /// names is left to the host.
+    pub forward: Vec<FirewallRule>,
+    /// The traffic of the tunnel that ends in the host. What no rule accepts
+    /// is dropped.
+    pub input: Vec<FirewallRule>,
+}
+
+/// The rules of a chain without repetitions, the ones that drop first.
+fn ordered(rules: &[FirewallRule]) -> Vec<&FirewallRule> {
+    let mut unique = unique_rules(rules);
+    unique.sort_by_key(|r| r.action != "drop");
+    unique
+}
+
+/// The match and the verdict of a rule in the syntax of nftables.
+fn nft_rule(r: &FirewallRule) -> String {
+    let mut out = String::new();
+    let family = if r.is_v6() == Some(true) { "ip6" } else { "ip" };
+    match r.peers.len() {
+        0 => {}
+        1 => out.push_str(&format!("{} saddr {} ", family, r.peers[0])),
+        _ => out.push_str(&format!("{} saddr {{ {} }} ", family, r.peers.join(", "))),
+    }
+    if !r.destination.is_empty() {
+        out.push_str(&format!("{} daddr {} ", family, r.destination));
+    }
+    // The protocols go by number: nft looks the names up in `/etc/protocols`,
+    // which a small system may not have.
+    match (r.protocol.as_str(), r.port.as_str()) {
+        ("tcp", "") => out.push_str("meta l4proto 6 "),
+        ("udp", "") => out.push_str("meta l4proto 17 "),
+        ("tcp" | "udp", port) => out.push_str(&format!("{} dport {} ", r.protocol, port)),
+        ("icmp", _) if family == "ip6" => out.push_str("meta l4proto 58 "),
+        ("icmp", _) => out.push_str("meta l4proto 1 "),
+        _ => {}
+    }
+    out.push_str(if r.action == "drop" { "drop" } else { "accept" });
+    out
+}
+
+/// The nftables script of the table of the client.
 ///
-/// The rules go in their own table, so they can be removed at once when the
-/// client goes down.  The chain is a base chain of the `forward` hook: a
-/// plain (regular) chain would never be evaluated because nothing jumps to
-/// it, so the rules of the peers would never apply.
-pub fn apply_firewall(rules: &[FirewallRule], iface: &str) -> Result<(), String> {
-    let unique = unique_rules(rules);
-    let mut script = String::new();
-    script.push_str("table inet thinnetbird {\n");
-    // Base chain: the hook and the priority make the kernel consult this
-    // chain for the forwarded traffic, as the official client does.
+/// The table is replaced in the same transaction, so there is no moment
+/// without rules between two maps.
+fn nft_script(rules: &FirewallRules, iface: &str) -> String {
+    let mut script = String::from(
+        "table inet thinnetbird\ndelete table inet thinnetbird\ntable inet thinnetbird {\n",
+    );
+    // Base chains: the hook and the priority make the kernel consult them, as
+    // the official client does.
     script.push_str("  chain forward {\n");
     script.push_str("    type filter hook forward priority filter; policy accept;\n");
-    for r in &unique {
-        let direction = match r.direction.as_str() {
-            "in" => format!("iifname \"{}\"", iface),
-            _ => format!("oifname \"{}\"", iface),
-        };
-        let port = if r.port.is_empty() {
-            String::new()
-        } else {
-            format!(" dport {}", r.port)
-        };
-        // The family of the match comes from the address itself: the ones of
-        // the overlay can be IPv6 (or empty).
-        let source = if r.source.is_empty() {
-            String::new()
-        } else {
-            let family = if r.source.contains(':') { "ip6" } else { "ip" };
-            format!(" {} saddr {}", family, r.source)
-        };
-        let destination = if r.destination.is_empty() {
-            String::new()
-        } else {
-            let family = if r.destination.contains(':') { "ip6" } else { "ip" };
-            format!(" {} daddr {}", family, r.destination)
-        };
-        let action = if r.action == "drop" { "drop" } else { "accept" };
-        let protocol = if r.protocol == "any" || r.protocol.is_empty() {
-            String::new()
-        } else {
-            format!(" {}", r.protocol)
-        };
+    script.push_str(&format!(
+        "    iifname \"{}\" ct state established,related accept\n",
+        iface
+    ));
+    for r in ordered(&rules.forward) {
+        let side = if r.direction == "in" { "iifname" } else { "oifname" };
+        script.push_str(&format!("    {} \"{}\" {}\n", side, iface, nft_rule(r)));
+    }
+    script.push_str("  }\n  chain input {\n");
+    script.push_str("    type filter hook input priority filter; policy accept;\n");
+    script.push_str(&format!("    iifname != \"{}\" accept\n", iface));
+    script.push_str("    ct state established,related accept\n");
+    for r in ordered(&rules.input) {
+        script.push_str(&format!("    {}\n", nft_rule(r)));
+    }
+    script.push_str("    drop\n  }\n}\n");
+    script
+}
+
+/// The match of a rule in the syntax of iptables.
+fn iptables_match(r: &FirewallRule, v6: bool) -> String {
+    let mut out = String::new();
+    if !r.peers.is_empty() {
+        out.push_str(&format!(" -s {}", r.peers.join(",")));
+    }
+    if !r.destination.is_empty() {
+        out.push_str(&format!(" -d {}", r.destination));
+    }
+    match r.protocol.as_str() {
+        "tcp" | "udp" => {
+            out.push_str(&format!(" -p {}", r.protocol));
+            if !r.port.is_empty() {
+                out.push_str(&format!(" --dport {}", r.port.replace('-', ":")));
+            }
+        }
+        "icmp" => out.push_str(if v6 { " -p ipv6-icmp" } else { " -p icmp" }),
+        _ => {}
+    }
+    out
+}
+
+/// The script of `iptables-restore`, or of `ip6tables-restore`, that fills the
+/// chains of the client in one step.
+///
+/// What the input chain accepts goes back to the INPUT of the host, so the
+/// rules of the host still apply to it. The IPv6 forwarding is only narrowed,
+/// never opened.
+fn iptables_script(rules: &FirewallRules, iface: &str, v6: bool) -> String {
+    let mut script = format!("*filter\n:{} - [0:0]\n:{} - [0:0]\n", CHAIN, INPUT_CHAIN);
+    let established = "-m conntrack --ctstate ESTABLISHED,RELATED";
+    script.push_str(&format!("-A {} -i {} {} -j ACCEPT\n", CHAIN, iface, established));
+    for r in ordered(&rules.forward) {
+        let drop = r.action == "drop";
+        if r.is_v6().unwrap_or(v6) != v6 || (v6 && !drop) {
+            continue;
+        }
         script.push_str(&format!(
-            "    {}{}{}{}{} {}\n",
-            direction, source, destination, protocol, port, action
+            "-A {} {} {}{} -j {}\n",
+            CHAIN,
+            if r.direction == "in" { "-i" } else { "-o" },
+            iface,
+            iptables_match(r, v6),
+            if drop { "DROP" } else { "ACCEPT" }
         ));
     }
-    script.push_str("  }\n");
-    script.push_str("}\n");
-
-    // Try nftables first.
-    if Command::new("nft").arg("--version").stdout(Stdio::Null).stderr(Stdio::Null).status().is_ok() {
-        // Idempotency: a bare `nft -f` on a table that already exists fails
-        // with "File exists", so a second application (an update of the map)
-        // would do nothing.  Removing the table first makes the run
-        // idempotent; the error of the first run (no table yet) is ignored.
-        let _ = Command::new("nft")
-            .args(["delete", "table", "inet", "thinnetbird"])
-            .stdout(Stdio::Null)
-            .stderr(Stdio::Null)
-            .status();
-        let mut child = Command::new("nft")
-            .args(["-f", "-"])
-            .stdin(Stdio::Piped)
-            .stdout(Stdio::Null)
-            .stderr(Stdio::Piped)
-            .spawn()
-            .map_err(|e| format!("firewall: {}", e))?;
-        if let Some(stdin) = child.stdin.as_mut() {
-            let _ = stdin.write_all(script.as_bytes());
+    script.push_str(&format!("-A {} ! -i {} -j RETURN\n", INPUT_CHAIN, iface));
+    script.push_str(&format!("-A {} {} -j RETURN\n", INPUT_CHAIN, established));
+    for r in ordered(&rules.input) {
+        if r.is_v6().unwrap_or(v6) != v6 {
+            continue;
         }
-        let out = child
-            .wait_with_output()
-            .map_err(|e| format!("firewall: {}", e))?;
-        if !out.status.success() {
-            return Err(format!(
-                "firewall: {}",
-                String::from_utf8_lossy(&out.stderr).trim_ascii()
-            ));
+        script.push_str(&format!(
+            "-A {}{} -j {}\n",
+            INPUT_CHAIN,
+            iptables_match(r, v6),
+            if r.action == "drop" { "DROP" } else { "RETURN" }
+        ));
+    }
+    script.push_str(&format!("-A {} -j DROP\nCOMMIT\n", INPUT_CHAIN));
+    script
+}
+
+/// Installs the firewall rules of the peers.
+///
+/// The rules go in a table of their own (or in chains of their own with
+/// iptables), so they can be removed at once when the client goes down. They
+/// name the interface, which does not have to exist yet: they are applied
+/// before it comes up.
+pub fn apply_firewall(rules: &FirewallRules, iface: &str) -> Result<(), String> {
+    let mut failure = String::from("neither nft nor iptables is available");
+    if nft_available() {
+        match run_nft_script(&nft_script(rules, iface)) {
+            Ok(()) => return Ok(()),
+            Err(e) => failure = e,
+        }
+    }
+    if iptables_available() {
+        apply_iptables("iptables", rules, iface, false)?;
+        // Without IPv6 in the kernel there is nothing to filter.
+        if std::path::Path::new("/proc/net/if_inet6").exists() {
+            apply_iptables("ip6tables", rules, iface, true)?;
         }
         return Ok(());
     }
+    Err(failure)
+}
 
-    // Fall back to iptables.
-    //
-    // The rules live in a chain of the client's own.  Flushing the built-in
-    // FORWARD chain deletes the router's jumps (`-j forwarding_rule`,
-    // `-j forward`) and, because its policy is DROP, that leaves the whole LAN
-    // without internet while the router itself keeps working.
-    if Command::new("iptables").arg("--version").stdout(Stdio::Null).stderr(Stdio::Null).status().is_ok() {
-        let _ = Command::new("iptables").args(["-w", "-N", CHAIN]).status();
-        let _ = Command::new("iptables").args(["-w", "-F", CHAIN]).status();
-        let present = Command::new("iptables")
-            .args(["-w", "-C", "FORWARD", "-j", CHAIN])
-            .stdout(Stdio::Null)
-            .stderr(Stdio::Null)
-            .status()
-            .map(|s| s.success())
-            .unwrap_or(false);
-        if !present {
-            let _ = Command::new("iptables")
-                .args(["-w", "-I", "FORWARD", "1", "-j", CHAIN])
-                .status();
+/// Fills the chains of the client and hooks them into the ones of the host.
+///
+/// The rules live in chains of the client's own.  Flushing the built-in
+/// FORWARD chain deletes the router's jumps (`-j forwarding_rule`,
+/// `-j forward`) and, because its policy is DROP, that leaves the whole LAN
+/// without internet while the router itself keeps working.
+fn apply_iptables(tool: &str, rules: &FirewallRules, iface: &str, v6: bool) -> Result<(), String> {
+    let restore = format!("{}-restore", tool);
+    let script = iptables_script(rules, iface, v6);
+    // The old versions do not know `-w`.
+    run_script(&restore, &["-w", "-n"], &script)
+        .or_else(|_| run_script(&restore, &["-n"], &script))?;
+    for (hook, chain) in HOOKS {
+        if !run_quiet(tool, &["-w", "-C", hook, "-j", chain])
+            && !run_quiet(tool, &["-w", "-I", hook, "1", "-j", chain])
+        {
+            return Err(format!("{}: could not hook {} into {}", tool, chain, hook));
         }
-        for r in &unique {
-            let mut args: Vec<&str> = Vec::new();
-            args.push("-w");
-            args.push("-A");
-            args.push(CHAIN);
-            let iface_match = match r.direction.as_str() {
-                "in" => "-i",
-                _ => "-o",
-            };
-            args.push(iface_match);
-            args.push(iface);
-            if !r.protocol.is_empty() && r.protocol != "any" {
-                args.push("-p");
-                args.push(&r.protocol);
-            }
-            if !r.source.is_empty() {
-                args.push("-s");
-                args.push(&r.source);
-            }
-            if !r.destination.is_empty() {
-                args.push("-d");
-                args.push(&r.destination);
-            }
-            if !r.port.is_empty() {
-                args.push("--dport");
-                args.push(&r.port);
-            }
-            let target = if r.action == "drop" { "DROP" } else { "ACCEPT" };
-            args.push("-j");
-            args.push(target);
-            let _ = Command::new("iptables").args(&args).status();
-        }
-        return Ok(());
     }
-
-    // Neither is available: skip with a warning.
-    eprintln!("firewall: neither nft nor iptables is available, skipping");
     Ok(())
+}
+
+/// Runs a command without its output and tells whether it succeeded.
+fn run_quiet(program: &str, args: &[&str]) -> bool {
+    Command::new(program)
+        .args(args)
+        .stdout(Stdio::Null)
+        .stderr(Stdio::Null)
+        .status()
+        .map(|s| s.success())
+        .unwrap_or(false)
 }
 
 fn unique_rules(rules: &[FirewallRule]) -> Vec<&FirewallRule> {
     let mut unique = Vec::new();
     for r in rules {
-        if !unique.iter().any(|u: &&FirewallRule| {
-            u.direction == r.direction
-                && u.protocol == r.protocol
-                && u.port == r.port
-                && u.action == r.action
-                && u.source == r.source
-                && u.destination == r.destination
-        }) {
+        if !unique.contains(&r) {
             unique.push(r);
         }
     }
     unique
 }
 
-/// The chain that holds the rules of the tunnel in the iptables fallback.
+/// The chain that holds the forwarding rules in the iptables fallback.
 pub const CHAIN: &str = "TNB_FORWARD";
+
+/// The chain that holds the input rules in the iptables fallback.
+const INPUT_CHAIN: &str = "TNB_INPUT";
+
+/// The chains of the host and the ones of the client that they jump to.
+const HOOKS: [(&str, &str); 2] = [("FORWARD", CHAIN), ("INPUT", INPUT_CHAIN)];
 
 /// Removes the firewall rules of the client.
 ///
@@ -580,32 +640,16 @@ pub const CHAIN: &str = "TNB_FORWARD";
 /// disconnect left the **whole LAN without internet**, because that flush
 /// removed the vendor's jumps (`-j forwarding_rule`, `-j forward`) from
 /// FORWARD, whose policy is DROP, and the router's own traffic kept working.
-/// The ACCEPT rules of the tunnel interface are left alone on purpose: they
-/// name an interface that no longer exists once the client stops.
 pub fn flush_firewall() {
-    if Command::new("nft").arg("--version").stdout(Stdio::Null).stderr(Stdio::Null).status().is_ok() {
-        let _ = Command::new("nft")
-            .args(["-w", "delete", "table", "inet", "thinnetbird"])
-            .stdout(Stdio::Null)
-            .stderr(Stdio::Null)
-            .status();
+    if nft_available() {
+        run_quiet("nft", &["delete", "table", "inet", "thinnetbird"]);
     }
-    if Command::new("iptables").arg("--version").stdout(Stdio::Null).stderr(Stdio::Null).status().is_ok() {
-        let _ = Command::new("iptables")
-            .args(["-w", "-D", "FORWARD", "-j", CHAIN])
-            .stdout(Stdio::Null)
-            .stderr(Stdio::Null)
-            .status();
-        let _ = Command::new("iptables")
-            .args(["-w", "-F", CHAIN])
-            .stdout(Stdio::Null)
-            .stderr(Stdio::Null)
-            .status();
-        let _ = Command::new("iptables")
-            .args(["-w", "-X", CHAIN])
-            .stdout(Stdio::Null)
-            .stderr(Stdio::Null)
-            .status();
+    for tool in ["iptables", "ip6tables"] {
+        for (hook, chain) in HOOKS {
+            run_quiet(tool, &["-w", "-D", hook, "-j", chain]);
+            run_quiet(tool, &["-w", "-F", chain]);
+            run_quiet(tool, &["-w", "-X", chain]);
+        }
     }
 }
 
@@ -1271,17 +1315,22 @@ pub fn update_domain_set(name: &str, addrs: &[std::net::IpAddr]) {
 
 /// Runs a script of nftables from the standard input.
 fn run_nft_script(script: &str) -> Result<(), String> {
-    let mut child = Command::new("nft")
-        .args(["-f", "-"])
+    run_script("nft", &["-f", "-"], script)
+}
+
+/// Runs a command that reads a script from the standard input.
+fn run_script(program: &str, args: &[&str], script: &str) -> Result<(), String> {
+    let mut child = Command::new(program)
+        .args(args)
         .stdin(Stdio::Piped)
         .stdout(Stdio::Null)
         .stderr(Stdio::Piped)
         .spawn()
-        .map_err(|e| format!("nft: {}", e))?;
+        .map_err(|e| format!("{}: {}", program, e))?;
     if let Some(stdin) = child.stdin.as_mut() {
         let _ = stdin.write_all(script.as_bytes());
     }
-    let out = child.wait_with_output().map_err(|e| format!("nft: {}", e))?;
+    let out = child.wait_with_output().map_err(|e| format!("{}: {}", program, e))?;
     if !out.status.success() {
         return Err(String::from_utf8_lossy(&out.stderr).trim_ascii().to_string());
     }
@@ -1298,9 +1347,73 @@ mod tests {
             protocol: "any".to_string(),
             port: String::new(),
             action: "accept".to_string(),
-            source: String::new(),
+            peers: Vec::new(),
             destination: String::new(),
         }
+    }
+
+    fn rules_of_a_host() -> FirewallRules {
+        let mut web = allow_all();
+        web.protocol = "tcp".to_string();
+        web.port = "80".to_string();
+        web.peers = vec!["100.64.0.1".to_string(), "100.64.0.2".to_string()];
+        let mut ping = allow_all();
+        ping.protocol = "icmp".to_string();
+        ping.peers = vec!["fd00::1".to_string()];
+        let mut deny = web.clone();
+        deny.action = "drop".to_string();
+        deny.port = "1000-2000".to_string();
+        FirewallRules { forward: Vec::new(), input: vec![web, ping, deny] }
+    }
+
+    fn lines_from<'a>(script: &'a str, start: &str) -> Vec<&'a str> {
+        script.lines().map(|l| l.trim_ascii()).skip_while(|l| *l != start).collect()
+    }
+
+    #[test]
+    fn nft_input_accepts_the_peers_of_the_rules_and_drops_the_rest() {
+        let script = nft_script(&rules_of_a_host(), "wt0");
+        assert_eq!(
+            lines_from(&script, "chain input {")[2..],
+            [
+                "iifname != \"wt0\" accept",
+                "ct state established,related accept",
+                "ip saddr { 100.64.0.1, 100.64.0.2 } tcp dport 1000-2000 drop",
+                "ip saddr { 100.64.0.1, 100.64.0.2 } tcp dport 80 accept",
+                "ip6 saddr fd00::1 meta l4proto 58 accept",
+                "drop",
+                "}",
+                "}",
+            ]
+        );
+    }
+
+    #[test]
+    fn iptables_input_is_split_by_family_and_ends_in_a_drop() {
+        let rules = rules_of_a_host();
+        let established =
+            "-A TNB_INPUT -m conntrack --ctstate ESTABLISHED,RELATED -j RETURN";
+        let v4 = iptables_script(&rules, "wt0", false);
+        assert_eq!(
+            lines_from(&v4, "-A TNB_INPUT ! -i wt0 -j RETURN")[1..],
+            [
+                established,
+                "-A TNB_INPUT -s 100.64.0.1,100.64.0.2 -p tcp --dport 1000:2000 -j DROP",
+                "-A TNB_INPUT -s 100.64.0.1,100.64.0.2 -p tcp --dport 80 -j RETURN",
+                "-A TNB_INPUT -j DROP",
+                "COMMIT",
+            ]
+        );
+        let v6 = iptables_script(&rules, "wt0", true);
+        assert_eq!(
+            lines_from(&v6, "-A TNB_INPUT ! -i wt0 -j RETURN")[1..],
+            [
+                established,
+                "-A TNB_INPUT -s fd00::1 -p ipv6-icmp -j RETURN",
+                "-A TNB_INPUT -j DROP",
+                "COMMIT",
+            ]
+        );
     }
 
     #[test]
