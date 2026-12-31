@@ -149,7 +149,9 @@ impl Integration {
         // when there is none (`pcfg.PresharedKey` is only set when
         // `m.preSharedKey != nil`).
         let psk = self.account.unwrap_or([0u8; 32]);
-        self.manager.add_peer(wg_key, rp_pub.clone(), psk, endpoint);
+        let address = wireguard_ip.parse().ok();
+        self.manager
+            .add_peer(wg_key, rp_pub.clone(), psk, endpoint, address);
         self.peers.insert(
             wg_key,
             Peer {
