@@ -146,6 +146,7 @@ Exit nodes are mutually exclusive, exactly as in the official client.
 | `NB_SETUP_KEY` | Setup key, if `--setup-key` is not given. |
 | `NB_SOCKS5_LISTENER_PORT` | Start a SOCKS5 proxy on that port (official variable). |
 | `TNB_PORT_FORWARD` | `local:remote_host:remote_port`, loopback-only local port forwarding on `up`. |
+| `TNB_REQUIRE_FIREWALL` | `1` brings no tunnel up when the access rules of the network can not be applied. |
 | `TNB_STATE_BEAT` | `1` writes the state file every five seconds, with a number that grows (`beat`). Keep the file in memory then, not on flash. |
 | `TNB_DEBUG_<CATEGORY>` | Per-area debug logs, e.g. `TNB_DEBUG_ICE=1`. |
 

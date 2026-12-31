@@ -373,6 +373,7 @@ fn options(c: &Cli) -> client::Options {
         disable_client_routes: c.has("disable-client-routes"),
         disable_server_routes: c.has("disable-server-routes"),
         block_inbound: c.has("block-inbound"),
+        require_firewall: std::env::var("TNB_REQUIRE_FIREWALL").is_ok_and(|v| v == "1"),
         block_lan_access: c.has("block-lan-access"),
         lazy_connection: c.has("enable-lazy-connection"),
         allow_server_ssh: c.has("allow-server-ssh"),
@@ -469,6 +470,10 @@ fn cmd_up(c: &Cli) {
         .or_else(|| std::env::var("NB_HOSTNAME").ok())
         .unwrap_or_else(|| "thinnetbird".to_string());
     let opts = options(c);
+    if opts.require_firewall && opts.disable_firewall {
+        eprintln!("Error: TNB_REQUIRE_FIREWALL and --disable-firewall exclude each other");
+        std::process::exit(1);
+    }
     // Default: no limit.  See the note where `run_for` is built. This is a
     // test hook of ThinNetBird, not a flag of the official client, so it is
     // read from the environment.
