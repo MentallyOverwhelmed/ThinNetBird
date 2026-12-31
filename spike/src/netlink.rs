@@ -985,30 +985,34 @@ pub fn detect_layout(
         if set_peers(layout, ifname, std::slice::from_ref(&probe)).is_err() {
             continue;
         }
-        let peers = match device_peers(layout, ifname) {
-            Ok(p) => p,
-            Err(_) => continue,
-        };
-        let found = peers.iter().any(|attrs| {
-            let has_key = attrs
-                .iter()
-                .any(|(t, v)| *t == layout.peer_public_key && v.len() == 32 && v == &probe_key);
-            let has_endpoint = attrs
-                .iter()
-                .any(|(t, v)| *t == layout.peer_endpoint && v.len() >= 16);
-            let has_keepalive = attrs
-                .iter()
-                .any(|(t, v)| *t == layout.peer_keepalive && v.len() == 2);
-            let has_allowed = attrs
-                .iter()
-                .any(|(t, v)| *t == layout.peer_allowed_ip && !v.is_empty());
-            has_key && has_endpoint && has_keepalive && has_allowed
+        let peers = device_peers(layout, ifname);
+        let found = peers.as_ref().is_ok_and(|peers| {
+            peers.iter().any(|attrs| {
+                let has_key = attrs.iter().any(|(t, v)| {
+                    *t == layout.peer_public_key && v.len() == 32 && v == &probe_key
+                });
+                let has_endpoint = attrs
+                    .iter()
+                    .any(|(t, v)| *t == layout.peer_endpoint && v.len() >= 16);
+                let has_keepalive = attrs
+                    .iter()
+                    .any(|(t, v)| *t == layout.peer_keepalive && v.len() == 2);
+                let has_allowed = attrs
+                    .iter()
+                    .any(|(t, v)| *t == layout.peer_allowed_ip && !v.is_empty());
+                has_key && has_endpoint && has_keepalive && has_allowed
+            })
         });
+        if remove_peer(layout, ifname, &probe_key).is_err() {
+            // A layout without the flags attribute cannot remove a peer:
+            // recreating the device drops the probe peer.
+            delete_interface(ifname)?;
+            create_interface(ifname)?;
+            set_device(layout, ifname, priv_key, listen_port)?;
+        }
         if !found {
             continue;
         }
-        // The probe peer is not needed anymore.
-        let _ = remove_peer(layout, ifname, &probe_key);
         return Ok(layout);
     }
     Err(io::Error::new(
