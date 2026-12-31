@@ -10,7 +10,7 @@
 //! stream ids grow and the server may keep a stream open
 //! (Sync is server-streaming).
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::io::{self, Read, Write};
 
 use crate::hpack::{Decoder, Header, MAX_HEADER_LIST};
@@ -88,6 +88,8 @@ pub struct H2Conn<S: Read + Write> {
     /// In-progress gRPC message buffer, one per stream: streams of a
     /// connection are multiplexed and their data must not be mixed.
     msgbuf: HashMap<u32, Vec<u8>>,
+    /// Streams that received END_STREAM.
+    ended: HashSet<u32>,
     /// How many times bytes arrived.
     arrivals: u64,
     /// The flags, the stream and the start of a header block that goes on in
@@ -107,6 +109,7 @@ impl<S: Read + Write> H2Conn<S> {
             next_stream_id: 1,
             inbuf: Vec::new(),
             msgbuf: HashMap::new(),
+            ended: HashSet::new(),
             arrivals: 0,
             headers: None,
         }
@@ -164,13 +167,7 @@ impl<S: Read + Write> H2Conn<S> {
         framed.push(0); // no compression
         framed.extend_from_slice(&(message.len() as u32).to_be_bytes());
         framed.extend_from_slice(message);
-        write_frame(
-            &mut self.stream,
-            FRAME_DATA,
-            FLAG_END_STREAM,
-            stream_id,
-            &framed,
-        )?;
+        write_data_frames(&mut self.stream, stream_id, true, &framed)?;
         self.stream.flush()?;
 
         self.read_until_end(stream_id)
@@ -216,13 +213,7 @@ impl<S: Read + Write> H2Conn<S> {
             framed.push(0);
             framed.extend_from_slice(&(message.len() as u32).to_be_bytes());
             framed.extend_from_slice(message);
-            write_frame(
-                &mut self.stream,
-                FRAME_DATA,
-                FLAG_END_STREAM,
-                stream_id,
-                &framed,
-            )?;
+            write_data_frames(&mut self.stream, stream_id, true, &framed)?;
         }
         self.stream.flush()?;
         Ok(stream_id)
@@ -308,7 +299,7 @@ impl<S: Read + Write> H2Conn<S> {
         framed.push(0);
         framed.extend_from_slice(&(message.len() as u32).to_be_bytes());
         framed.extend_from_slice(message);
-        write_frame(&mut self.stream, FRAME_DATA, 0, stream_id, &framed)?;
+        write_data_frames(&mut self.stream, stream_id, false, &framed)?;
         self.stream.flush()?;
         Ok(())
     }
@@ -319,13 +310,35 @@ impl<S: Read + Write> H2Conn<S> {
     /// gets a PING, and a read timeout is only an error when nothing comes
     /// back. The connection needs a read timeout for that.
     pub fn recv_message_alive(&mut self, stream_id: u32) -> Result<Option<Vec<u8>>, H2Error> {
+        self.recv_message_alive_until(stream_id, || false)
+    }
+
+    /// Like `recv_message_alive`, but checks `stopped` between reads and
+    /// returns `Interrupted` when it is true.
+    pub fn recv_message_alive_until<F: FnMut() -> bool>(
+        &mut self,
+        stream_id: u32,
+        mut stopped: F,
+    ) -> Result<Option<Vec<u8>>, H2Error> {
         let mut quiet = 0;
         loop {
+            if stopped() {
+                return Err(H2Error::Io(io::Error::new(
+                    io::ErrorKind::Interrupted,
+                    "stopped",
+                )));
+            }
             let arrivals = self.arrivals;
             let error = match self.recv_message(stream_id) {
                 Err(H2Error::Io(e)) if e.kind() == io::ErrorKind::TimedOut => e,
                 other => return other,
             };
+            if stopped() {
+                return Err(H2Error::Io(io::Error::new(
+                    io::ErrorKind::Interrupted,
+                    "stopped",
+                )));
+            }
             if self.arrivals != arrivals {
                 quiet = 0;
             }
@@ -354,9 +367,16 @@ impl<S: Read + Write> H2Conn<S> {
                     if buf.len() >= 5 + len {
                         let msg: Vec<u8> = buf[5..5 + len].to_vec();
                         buf.drain(..5 + len);
+                        if buf.is_empty() {
+                            self.msgbuf.remove(&stream_id);
+                        }
                         return Ok(Some(msg));
                     }
                 }
+            }
+            if self.ended.remove(&stream_id) {
+                self.msgbuf.remove(&stream_id);
+                return Ok(None);
             }
             let (ty, flags, id, payload) = self.read_frame()?;
             match ty {
@@ -366,29 +386,36 @@ impl<S: Read + Write> H2Conn<S> {
                     if id >= self.next_stream_id {
                         return Err(H2Error::Protocol("data of an unknown stream".into()));
                     }
+                    let end = flags & FLAG_END_STREAM != 0;
                     self.msgbuf.entry(id).or_default().extend_from_slice(data);
                     // One message and the start of the next one.
                     let kept: usize = self.msgbuf.values().map(Vec::len).sum();
                     if kept > MAX_MESSAGE + 5 + MAX_FRAME {
                         return Err(H2Error::Protocol("too much data at once".into()));
                     }
-                    self.ack_data(id, payload.len(), flags & FLAG_END_STREAM != 0)?;
-                    if flags & FLAG_END_STREAM != 0 {
-                        // A closed stream must not keep its buffer: nothing reads
-                        // it again and this map has no other cleanup.
-                        self.msgbuf.remove(&id);
-                        return Ok(None);
+                    self.ack_data(id, payload.len(), end)?;
+                    if end {
+                        if id == stream_id {
+                            self.ended.insert(id);
+                        } else {
+                            self.msgbuf.remove(&id);
+                        }
                     }
                 }
                 FRAME_HEADERS => {
                     // Trailers: if grpc-status != 0 arrives, there is an error.
-                    for (n, v) in self.read_headers(flags, &payload)? {
-                        if n.eq_ignore_ascii_case("grpc-status") && v != "0" {
-                            return Err(H2Error::Protocol(format!("grpc-status {}", v)));
+                    let headers = self.read_headers(flags, &payload)?;
+                    if id == stream_id {
+                        for (n, v) in headers {
+                            if n.eq_ignore_ascii_case("grpc-status") && v != "0" {
+                                return Err(H2Error::Protocol(format!("grpc-status {}", v)));
+                            }
                         }
-                    }
-                    if flags & FLAG_END_STREAM != 0 {
-                        return Ok(None);
+                        if flags & FLAG_END_STREAM != 0 {
+                            self.ended.insert(id);
+                        }
+                    } else if flags & FLAG_END_STREAM != 0 {
+                        self.msgbuf.remove(&id);
                     }
                 }
                 FRAME_SETTINGS => {
@@ -407,7 +434,10 @@ impl<S: Read + Write> H2Conn<S> {
                     return Err(H2Error::Protocol("GOAWAY from the server".into()));
                 }
                 FRAME_RST_STREAM => {
-                    return Err(H2Error::Protocol("RST_STREAM".into()));
+                    if id == stream_id || id == 0 {
+                        return Err(H2Error::Protocol("RST_STREAM".into()));
+                    }
+                    self.msgbuf.remove(&id);
                 }
                 _ => {}
             }
@@ -700,6 +730,26 @@ pub fn first_message(body: &[u8]) -> Option<&[u8]> {
     body[5..].get(..len)
 }
 
+/// Writes a gRPC payload in DATA frames no larger than `MAX_FRAME`.
+fn write_data_frames<S: Write>(
+    stream: &mut S,
+    stream_id: u32,
+    end_stream: bool,
+    payload: &[u8],
+) -> io::Result<()> {
+    let mut offset = 0;
+    loop {
+        let end = offset + MAX_FRAME >= payload.len();
+        let chunk = &payload[offset..payload.len().min(offset + MAX_FRAME)];
+        let flags = if end_stream && end { FLAG_END_STREAM } else { 0 };
+        write_frame(stream, FRAME_DATA, flags, stream_id, chunk)?;
+        if end {
+            return Ok(());
+        }
+        offset += chunk.len();
+    }
+}
+
 /// TLS + HTTP/2 connection to the management server.
 pub type MgmtConn = H2Conn<crate::tls::TlsStream>;
 
@@ -879,6 +929,65 @@ mod tests {
             }
             Ok(())
         }
+    }
+
+    #[test]
+    fn a_message_in_the_final_data_frame_is_not_lost() {
+        let payload = [0u8, 0, 0, 0, 3, b'a', b'b', b'c'];
+        let mut conn = server(&[(FRAME_DATA, FLAG_END_STREAM, &payload)]);
+        conn.next_stream_id = 3;
+        assert_eq!(conn.recv_message(1).unwrap(), Some(b"abc".to_vec()));
+        assert_eq!(conn.recv_message(1).unwrap(), None);
+    }
+
+    #[test]
+    fn data_of_another_stream_does_not_end_the_call() {
+        let mut out = Vec::new();
+        write_frame(&mut out, FRAME_DATA, FLAG_END_STREAM, 1, &[]).unwrap();
+        write_frame(&mut out, FRAME_DATA, FLAG_END_STREAM, 3, &[0, 0, 0, 0, 1, b'x']).unwrap();
+        let mut conn = H2Conn::new(Wire(io::Cursor::new(out)));
+        conn.next_stream_id = 5;
+        assert_eq!(conn.recv_message(3).unwrap(), Some(b"x".to_vec()));
+        assert_eq!(conn.recv_message(3).unwrap(), None);
+    }
+
+    #[test]
+    fn a_stopped_reader_gives_up_while_quiet() {
+        let mut conn = H2Conn::new(Quiet {
+            answers: 0,
+            pings: 0,
+            reply: Vec::new(),
+        });
+        assert!(matches!(
+            conn.recv_message_alive_until(1, || true),
+            Err(H2Error::Io(e)) if e.kind() == io::ErrorKind::Interrupted
+        ));
+    }
+
+    #[test]
+    fn a_big_message_is_split_into_frames() {
+        let mut out = Vec::new();
+        write_data_frames(&mut out, 1, true, &vec![0u8; MAX_FRAME + 10]).unwrap();
+        let mut offset = 0;
+        let mut frames = 0;
+        while offset < out.len() {
+            let len = u32::from_be_bytes([
+                0,
+                out[offset],
+                out[offset + 1],
+                out[offset + 2],
+            ]) as usize;
+            assert!(len <= MAX_FRAME);
+            let flags = out[offset + 4];
+            frames += 1;
+            offset += 9 + len;
+            if offset < out.len() {
+                assert_eq!(flags & FLAG_END_STREAM, 0);
+            } else {
+                assert_ne!(flags & FLAG_END_STREAM, 0);
+            }
+        }
+        assert_eq!(frames, 2);
     }
 
     /// A quiet server is kept as long as it answers the PINGs.
