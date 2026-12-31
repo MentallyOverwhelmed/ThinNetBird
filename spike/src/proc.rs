@@ -350,6 +350,9 @@ fn finish(
     let mut data = [Vec::new(), Vec::new()];
     let mut buf = [0u8; 4096];
     while fds.iter().any(|fd| fd.is_some()) {
+        if Instant::now() >= deadline {
+            break;
+        }
         let mut polls = fds.map(|fd| libc::pollfd {
             fd: fd.unwrap_or(-1),
             events: libc::POLLIN,
@@ -481,5 +484,13 @@ mod tests {
         let out = shell("exec sleep 30", Duration::from_millis(100));
         assert_eq!(out.status.code, -1);
         assert!(start.elapsed() < Duration::from_secs(10));
+    }
+
+    #[test]
+    fn a_program_that_never_stops_writing_is_killed() {
+        let start = Instant::now();
+        let out = shell("exec yes x", Duration::from_millis(100));
+        assert_eq!(out.status.code, -1);
+        assert!(start.elapsed() < Duration::from_secs(5));
     }
 }
