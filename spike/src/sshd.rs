@@ -889,23 +889,32 @@ fn http_get(url: &str) -> Result<String, String> {
     for _ in 0..4 {
         let (body, location) = http_get_once(&current)?;
         if let Some(loc) = location {
-            current = if loc.starts_with("http://") || loc.starts_with("https://") {
-                loc
-            } else if loc.starts_with('/') {
-                let scheme_end = current.find("://").ok_or("bad redirect base")? + 3;
-                let host_end = current[scheme_end..]
-                    .find('/')
-                    .map(|i| scheme_end + i)
-                    .unwrap_or(current.len());
-                format!("{}{}", &current[..host_end], loc)
-            } else {
-                return Err("unsupported redirect".into());
-            };
+            current = redirect_target(&current, &loc)?;
             continue;
         }
         return Ok(body);
     }
     Err("too many redirects".into())
+}
+
+/// The URL of a redirect.
+///
+/// The answer holds the keys that decide who may log in, so a redirect does
+/// not lead from https to http.
+fn redirect_target(current: &str, location: &str) -> Result<String, String> {
+    if location.starts_with('/') {
+        let scheme_end = current.find("://").ok_or("bad redirect base")? + 3;
+        let host_end = current[scheme_end..]
+            .find('/')
+            .map(|i| scheme_end + i)
+            .unwrap_or(current.len());
+        return Ok(format!("{}{}", &current[..host_end], location));
+    }
+    let plain = location.starts_with("http://") && current.starts_with("http://");
+    if plain || location.starts_with("https://") {
+        return Ok(location.to_string());
+    }
+    Err("unsupported redirect".into())
 }
 
 fn http_get_once(url: &str) -> Result<(String, Option<String>), String> {
@@ -1290,6 +1299,15 @@ impl<'a> JsonParser<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_redirect_does_not_leave_https() {
+        let from = "https://issuer.example/keys";
+        assert_eq!(redirect_target(from, "/v2").unwrap(), "https://issuer.example/v2");
+        assert_eq!(redirect_target(from, "https://b.example/").unwrap(), "https://b.example/");
+        assert!(redirect_target(from, "http://b.example/").is_err());
+        assert!(redirect_target("http://a.example/", "http://b.example/").is_ok());
+    }
 
     fn test_cfg() -> AuthFile {
         AuthFile {
