@@ -1403,75 +1403,6 @@ pub fn up(
     let mgmt_host = host.to_string();
     let mgmt_control = control.clone();
     let mgmt_stop = stop.clone();
-    let mgmt_joined = crate::thread::spawn_named_tracked("tnb-mgmt", move || {
-        let mut mgmt = Some(mgmt);
-        let mut stream = Some(sync_stream);
-        let mut failures: u32 = 0;
-        loop {
-            let resp = match (mgmt.as_mut(), stream) {
-                (Some(m), Some(id)) => match m.sync_next(id) {
-                    Ok(Some(resp)) => {
-                        failures = 0;
-                        resp
-                    }
-                    Ok(None) => {
-                        eprintln!("the stream of the management server was closed by the server");
-                        mgmt_control.mgmt_up(false);
-                        mgmt = None;
-                        stream = None;
-                        continue;
-                    }
-                    Err(e) => {
-                        eprintln!("the stream of the management server ended: {}", e);
-                        mgmt_control.mgmt_up(false);
-                        mgmt = None;
-                        stream = None;
-                        continue;
-                    }
-                },
-                _ => {
-                    let wait = stream_reconnect_delay(failures);
-                    failures = failures.saturating_add(1);
-                    eprintln!(
-                        "reconnecting the management stream in {} ms",
-                        wait.as_millis()
-                    );
-                    mgmt_stop.sleep(wait);
-                    if mgmt_stop.tripped() {
-                        return;
-                    }
-                    match MgmtClient::connect(&mgmt_host, thread_key.clone()).and_then(|mut m| {
-                        let (first, id) = m.sync_stream(&meta)?;
-                        Ok((m, first, id))
-                    }) {
-                        Ok((m, first, id)) => {
-                            eprintln!("the management stream is back");
-                            failures = 0;
-                            mgmt_control.mgmt_up(true);
-                            mgmt = Some(m);
-                            stream = Some(id);
-                            first
-                        }
-                        Err(e) => {
-                            eprintln!("  the management stream could not be reopened: {}", e);
-                            continue;
-                        }
-                    }
-                }
-            };
-            if crate::debug::on("SYNC") {
-                let n = resp
-                    .network_map
-                    .as_ref()
-                    .map(|m| m.remote_peers.len())
-                    .unwrap_or(0);
-                eprintln!("the map of the network was updated: {} peers", n);
-            }
-            if sync_tx.send(resp).is_err() {
-                break;
-            }
-        }
-    });
 
     let peers: Vec<PeerInfo> = nm
         .remote_peers
@@ -1886,6 +1817,87 @@ pub fn up(
     if let Some(resolver) = &resolver {
         resolver.set_observer(domain_tx);
     }
+
+    // The management reader starts only after all fallible setup, so a failed
+    // start does not leave a reader behind.
+    let mgmt_joined = crate::thread::spawn_named_tracked("tnb-mgmt", move || {
+        let mut mgmt = Some(mgmt);
+        let mut stream = Some(sync_stream);
+        let mut failures: u32 = 0;
+        loop {
+            if mgmt_stop.tripped() {
+                return;
+            }
+            let resp = match (mgmt.as_mut(), stream) {
+                (Some(m), Some(id)) => match m.sync_next(id, &mgmt_stop) {
+                    Ok(Some(resp)) => {
+                        failures = 0;
+                        resp
+                    }
+                    Ok(None) => {
+                        if mgmt_stop.tripped() {
+                            return;
+                        }
+                        eprintln!("the stream of the management server was closed by the server");
+                        mgmt_control.mgmt_up(false);
+                        mgmt = None;
+                        stream = None;
+                        continue;
+                    }
+                    Err(e) => {
+                        if mgmt_stop.tripped() {
+                            return;
+                        }
+                        eprintln!("the stream of the management server ended: {}", e);
+                        mgmt_control.mgmt_up(false);
+                        mgmt = None;
+                        stream = None;
+                        continue;
+                    }
+                },
+                _ => {
+                    let wait = stream_reconnect_delay(failures);
+                    failures = failures.saturating_add(1);
+                    eprintln!(
+                        "reconnecting the management stream in {} ms",
+                        wait.as_millis()
+                    );
+                    mgmt_stop.sleep(wait);
+                    if mgmt_stop.tripped() {
+                        return;
+                    }
+                    match MgmtClient::connect(&mgmt_host, thread_key.clone()).and_then(|mut m| {
+                        let (first, id) = m.sync_stream(&meta)?;
+                        Ok((m, first, id))
+                    }) {
+                        Ok((m, first, id)) => {
+                            eprintln!("the management stream is back");
+                            failures = 0;
+                            mgmt_control.mgmt_up(true);
+                            mgmt = Some(m);
+                            stream = Some(id);
+                            first
+                        }
+                        Err(e) => {
+                            eprintln!("  the management stream could not be reopened: {}", e);
+                            continue;
+                        }
+                    }
+                }
+            };
+            if crate::debug::on("SYNC") {
+                let n = resp
+                    .network_map
+                    .as_ref()
+                    .map(|m| m.remote_peers.len())
+                    .unwrap_or(0);
+                eprintln!("the map of the network was updated: {} peers", n);
+            }
+            if sync_tx.send(resp).is_err() {
+                break;
+            }
+        }
+    });
 
     // From here on the client itself trips the flag when it goes away.
     stop_on_error.disarm();
