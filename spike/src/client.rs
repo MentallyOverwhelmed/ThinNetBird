@@ -9,7 +9,7 @@ use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use crate::conn::{IceEvent, IceRunner};
@@ -423,7 +423,7 @@ pub struct Client {
     pub dns_servers: Vec<String>,
     pub relay_urls: Vec<String>,
     /// The token that authenticates this peer with the relay server.
-    pub relay_token: Vec<u8>,
+    pub relay_token: RelayToken,
     /// The handle of the relay server, when it is connected.
     pub relay: Option<crate::relay::Handle>,
     /// The events that come from the relay server.
@@ -1332,18 +1332,8 @@ pub fn up(
         .collect();
     let relay_cfg = netbird_config.relay.clone().unwrap_or_default();
     let relay_urls: Vec<String> = relay_cfg.urls.clone();
-    // The token authenticates the peer with the relay server: the payload
-    // is the expiration timestamp and the signature the management server
-    // computed with the secret both share.
-    let relay_token: Vec<u8> = if relay_cfg.token_signature.is_empty() {
-        Vec::new()
-    } else {
-        let sig = crate::mgmt::base64_decode(&relay_cfg.token_signature).unwrap_or_default();
-        let mut algo = vec![1u8]; // HMAC-SHA256
-        algo.extend_from_slice(&sig);
-        algo.extend_from_slice(relay_cfg.token_payload.as_bytes());
-        algo
-    };
+    let relay_token = RelayToken::default();
+    relay_token.update(&relay_cfg);
 
     let (sync, sync_stream) = mgmt.sync_stream()?;
     let nm = sync.network_map.clone().unwrap_or_default();
@@ -1944,6 +1934,39 @@ pub fn up(
     Ok((client, vec![mgmt_joined]))
 }
 
+/// The token that authenticates the peer with the relay server.
+///
+/// The management server sends a new one before the old one expires, so the
+/// client and the reader thread of the relay share it: a connection that is
+/// reopened uses the last one that came.
+#[derive(Clone, Default)]
+pub struct RelayToken(Arc<Mutex<Vec<u8>>>);
+
+impl RelayToken {
+    /// Takes the token of a configuration of the management server. One
+    /// without a token leaves the current one in place.
+    ///
+    /// The payload is the expiration timestamp and the signature the
+    /// management server computed with the secret both servers share.
+    fn update(&self, cfg: &pb::RelayConfig) {
+        let sig = match crate::mgmt::base64_decode(&cfg.token_signature) {
+            Some(sig) if !sig.is_empty() => sig,
+            _ => return,
+        };
+        let mut token = vec![1u8]; // HMAC-SHA256
+        token.extend_from_slice(&sig);
+        token.extend_from_slice(cfg.token_payload.as_bytes());
+        if let Ok(mut current) = self.0.lock() {
+            *current = token;
+        }
+    }
+
+    /// The token to authenticate with, empty when the network has none.
+    fn current(&self) -> Vec<u8> {
+        self.0.lock().map(|t| t.clone()).unwrap_or_default()
+    }
+}
+
 /// Opens the connection with the relay server.
 ///
 /// The connection is owned by the reader thread: the client sends the
@@ -1951,7 +1974,7 @@ pub fn up(
 /// two threads at the same time.
 fn connect_relay_to(
     urls: &[String],
-    token: &[u8],
+    token: &RelayToken,
     key: &crate::nacl::PeerKey,
     control: Arc<ControlPlane>,
     stop: Arc<crate::thread::Stop>,
@@ -1960,7 +1983,7 @@ fn connect_relay_to(
         Some(u) => u.clone(),
         None => return Err("the network has no relay server".into()),
     };
-    if token.is_empty() {
+    if token.current().is_empty() {
         return Err("the network has no relay token".into());
     }
     // The address of the relay can be overridden, to test the client
@@ -1971,7 +1994,7 @@ fn connect_relay_to(
     };
     // A relay that does not answer is not an error of the start: the reader
     // thread keeps trying, as the relay manager of the official client does.
-    let relay = match crate::relay::Relay::connect(&url, key, token) {
+    let relay = match crate::relay::Relay::connect(&url, key, &token.current()) {
         Ok(relay) => {
             eprintln!("  relay connected: {} ({})", url, relay.instance_url);
             Some(relay)
@@ -1984,7 +2007,7 @@ fn connect_relay_to(
     let (tx, rx) = mpsc::channel::<Vec<u8>>();
     // The reader thread owns the connection and writes the messages that
     // the client sends through the channel.
-    let events = spawn_relay_reader(url, key.clone(), token.to_vec(), control, stop, relay, rx);
+    let events = spawn_relay_reader(url, key.clone(), token.clone(), control, stop, relay, rx);
     Ok((crate::relay::Handle { tx }, events))
 }
 
@@ -2043,7 +2066,7 @@ pub enum RelayEvent {
 pub fn spawn_relay_reader(
     url: String,
     key: crate::nacl::PeerKey,
-    token: Vec<u8>,
+    token: RelayToken,
     control: Arc<ControlPlane>,
     stop: Arc<crate::thread::Stop>,
     relay: Option<crate::relay::Relay>,
@@ -2069,7 +2092,7 @@ pub fn spawn_relay_reader(
                     if stop.tripped() {
                         return;
                     }
-                    let opened = crate::relay::Relay::connect(&url, &key, &token);
+                    let opened = crate::relay::Relay::connect(&url, &key, &token.current());
                     // What the client queued meanwhile is of no use to the new
                     // connection, and would pile up while the relay is away.
                     if !discard_queued(&outgoing) {
@@ -3549,6 +3572,11 @@ impl Client {
     /// tunnel, their addresses go through it, and the ones that go are
     /// removed.
     pub fn apply_map_update(&mut self, resp: pb::SyncResponse) {
+        // The server renews the token of the relay with an update that brings
+        // the configuration alone, without a map (`handleRelayUpdate`).
+        if let Some(relay) = resp.netbird_config.as_ref().and_then(|c| c.relay.as_ref()) {
+            self.relay_token.update(relay);
+        }
         let nm = match resp.network_map {
             Some(nm) => nm,
             None => return,
@@ -4507,7 +4535,7 @@ impl Client {
         if self.relay_urls.is_empty() {
             return Err("no relay server in the network".into());
         }
-        if self.relay_token.is_empty() {
+        if self.relay_token.current().is_empty() {
             return Err("no relay token in the network".into());
         }
         let control = self.control.clone();
@@ -5284,7 +5312,7 @@ mod tests {
         let events = spawn_relay_reader(
             "rel://127.0.0.1:1".to_string(),
             crate::nacl::PeerKey::generate(),
-            vec![0],
+            RelayToken::default(),
             control.clone(),
             stop,
             None,
@@ -5292,6 +5320,26 @@ mod tests {
         );
         assert!(events.recv_timeout(Duration::from_secs(5)).is_err());
         assert!(!control.relay_is_up());
+    }
+
+    /// A new token reaches every holder, and a configuration without one
+    /// keeps the last.
+    #[test]
+    fn the_relay_token_is_renewed() {
+        let config = |payload: &str, signature: &str| pb::RelayConfig {
+            token_payload: payload.to_string(),
+            token_signature: signature.to_string(),
+            ..Default::default()
+        };
+        let token = RelayToken::default();
+        let of_the_reader = token.clone();
+        assert!(token.current().is_empty());
+        token.update(&config("100", "AQI="));
+        assert_eq!(of_the_reader.current(), [&[1u8, 1, 2][..], b"100"].concat());
+        token.update(&config("200", "AwQ="));
+        assert_eq!(of_the_reader.current(), [&[1u8, 3, 4][..], b"200"].concat());
+        token.update(&config("", ""));
+        assert_eq!(of_the_reader.current(), [&[1u8, 3, 4][..], b"200"].concat());
     }
 
     #[test]
