@@ -199,11 +199,24 @@ publishing a release — use:
 
 ```bash
 ./scripts/run-workflow.sh
-./scripts/run-workflow.sh release v0.48.0
+./scripts/run-workflow.sh nightly
+./scripts/run-workflow.sh release v0.49.0
 ```
 
 GitHub Actions only runs its copy of the workflow manually; pushes do not
 spend Actions minutes.
+
+## Branches and releases
+
+`main` is the nightly/integration branch: features, fixes and PRs land there,
+and snapshots are published as prereleases tagged `vX.Y.Z-nightly.YYYYMMDD`
+(never marked Latest). `stable` only receives promoted commits; normal
+releases are tagged `vX.Y.Z` there and marked Latest. Hotfixes start on
+`stable` and are merged back into `main`.
+
+`nightly` takes the version from `spike/Cargo.toml` plus the UTC date, builds
+and tests the matrix, tags the commit and publishes the prerelease. Any tag
+containing `-nightly.` is published with `--prerelease` by `release` too.
 
 ## Troubleshooting
 

@@ -85,4 +85,10 @@ jobs:
       - name: Publish
         env:
           GH_TOKEN: ${{ github.token }}
-        run: gh release create "$GITHUB_REF_NAME" --title "ThinNetBird $GITHUB_REF_NAME" --notes "Automated release." release/*.tar.gz
+        run: |
+          prerelease=
+          case "$GITHUB_REF_NAME" in
+            *-nightly.*) prerelease=--prerelease ;;
+          esac
+          gh release create "$GITHUB_REF_NAME" --title "ThinNetBird $GITHUB_REF_NAME" \
+            --notes "Automated release." $prerelease release/*.tar.gz
