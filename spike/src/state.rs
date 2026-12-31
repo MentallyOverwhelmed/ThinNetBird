@@ -324,10 +324,7 @@ impl State {
 
     /// Writes the state to a file, creating the directory if needed.
     pub fn save(&self, path: &Path) -> std::io::Result<()> {
-        if let Some(dir) = path.parent() {
-            private_dir(dir)?;
-        }
-        std::fs::write(path, self.serialize())
+        replace_file(path, &self.serialize(), false, false)
     }
 
     /// Removes the state file.
@@ -412,26 +409,109 @@ fn private_dir(dir: &Path) -> std::io::Result<()> {
     std::fs::create_dir_all(dir)
 }
 
-/// Writes the private key of the peer, with the permissions of a secret.
-pub fn save_key(state_path: &Path, key: &str) -> std::io::Result<()> {
-    let path = key_path(state_path);
-    if let Some(dir) = path.parent() {
-        private_dir(dir)?;
+/// The file that a new text is written to before it takes the place of the old.
+fn temp_path(path: &Path) -> PathBuf {
+    let mut name = path.as_os_str().to_owned();
+    name.push(".tmp");
+    PathBuf::from(name)
+}
+
+/// Replaces the text of a file in one step.
+///
+/// The text goes to a temporary file that is renamed over the old one, so a
+/// reader or a power loss finds the old text or the new one, never a part of
+/// it. A file that has the text already is not written again. With `sync` the
+/// call waits until the text is on the disk; a `secret` is for its owner only.
+fn replace_file(path: &Path, text: &str, secret: bool, sync: bool) -> std::io::Result<()> {
+    // The rename has to replace the file, not a link that points to it.
+    let path = match std::fs::read_link(path) {
+        Ok(target) => path.parent().unwrap_or(Path::new("")).join(target),
+        Err(_) => path.to_path_buf(),
+    };
+    let dir = match path.parent() {
+        Some(d) if !d.as_os_str().is_empty() => d,
+        _ => Path::new("."),
+    };
+    private_dir(dir)?;
+    if std::fs::read_to_string(&path).is_ok_and(|old| old == text) {
+        return if secret { restrict(&path) } else { Ok(()) };
     }
+    let temp = temp_path(&path);
+    let renamed =
+        write_file(&temp, text, secret, sync).and_then(|_| std::fs::rename(&temp, &path));
+    finish_replace(renamed, &path, text, secret, sync)?;
+    if sync {
+        // The rename itself is on the disk once the directory is, and some
+        // file systems can not sync a directory.
+        let _ = std::fs::File::open(dir).and_then(|d| d.sync_all());
+    }
+    Ok(())
+}
+
+/// Ends `replace_file` with the result of its rename.
+///
+/// A file that is a mount point of its own, as in a container, can not be
+/// replaced, and the directory around it may be read-only: such a file is
+/// written in place.
+fn finish_replace(
+    renamed: std::io::Result<()>,
+    path: &Path,
+    text: &str,
+    secret: bool,
+    sync: bool,
+) -> std::io::Result<()> {
+    use std::io::ErrorKind;
+    let result = match renamed {
+        Err(e)
+            if matches!(
+                e.kind(),
+                ErrorKind::ResourceBusy
+                    | ErrorKind::ReadOnlyFilesystem
+                    | ErrorKind::PermissionDenied
+            ) =>
+        {
+            write_file(path, text, secret, sync)
+        }
+        other => other,
+    };
+    let _ = std::fs::remove_file(temp_path(path));
+    result
+}
+
+/// Writes a text to a file, and with `sync` waits until it is on the disk.
+fn write_file(path: &Path, text: &str, secret: bool, sync: bool) -> std::io::Result<()> {
     let mut options = std::fs::OpenOptions::new();
     options.write(true).create(true).truncate(true);
     #[cfg(unix)]
-    {
+    if secret {
         use std::os::unix::fs::OpenOptionsExt;
         options.mode(0o600);
     }
-    let mut file = options.open(&path)?;
+    let mut file = options.open(path)?;
+    if secret {
+        restrict(path)?;
+    }
+    file.write_all(text.as_bytes())?;
+    if sync {
+        file.sync_all()?;
+    }
+    Ok(())
+}
+
+/// Writes the private key of the peer, with the permissions of a secret.
+pub fn save_key(state_path: &Path, key: &str) -> std::io::Result<()> {
+    replace_file(&key_path(state_path), key, true, true)
+}
+
+/// Gives a file the permissions of a secret, unless it has them already.
+fn restrict(path: &Path) -> std::io::Result<()> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        file.set_permissions(std::fs::Permissions::from_mode(0o600))?;
+        if std::fs::metadata(path)?.permissions().mode() & 0o777 != 0o600 {
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))?;
+        }
     }
-    file.write_all(key.as_bytes())?;
     Ok(())
 }
 
@@ -445,7 +525,9 @@ pub fn load_key(state_path: &Path) -> Option<String> {
 
 /// Removes the private key of the peer: the peer is no longer registered.
 pub fn remove_key(state_path: &Path) {
-    let _ = std::fs::remove_file(key_path(state_path));
+    let path = key_path(state_path);
+    let _ = std::fs::remove_file(temp_path(&path));
+    let _ = std::fs::remove_file(path);
 }
 
 /// Path of the record of what a run changed on the host.
@@ -568,11 +650,7 @@ impl HostState {
 
     /// Writes the record next to the state file.
     pub fn save(&self, state_path: &Path) -> std::io::Result<()> {
-        let path = host_path(state_path);
-        if let Some(dir) = path.parent() {
-            private_dir(dir)?;
-        }
-        std::fs::write(&path, self.serialize())
+        replace_file(&host_path(state_path), &self.serialize(), false, true)
     }
 
     /// Reads the record that a previous run left behind, when there is one.
@@ -679,6 +757,92 @@ mod tests {
         assert_eq!(std::fs::read_to_string(&key).unwrap(), "secret");
         assert_eq!(std::fs::metadata(&key).unwrap().permissions().mode() & 0o777, 0o600);
         assert_eq!(std::fs::metadata(&dir).unwrap().permissions().mode() & 0o777, 0o700);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_new_private_key_replaces_the_file_in_one_step() {
+        let dir = std::env::temp_dir().join(format!("tnb-key-swap-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let state_path = dir.join("state.conf");
+        save_key(&state_path, "old").unwrap();
+        // A file that is open keeps its content only when the key is renamed
+        // over it: a write in place would change what it reads.
+        let mut open = std::fs::File::open(key_path(&state_path)).unwrap();
+        save_key(&state_path, "new").unwrap();
+        let mut before = String::new();
+        open.read_to_string(&mut before).unwrap();
+        assert_eq!(before, "old");
+        assert_eq!(load_key(&state_path).as_deref(), Some("new"));
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_saved_private_key_is_not_written_again() {
+        let dir = std::env::temp_dir().join(format!("tnb-key-same-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let state_path = dir.join("state.conf");
+        save_key(&state_path, "secret").unwrap();
+        let key = key_path(&state_path);
+        let past = std::time::SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(1);
+        std::fs::File::options().write(true).open(&key).unwrap().set_modified(past).unwrap();
+        save_key(&state_path, "secret").unwrap();
+        assert_eq!(std::fs::metadata(&key).unwrap().modified().unwrap(), past);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A key that is mounted into a container refuses the rename.
+    #[test]
+    fn a_private_key_that_is_a_mount_point_is_written_in_place() {
+        let dir = std::env::temp_dir().join(format!("tnb-key-mount-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let state_path = dir.join("state.conf");
+        save_key(&state_path, "old").unwrap();
+        let key = key_path(&state_path);
+        std::fs::write(temp_path(&key), "new").unwrap();
+        let busy = Err(std::io::ErrorKind::ResourceBusy.into());
+        finish_replace(busy, &key, "new", true, true).unwrap();
+        assert_eq!(load_key(&state_path).as_deref(), Some("new"));
+        assert!(!temp_path(&key).exists());
+        // A full disk keeps the old key.
+        let full = Err(std::io::ErrorKind::StorageFull.into());
+        assert!(finish_replace(full, &key, "newer", true, true).is_err());
+        assert_eq!(load_key(&state_path).as_deref(), Some("new"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_state_that_did_not_change_is_not_written_again() {
+        let dir = std::env::temp_dir().join(format!("tnb-state-same-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let state_path = dir.join("state.conf");
+        let host_file = host_path(&state_path);
+        let past = std::time::SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(1);
+        State::default().save(&state_path).unwrap();
+        HostState::default().save(&state_path).unwrap();
+        for file in [&state_path, &host_file] {
+            std::fs::File::options().write(true).open(file).unwrap().set_modified(past).unwrap();
+        }
+        State::default().save(&state_path).unwrap();
+        HostState::default().save(&state_path).unwrap();
+        for file in [&state_path, &host_file] {
+            assert_eq!(std::fs::metadata(file).unwrap().modified().unwrap(), past);
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_linked_private_key_is_written_where_the_link_points() {
+        let dir = std::env::temp_dir().join(format!("tnb-key-link-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("flash")).unwrap();
+        let state_path = dir.join("state.conf");
+        std::os::unix::fs::symlink("flash/peer.key", key_path(&state_path)).unwrap();
+        save_key(&state_path, "secret").unwrap();
+        assert_eq!(std::fs::read_to_string(dir.join("flash/peer.key")).unwrap(), "secret");
+        assert!(std::fs::symlink_metadata(key_path(&state_path)).unwrap().is_symlink());
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
