@@ -454,8 +454,11 @@ fn nft_rule(r: &FirewallRule) -> String {
         ("tcp", "") => out.push_str("meta l4proto 6 "),
         ("udp", "") => out.push_str("meta l4proto 17 "),
         ("tcp" | "udp", port) => out.push_str(&format!("{} dport {} ", r.protocol, port)),
-        ("icmp", _) if family == "ip6" => out.push_str("meta l4proto 58 "),
-        ("icmp", _) => out.push_str("meta l4proto 1 "),
+        ("icmp", _) => match r.is_v6() {
+            Some(true) => out.push_str("meta l4proto 58 "),
+            Some(false) => out.push_str("meta l4proto 1 "),
+            None => out.push_str("meta l4proto { 1, 58 } "),
+        },
         _ => {}
     }
     out.push_str(if r.action == "drop" { "drop" } else { "accept" });
@@ -1414,6 +1417,18 @@ mod tests {
                 "COMMIT",
             ]
         );
+    }
+
+    #[test]
+    fn nft_icmp_without_an_address_family_matches_ipv4_and_ipv6() {
+        let mut ping = allow_all();
+        ping.protocol = "icmp".to_string();
+        ping.action = "drop".to_string();
+        assert_eq!(nft_rule(&ping), "meta l4proto { 1, 58 } drop");
+        ping.peers = vec!["100.64.0.1".to_string()];
+        assert_eq!(nft_rule(&ping), "ip saddr 100.64.0.1 meta l4proto 1 drop");
+        ping.peers = vec!["fd00::1".to_string()];
+        assert_eq!(nft_rule(&ping), "ip6 saddr fd00::1 meta l4proto 58 drop");
     }
 
     #[test]
