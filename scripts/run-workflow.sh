@@ -3,12 +3,14 @@
 #
 # It mirrors .github/workflows/build.yml:
 #   build    cross-compile the architecture matrix and run the x86_64 smoke test
+#   features check the optional parts of the client (scripts/check-features.sh)
 #   release  build everything, smoke test, package the artifacts and publish
 #   nightly  package the current commit as a prerelease (never Latest)
 #
 # Usage:
 #   scripts/run-workflow.sh                      # whole matrix + smoke test
 #   scripts/run-workflow.sh build [target...]    # selected targets + smoke test
+#   scripts/run-workflow.sh features             # optional parts, x86_64
 #   scripts/run-workflow.sh package <tag>        # package existing dist/ binaries
 #   scripts/run-workflow.sh release <tag> [notes-file]
 #   scripts/run-workflow.sh nightly [tag]        # default vX.Y.Z-nightly.YYYYMMDD
@@ -135,6 +137,7 @@ nightly() {
 case "${1:-build}" in
     -h|--help|help) usage ;;
     build) shift; build "$@" ;;
+    features) shift; "$ROOT/scripts/check-features.sh" "$@" ;;
     package) shift; package "$@" ;;
     release) shift; release "$@" ;;
     nightly) shift; nightly "$@" ;;

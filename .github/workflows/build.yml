@@ -56,6 +56,26 @@ jobs:
         if: matrix.target == 'x86_64-unknown-linux-musl'
         run: ./dist/x86_64-unknown-linux-musl/thinnetbird-custom selftest
 
+  features:
+    name: optional parts
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install toolchain
+        run: |
+          rustup toolchain install nightly --profile minimal --component rust-src
+          rustup +nightly target add x86_64-unknown-linux-musl
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq protobuf-compiler
+          mkdir -p /opt/zig
+          curl -sL https://ziglang.org/download/0.16.0/zig-x86_64-linux-0.16.0.tar.xz \
+            | tar xJ -C /opt/zig --strip-components=1
+          echo "/opt/zig" >> "$GITHUB_PATH"
+
+      - name: Check and test the features
+        run: ./scripts/check-features.sh
+
   release:
     name: release artifacts
     needs: matrix
