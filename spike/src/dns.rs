@@ -29,6 +29,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use crate::proc::{Command, Stdio};
+use crate::thread::Places;
 
 /// The port of the DNS.
 const DNS_PORT: u16 = 53;
@@ -81,9 +82,18 @@ pub struct Resolver {
     /// does (`client/internal/routemanager/dnsinterceptor`). It is `None` when
     /// no route of domains is served.
     observer: Mutex<Option<std::sync::mpsc::Sender<Resolution>>>,
+    /// The places for the queries that wait for a server.
+    queries: Places,
+    /// The places for the connections in TCP.
+    connections: Places,
     /// Whether the resolver has to stop.
     stop: Arc<AtomicBool>,
 }
+
+/// How many queries and how many connections are served at a time.
+const MAX_QUERIES: usize = 64;
+/// How many answers the forwarder remembers.
+const MAX_CACHED: usize = 1024;
 
 /// The name of a query and the addresses of its answer (A and AAAA), the
 /// payload the resolver reports for a route defined by domains.
@@ -205,6 +215,8 @@ impl Resolver {
         let (socket, tcp) = bind_both(local, port)?;
         socket.set_read_timeout(Some(Duration::from_millis(500)))?;
         let resolver = Arc::new(Resolver {
+            queries: Places::new(MAX_QUERIES),
+            connections: Places::new(MAX_QUERIES),
             socket,
             tcp,
             groups: Mutex::new(groups),
@@ -294,7 +306,7 @@ impl Resolver {
             // and the answer comes back to the one that asked.
             let upstreams = self.servers_for(&query);
             let worker = Arc::clone(&self);
-            crate::thread::spawn_named("tnb-dnsq", move || {
+            self.queries.spawn("tnb-dnsq", move || {
                 let any: SocketAddr = SocketAddr::from(([0, 0, 0, 0], 0));
                 if let Ok(socket) = UdpSocket::bind(any) {
                     if let Some(answer) = forward(&socket, &query, &upstreams, from, id) {
@@ -322,7 +334,7 @@ impl Resolver {
             match self.tcp.accept() {
                 Ok((stream, _)) => {
                     let worker = Arc::clone(&self);
-                    crate::thread::spawn_named("tnb-dnstcpq", move || worker.serve_tcp(stream));
+                    self.connections.spawn("tnb-dnstcpq", move || worker.serve_tcp(stream));
                 }
                 Err(ref e) if e.kind() == io::ErrorKind::WouldBlock => {
                     std::thread::sleep(Duration::from_millis(200));
@@ -563,6 +575,10 @@ pub struct Forwarder {
     /// The addresses that each set of a route holds, so the set is written whole
     /// and rebuilt after the table of the router is replaced.
     sets: Mutex<HashMap<String, Vec<IpAddr>>>,
+    /// The places for the queries that wait for a server.
+    queries: Places,
+    /// The places for the connections in TCP.
+    connections: Places,
     /// Whether the forwarder has to stop.
     stop: Arc<AtomicBool>,
 }
@@ -579,6 +595,8 @@ impl Forwarder {
         let (socket, tcp) = bind_both(local, forwarder_server_port())?;
         socket.set_read_timeout(Some(Duration::from_millis(500)))?;
         let forwarder = Arc::new(Forwarder {
+            queries: Places::new(MAX_QUERIES),
+            connections: Places::new(MAX_QUERIES),
             socket,
             tcp,
             entries: Mutex::new(normalize_entries(entries)),
@@ -632,8 +650,12 @@ impl Forwarder {
             if n < 12 {
                 continue;
             }
-            let answer = self.answer(&buf[..n]);
-            let _ = self.socket.send_to(&answer, from);
+            let query = buf[..n].to_vec();
+            let worker = Arc::clone(&self);
+            self.queries.spawn("tnb-fwdq", move || {
+                let answer = worker.answer(&query);
+                let _ = worker.socket.send_to(&answer, from);
+            });
         }
     }
 
@@ -647,7 +669,7 @@ impl Forwarder {
             match self.tcp.accept() {
                 Ok((stream, _)) => {
                     let worker = Arc::clone(&self);
-                    crate::thread::spawn_named("tnb-fwdtcpq", move || worker.serve_tcp(stream));
+                    self.connections.spawn("tnb-fwdtcpq", move || worker.serve_tcp(stream));
                 }
                 Err(ref e) if e.kind() == io::ErrorKind::WouldBlock => {
                     std::thread::sleep(Duration::from_millis(200));
@@ -703,6 +725,10 @@ impl Forwarder {
                     // which the NAT and the ACLs of the route read.
                     self.remember(&name, &answer);
                     if let Ok(mut cache) = self.cache.lock() {
+                        // A route of a wildcard serves any number of names.
+                        if cache.len() >= MAX_CACHED {
+                            cache.clear();
+                        }
                         cache.insert((name, qtype), answer.clone());
                     }
                     return answer;
@@ -1166,6 +1192,8 @@ mod tests {
             let group_server: SocketAddr = "127.0.0.2:53".parse().unwrap();
             let main_server: SocketAddr = "127.0.0.3:53".parse().unwrap();
             let resolver = Resolver {
+                queries: Places::new(1),
+                connections: Places::new(1),
                 socket: UdpSocket::bind("127.0.0.1:0").unwrap(),
                 tcp: TcpListener::bind("127.0.0.1:0").unwrap(),
                 groups: Mutex::new(vec![Group {
