@@ -428,22 +428,24 @@ fn try_lock(file: &std::fs::File) -> bool {
 /// Marks this process as the running client, for the `down` of another one.
 ///
 /// The mark lasts as long as the returned file: the kernel frees the lock when
-/// the process ends, however it ends, so a mark is never stale.
-pub fn mark_running(state_path: &Path) -> Option<std::fs::File> {
+/// the process ends, however it ends, so a mark is never stale. The error is
+/// `WouldBlock` when another client holds it.
+pub fn mark_running(state_path: &Path) -> std::io::Result<std::fs::File> {
     let path = running_path(state_path);
-    private_dir(path.parent()?).ok()?;
+    if let Some(dir) = path.parent() {
+        private_dir(dir)?;
+    }
     let mut file = std::fs::OpenOptions::new()
         .create(true)
         .truncate(false)
         .write(true)
-        .open(path)
-        .ok()?;
+        .open(path)?;
     if !try_lock(&file) {
-        return None;
+        return Err(std::io::Error::last_os_error());
     }
-    file.set_len(0).ok()?;
-    write!(file, "{}", std::process::id()).ok()?;
-    Some(file)
+    file.set_len(0)?;
+    write!(file, "{}", std::process::id())?;
+    Ok(file)
 }
 
 /// Asks the running client to stop and waits until it did.
@@ -746,13 +748,17 @@ mod tests {
         let limit = std::time::Duration::ZERO;
         assert_eq!(stop_running(&dir.join("none").join("state.conf"), limit), None);
         let mark = mark_running(&path).expect("the mark is taken");
-        assert!(mark_running(&path).is_none());
+        assert_eq!(mark_running(&path).unwrap_err().kind(), std::io::ErrorKind::WouldBlock);
         assert_eq!(
             std::fs::read_to_string(running_path(&path)).unwrap(),
             std::process::id().to_string()
         );
         drop(mark);
         assert_eq!(stop_running(&path, limit), None);
+        // A place that can not be written is not another client.
+        let _ = std::fs::write(dir.join("file"), "");
+        let error = mark_running(&dir.join("file").join("state.conf")).unwrap_err();
+        assert_ne!(error.kind(), std::io::ErrorKind::WouldBlock);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

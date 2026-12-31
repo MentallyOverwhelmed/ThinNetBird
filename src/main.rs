@@ -495,9 +495,16 @@ fn cmd_up(c: &Cli) {
         libc::signal(libc::SIGTERM, on_stop_signal as *const () as libc::sighandler_t);
         libc::signal(libc::SIGINT, on_stop_signal as *const () as libc::sighandler_t);
     }
-    let Some(_running) = state::mark_running(&c.state_path()) else {
-        eprintln!("another client is already running on this state");
-        std::process::exit(1);
+    let _running = match state::mark_running(&c.state_path()) {
+        Ok(mark) => Some(mark),
+        Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+            eprintln!("another client is already running on this state");
+            std::process::exit(1);
+        }
+        Err(e) => {
+            eprintln!("could not mark the client as running, `down` will not stop it: {}", e);
+            None
+        }
     };
     servers::load(&c.state_path());
     let (host, mut setup_key) = credentials(c);
