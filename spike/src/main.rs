@@ -473,7 +473,12 @@ fn cmd_up(c: &Cli) {
         if failures > 0 {
             let wait = client::top_reconnect_delay(failures);
             eprintln!("reconnecting in {} ms", wait.as_millis());
-            std::thread::sleep(wait);
+            sleep_unless(&STOP, wait);
+        }
+        if STOP.load(std::sync::atomic::Ordering::Relaxed) {
+            release_host(&opts, &c.state_path());
+            println!("stopped");
+            return;
         }
         let (mut c2, mut joined) = match client::up(
             &host,
@@ -574,9 +579,6 @@ fn cmd_up(c: &Cli) {
         let state_path_for_closure = state_path.clone();
         let host = host.clone();
         let opts = opts.clone();
-        // Kept out of the closure: with --disable-firewall the client must not
-        // touch the router's firewall at all, not even to clean up after itself.
-        let disable_firewall = opts.disable_firewall;
         // Alongside the client, a line every 30 s with the net bytes the
         // process is holding, so a leak shows up in the log as a rising figure
         // instead of an inference from VmRSS.  It is started once for the whole
@@ -638,23 +640,7 @@ fn cmd_up(c: &Cli) {
         // that is already gone.
         crate::sshd::stop();
         c2.stop_dataplane_dns();
-        // The networks that this peer served for the others go first: the
-        // masquerade, the route ACLs and the forwarding.
-        firewall::teardown_router();
-        firewall::flush_routes(&c2.iface);
-        // The rules, the table and the sysctls of the tunnel go away with the
-        // client.
-        firewall::cleanup_routing();
-        let _ = netlink::delete_interface(&c2.iface);
-        // The firewall is the last to go: it filters as long as there is an
-        // interface.
-        if !disable_firewall {
-            firewall::flush_firewall();
-        }
-        State::remove(&c.state_path());
-        // The host is clean again: the record of its changes is dropped with
-        // the other resources.
-        state::HostState::remove(&c.state_path());
+        release_host(&c2.options, &c.state_path());
 
         // A stop was asked for: the resources are released above and the
         // process ends here instead of reconnecting.
@@ -698,8 +684,43 @@ fn cmd_up(c: &Cli) {
         // this one keeps trying with its backoff instead of exiting.
         reconnects += 1;
         eprintln!("reconnection {}: rebuilding the tunnel", reconnects);
-        std::thread::sleep(std::time::Duration::from_secs(5));
+        sleep_unless(&STOP, std::time::Duration::from_secs(5));
     }
+}
+
+/// Sleeps for `d`, or less when a stop is asked for.
+fn sleep_unless(stop: &std::sync::atomic::AtomicBool, d: Duration) {
+    let end = Instant::now() + d;
+    while !stop.load(std::sync::atomic::Ordering::Relaxed) {
+        let left = end.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            return;
+        }
+        std::thread::sleep(left.min(Duration::from_millis(100)));
+    }
+}
+
+/// Undoes what the client changed on the host: the firewall, the routes, the
+/// interface and the records of them.
+fn release_host(opts: &client::Options, state_path: &std::path::Path) {
+    // The networks that this peer served for the others go first: the
+    // masquerade, the route ACLs and the forwarding.
+    firewall::teardown_router();
+    firewall::flush_routes(&opts.interface);
+    // The rules, the table and the sysctls of the tunnel go away with the
+    // client.
+    firewall::cleanup_routing();
+    let _ = netlink::delete_interface(&opts.interface);
+    // The firewall is the last to go: it filters as long as there is an
+    // interface. With --disable-firewall the client must not touch the
+    // router's firewall at all, not even to clean up after itself.
+    if !opts.disable_firewall {
+        firewall::flush_firewall();
+    }
+    State::remove(state_path);
+    // The host is clean again: the record of its changes is dropped with the
+    // other resources.
+    state::HostState::remove(state_path);
 }
 
 /// The bound of the teardown of a session (`calculateShutdownTimeout` of the
@@ -1324,4 +1345,21 @@ pub static STOP: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::
 /// lock-free atomic is, and the work is left to the loop of the client.
 extern "C" fn on_stop_signal(_: libc::c_int) {
     STOP.store(true, std::sync::atomic::Ordering::Relaxed);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::AtomicBool;
+
+    /// A stop ends the pause between two attempts at once.
+    #[test]
+    fn a_stop_ends_the_pause() {
+        let start = Instant::now();
+        sleep_unless(&AtomicBool::new(true), Duration::from_secs(30));
+        assert!(start.elapsed() < Duration::from_secs(5));
+        let start = Instant::now();
+        sleep_unless(&AtomicBool::new(false), Duration::from_millis(50));
+        assert!(start.elapsed() >= Duration::from_millis(50));
+    }
 }
