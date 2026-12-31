@@ -8,7 +8,6 @@ OpenWrt routers, handhelds, containers pinned in a few MiB of RAM, and read-only
 `squashfs` images. The official client (Go, userspace WireGuard) is **41 MB**;
 ThinNetBird is a small static binary on the same platform.
 
-[![build](https://github.com/MentallyOverwhelmed/ThinNetBird/actions/workflows/build.yml/badge.svg)](https://github.com/MentallyOverwhelmed/ThinNetBird/actions/workflows/build.yml)
 [![license: BSD-3-Clause](https://img.shields.io/badge/license-BSD--3--Clause-blue.svg)](LICENSE)
 
 ## Why
@@ -28,8 +27,8 @@ Usable, and exercised against a real self-hosted server: authentication, the
 signal channel, ICE/STUN connectivity checks, the relay fallback, the DNS
 resolver, exit nodes, route ACLs, port forwarding, the pre-shared key and the
 post-quantum Rosenpass exchange all work, in **both roles** (as a plain peer and
-as a router/exit node). See [Compatibility](#compatibility) and
-[Not supported](#not-supported) for the honest edges.
+as a router/exit node). See [Compatibility](#compatibility) for the honest
+edges.
 
 ## Install
 
@@ -143,36 +142,6 @@ Exit nodes are mutually exclusive, exactly as in the official client.
   exchange: both ends negotiate and program the same pre-shared key, and the
   tunnel carries traffic in both directions.
 - Setup-key authentication and the OAuth device flow.
-
-## Sizes
-
-Every archive is one static, stripped `musl` binary; the unwind tables are
-removed as well, because `panic=abort` never uses them. Current build:
-
-| Target | Bytes | KiB |
-|---|---:|---:|
-| `x86_64` | 897 960 | 876.9 |
-| `i686` | 850 012 | 830.1 |
-| `aarch64` | 781 264 | 763.0 |
-| `armv7` (hardfloat) | 940 420 | 918.4 |
-| `armv6` (softfloat) | 951 536 | 929.2 |
-| `mips` (BE) | 1 264 240 | 1 234.6 |
-| `mipsel` (LE) | 1 264 336 | 1 234.7 |
-
-The Rosenpass exchange is always compiled in, so there is no smaller build
-without it. On `x86_64` the binary is over **45× smaller** than the 41 MB
-official client. The build fails a target whose binary goes over 1 MiB, or
-over 1.25 MiB for the two `mips` ones.
-
-An earlier size pass, before Rosenpass, put five of the seven targets under
-512 KiB; see [RESULTS.md](docs/RESULTS.md) for that history.
-
-## Not supported
-
-- **Expose with a public URL** — needs a management API that is not in the
-  protocol surface the client uses.
-- **Several interfaces at once** from a single process.
-- **Self-update** of the binary.
 
 ## Building
 
