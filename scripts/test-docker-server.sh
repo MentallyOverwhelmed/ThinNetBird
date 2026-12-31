@@ -299,16 +299,18 @@ start_client() {
     local n="$1"
     shift
     local extra="$*"
+    local dir="$STATE/clients/peer$n"
     local log="$STATE/clients/peer$n.log"
+    mkdir -p "$dir"
     : > "$log"
-    TNB_DURATION=600 HOME="$STATE/clients" \
+    TNB_DURATION=600 HOME="$dir" \
         ip netns exec "tnbtest$n" unshare -m sh -c "
             mount --make-rprivate /
             mount --bind $STATE/clients/hosts$n /etc/hosts
             mount --bind $STATE/clients/resolv.conf /etc/resolv.conf
             mount --bind $STATE/clients/ca-bundle.crt /etc/ssl/certs/ca-certificates.crt
             exec $BIN up --management-url netbird.test --setup-key '$KEY' \
-                --hostname peer$n --config $STATE/clients/peer$n.state --disable-dns $extra
+                --hostname peer$n --config $dir/state.conf --disable-dns $extra
         " > "$log" 2>&1 &
     echo $! > "$STATE/clients/peer$n.pid"
 }
@@ -335,7 +337,7 @@ start_clients() {
 client_connected() {
     local n="$1"
     grep -q 'connected to' "$STATE/clients/peer$n.log" 2>/dev/null &&
-        grep -q '^connected=true' "$STATE/clients/peer$n.state" 2>/dev/null
+        grep -q '^connected=true' "$STATE/clients/peer$n/state.conf" 2>/dev/null
 }
 
 wait_until() {
@@ -348,7 +350,7 @@ wait_until() {
 }
 
 peer_ip() {
-    sed -n 's/^overlay_ip=//p' "$STATE/clients/peer$1.state"
+    sed -n 's/^overlay_ip=//p' "$STATE/clients/peer$1/state.conf"
 }
 
 show_logs() {
