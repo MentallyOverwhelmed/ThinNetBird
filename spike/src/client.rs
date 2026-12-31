@@ -42,7 +42,7 @@ fn reconnect_delay(failures: u32, initial_ms: f64, max_ms: f64) -> Duration {
 
 /// The delay before the next reconnection of the management or signal stream:
 /// 800 ms ×1.7 up to 10 s.
-fn stream_reconnect_delay(failures: u32) -> Duration {
+pub fn stream_reconnect_delay(failures: u32) -> Duration {
     reconnect_delay(failures, 800.0, 10_000.0)
 }
 

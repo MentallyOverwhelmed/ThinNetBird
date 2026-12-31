@@ -439,6 +439,7 @@ fn spawn_send_writer(
 ) {
     crate::thread::spawn_named("tnb-sigsend", move || {
         let mut generation = SENDER_GENERATION.load(std::sync::atomic::Ordering::Relaxed);
+        let mut failures: u32 = 0;
         let mut conn = open_send_conn(&host, port).ok();
         REOPENS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         if conn.is_none() {
@@ -464,11 +465,13 @@ fn spawn_send_writer(
                 match open_send_conn(&host, port) {
                     Ok(c) => {
                         conn = Some(c);
+                        failures = 0;
                         REOPENS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                     }
                     Err(e) => {
                         eprintln!("signal send connection failed: {}", e);
-                        std::thread::sleep(std::time::Duration::from_secs(2));
+                        std::thread::sleep(crate::client::stream_reconnect_delay(failures));
+                        failures = failures.saturating_add(1);
                         continue;
                     }
                 }
