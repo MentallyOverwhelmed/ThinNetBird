@@ -161,8 +161,8 @@ removed as well, because `panic=abort` never uses them. Current build:
 
 The Rosenpass exchange is always compiled in, so there is no smaller build
 without it. On `x86_64` the binary is over **45× smaller** than the 41 MB
-official client. CI fails a target whose binary goes over 1 MiB, or over
-1.25 MiB for the two `mips` ones.
+official client. The build fails a target whose binary goes over 1 MiB, or
+over 1.25 MiB for the two `mips` ones.
 
 An earlier size pass, before Rosenpass, put five of the seven targets under
 512 KiB; see [RESULTS.md](docs/RESULTS.md) for that history.
@@ -193,7 +193,17 @@ One target:
 ./scripts/build-matrix.sh aarch64-unknown-linux-musl
 ```
 
-The binaries land in `dist/<target>/thinnetbird`.
+The binaries land in `dist/<target>/thinnetbird`. To run the whole build
+workflow locally — matrix, x86_64 smoke test, and optionally packaging or
+publishing a release — use:
+
+```bash
+./scripts/run-workflow.sh
+./scripts/run-workflow.sh release v0.48.0
+```
+
+GitHub Actions only runs its copy of the workflow manually; pushes do not
+spend Actions minutes.
 
 ## Troubleshooting
 
