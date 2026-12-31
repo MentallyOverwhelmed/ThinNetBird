@@ -627,12 +627,12 @@ impl Forwarder {
     /// the sets; they are filled again from what the forwarder already
     /// resolved.
     pub fn replay_sets(&self) {
-        let known = match self.sets.lock() {
-            Ok(k) => k.clone(),
+        let sets = match self.sets.lock() {
+            Ok(k) => k,
             Err(_) => return,
         };
-        for (set, addrs) in known {
-            crate::firewall::update_domain_set(&set, &addrs);
+        for (set, addrs) in sets.iter() {
+            crate::firewall::update_domain_set(set, addrs);
         }
     }
 
@@ -780,18 +780,17 @@ impl Forwarder {
         // The set is written whole, so it remembers what it already holds and
         // a name that resolves again does not drop the addresses of another
         // name of the same route (a wildcard route serves many).
-        let all = match self.sets.lock() {
-            Ok(mut sets) => {
-                let entry = sets.entry(set.clone()).or_default();
-                for a in addrs {
-                    if !entry.contains(&a) {
-                        entry.push(a);
-                    }
-                }
-                entry.clone()
-            }
+        let mut sets = match self.sets.lock() {
+            Ok(sets) => sets,
             Err(_) => return,
         };
+        let entry = sets.entry(set.clone()).or_default();
+        for a in addrs {
+            if !entry.contains(&a) {
+                entry.push(a);
+            }
+        }
+        let all = entry.clone();
         crate::firewall::update_domain_set(&set, &all);
     }
 
