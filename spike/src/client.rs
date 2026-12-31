@@ -1338,7 +1338,7 @@ pub fn up(
     } else {
         String::new()
     };
-    let login = mgmt.login(setup_key, &jwt, meta)?;
+    let login = mgmt.login(setup_key, &jwt, meta.clone())?;
     let peer_config = login.peer_config.clone().unwrap_or_default();
     let netbird_config = login.netbird_config.clone().unwrap_or_default();
 
@@ -1373,7 +1373,7 @@ pub fn up(
     let relay_token = RelayToken::default();
     relay_token.update(&relay_cfg);
 
-    let (sync, sync_stream) = mgmt.sync_stream()?;
+    let (sync, sync_stream) = mgmt.sync_stream(&meta)?;
     let nm = sync.network_map.clone().unwrap_or_default();
 
     // The stream of the management server stays open: it sends the
@@ -1441,7 +1441,7 @@ pub fn up(
                         return;
                     }
                     match MgmtClient::connect(&mgmt_host, thread_key.clone()).and_then(|mut m| {
-                        let (first, id) = m.sync_stream()?;
+                        let (first, id) = m.sync_stream(&meta)?;
                         Ok((m, first, id))
                     }) {
                         Ok((m, first, id)) => {

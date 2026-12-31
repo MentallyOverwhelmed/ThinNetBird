@@ -230,8 +230,14 @@ impl MgmtClient {
     ///
     /// The stream stays open: the server sends in it the updates of the
     /// map, that is, the peers that come and the peers that go.
-    pub fn sync_stream(&mut self) -> Result<(pb::SyncResponse, u32), String> {
-        let req = pb::SyncRequest { meta: None };
+    ///
+    /// The server only updates what it knows about a registered peer, such as
+    /// the version, from the `meta` of this request.
+    pub fn sync_stream(
+        &mut self,
+        meta: &pb::PeerSystemMeta,
+    ) -> Result<(pb::SyncResponse, u32), String> {
+        let req = pb::SyncRequest { meta: Some(meta.clone()) };
         let body = prost::Message::encode_to_vec(&req);
         let sealed = self.key.seal(&self.server_key, &body);
         let env = pb::EncryptedMessage {

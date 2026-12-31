@@ -379,11 +379,11 @@ fn sync_only(host: &str, setup_key: &str, hostname: &str, state_path: &std::path
         }
     };
     let meta = mgmt::MgmtClient::peer_meta(hostname);
-    if let Err(e) = mgmt.login(setup_key, "", meta) {
+    if let Err(e) = mgmt.login(setup_key, "", meta.clone()) {
         eprintln!("login failed: {}", e);
         std::process::exit(1);
     }
-    let (sync, _stream) = match mgmt.sync_stream() {
+    let (sync, _stream) = match mgmt.sync_stream(&meta) {
         Ok(s) => s,
         Err(e) => {
             eprintln!("sync failed: {}", e);
