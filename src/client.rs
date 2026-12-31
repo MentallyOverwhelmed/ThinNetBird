@@ -96,6 +96,11 @@ impl ControlPlane {
         self.relay_home.lock().ok().and_then(|h| h.clone())
     }
 
+    /// Whether the management stream is up.
+    pub fn mgmt_is_up(&self) -> bool {
+        self.mgmt.load(Ordering::Relaxed)
+    }
+
     /// Whether every control connection is up. The relay counts only when the
     /// network has one (`controlPlaneReadiness`).
     pub fn ready(&self, relay_configured: bool) -> bool {
@@ -110,6 +115,9 @@ impl ControlPlane {
         self.relay.load(Ordering::Relaxed)
     }
 }
+
+/// How long a session of WireGuard lasts after its handshake.
+const SESSION_SECS: i64 = 180;
 
 /// How long a redial may take before the client restarts
 /// (`controlPlaneRecoveryTimeout`).
@@ -1418,6 +1426,7 @@ pub fn up(
     };
     // In userspace the interface is a TUN device of this program: it has
     // to exist before the address and the routes are set.
+    crate::live::host(None);
     let tun = if layout.is_none() {
         eprintln!("wireguard: the tunnel runs in userspace");
         #[cfg(target_os = "android")]
@@ -1427,7 +1436,9 @@ pub fn up(
         }
         #[cfg(not(target_os = "android"))]
         {
-            Some(crate::wg::tun::Tun::open(iface)?)
+            let tun = crate::wg::tun::Tun::open(iface)
+                .inspect_err(|_| crate::live::host(Some(crate::live::Problem::Kernel)))?;
+            Some(tun)
         }
     } else {
         None
@@ -4587,6 +4598,22 @@ impl Client {
     /// The peers that answered a connectivity check.
     pub fn connected_peers(&self) -> HashMap<String, std::net::SocketAddr> {
         self.connected.clone()
+    }
+
+    /// The peers that are reached through the relay: their tunnel has a
+    /// session, and there is no direct path.
+    pub fn relayed_peers(&self) -> HashSet<String> {
+        let now = epoch_secs();
+        self.relay_proxies
+            .keys()
+            .filter(|p| !self.connected.contains_key(*p))
+            .filter(|p| {
+                self.peer_handshake(p)
+                    .flatten()
+                    .is_some_and(|at| now.saturating_sub(at) < SESSION_SECS)
+            })
+            .cloned()
+            .collect()
     }
 
     /// Connects to the relay server, when the peer needs it.

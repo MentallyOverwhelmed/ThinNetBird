@@ -73,6 +73,7 @@ pub mod firewall;
 pub mod h2;
 pub mod hash;
 pub mod h2client;
+pub mod live;
 pub mod ifaddrs;
 pub mod hpack;
 pub mod hpack_tables;
@@ -487,6 +488,7 @@ fn cmd_up(c: &Cli) {
     // A run that died without restoring the host is undone here, before the
     // tunnel of this one is built (`RestoreResidualState` of the official).
     cleanup_residual(&c.state_path());
+    live::start(&c.state_path(), &host);
 
     // The identity: NB_PRIVATE_KEY restores the key of a peer that is
     // already registered (the setup key is single use, a new registration
@@ -530,6 +532,7 @@ fn cmd_up(c: &Cli) {
         }
         if STOP.load(std::sync::atomic::Ordering::Relaxed) {
             release_host(&opts, &c.state_path());
+            State::remove(&c.state_path());
             println!("stopped");
             return;
         }
@@ -544,6 +547,7 @@ fn cmd_up(c: &Cli) {
             Ok((c, j)) => (c, j),
             Err(e) => {
                 eprintln!("up failed: {}", e);
+                live::update(|_| {});
                 failures = failures.saturating_add(1);
                 continue;
             }
@@ -571,7 +575,7 @@ fn cmd_up(c: &Cli) {
         // with it: the next up logs in again behind the same identity without
         // another setup key.
         let key_b64 = crate::nacl::base64_encode(&c2.mgmt_key.private_bytes());
-        write_state(&c2, &host, &opts, &c.state_path());
+        write_state(&c2, &host, &opts);
         // The key also lives in a file of its own: the state file is removed
         // when the client goes down, the key has to survive it.
         if let Err(e) = state::save_key(&c.state_path(), &key_b64) {
@@ -654,7 +658,7 @@ fn cmd_up(c: &Cli) {
             netmon_events,
             run_for,
             Some(Box::new(move |c: &client::Client| {
-                write_state(c, &host, &opts, &state_path_for_closure);
+                write_state(c, &host, &opts);
                 // The record of the host changes is refreshed as the map
                 // changes (a peer that starts serving routes), the way the
                 // official persists its state every ten seconds.
@@ -673,10 +677,17 @@ fn cmd_up(c: &Cli) {
         crate::sshd::stop();
         c2.stop_dataplane_dns();
         release_host(&c2.options, &c.state_path());
+        live::update(|s| {
+            s.connected = false;
+            s.server = false;
+            (s.peers_direct, s.peers_relay, s.peers_away) = (0, 0, 0);
+            s.peers.clear();
+        });
 
         // A stop was asked for: the resources are released above and the
         // process ends here instead of reconnecting.
         if STOP.load(std::sync::atomic::Ordering::Relaxed) {
+            State::remove(&c.state_path());
             println!("stopped");
             return;
         }
@@ -728,6 +739,7 @@ fn sleep_unless(stop: &std::sync::atomic::AtomicBool, d: Duration) {
         if left.is_zero() {
             return;
         }
+        live::beat();
         std::thread::sleep(left.min(Duration::from_millis(100)));
     }
 }
@@ -749,7 +761,6 @@ fn release_host(opts: &client::Options, state_path: &std::path::Path) {
     if !opts.disable_firewall {
         firewall::flush_firewall();
     }
-    State::remove(state_path);
     // The host is clean again: the record of its changes is dropped with the
     // other resources.
     state::HostState::remove(state_path);
@@ -845,9 +856,10 @@ fn write_state(
     c: &client::Client,
     host: &str,
     opts: &client::Options,
-    state_path: &std::path::Path,
 ) {
-    let s = State {
+    let connected = c.connected_peers();
+    let relayed = c.relayed_peers();
+    let state = State {
         interface: c.iface.clone(),
         management_url: host.to_string(),
         overlay_ip: c.our_ip.clone(),
@@ -861,8 +873,13 @@ fn write_state(
         stun_servers: c.stun_servers.clone(),
         signal_server: format!("{}:{}", c.signal_host, c.signal_port),
         routes: c.routes.clone(),
-        peers: cli::peer_states(&c.peers, &c.connected_peers()),
+        peers: cli::peer_states(&c.peers, &connected, &relayed),
         connected: true,
+        joined: true,
+        server: c.control.mgmt_is_up(),
+        peers_direct: connected.len(),
+        peers_relay: relayed.len(),
+        peers_away: c.peers.len().saturating_sub(connected.len() + relayed.len()),
         userspace: !c.tunnel.is_kernel(),
         ssh_enabled: false,
         // The exit node, the routing and the relay follow the map and the
@@ -883,11 +900,9 @@ fn write_state(
         service_disable_update_settings: false,
         service_enable_capture: false,
         service_json_socket: String::new(),
+        ..Default::default()
     };
-    let path = state_path;
-    if let Err(e) = s.save(&path) {
-        eprintln!("could not write the state file: {}", e);
-    }
+    live::update(|s| *s = State { beat: s.beat, ..state });
 }
 
 /// The `networks` command: list, select or deselect the networks of the map.
@@ -1238,8 +1253,8 @@ fn cmd_peers(c: &Cli) {
         return;
     }
     let state = match State::load(&c.state_path()) {
-        Some(s) => s,
-        None => {
+        Some(s) if s.connected => s,
+        _ => {
             eprintln!("peers: the client is not connected");
             std::process::exit(1);
         }

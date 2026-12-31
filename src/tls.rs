@@ -133,7 +133,12 @@ impl TlsStream {
                 ffi::tnb_tls_free(state);
             }
             eprintln!("the handshake of TLS with {} failed: {}", host, detail);
-            return Err(io::Error::new(io::ErrorKind::InvalidData, "the handshake of TLS failed"));
+            // `InvalidData` is a certificate that is not trusted.
+            let kind = match rc {
+                X509_CERT_VERIFY_FAILED | SSL_CA_CHAIN_REQUIRED => io::ErrorKind::InvalidData,
+                _ => io::ErrorKind::ConnectionAborted,
+            };
+            return Err(io::Error::new(kind, "the handshake of TLS failed"));
         }
         // Callers set their own read/write timeouts after the handshake.
         socket.set_read_timeout(None)?;
@@ -308,6 +313,11 @@ impl Drop for TlsStream {
 pub fn connect(host: &str, port: u16, alpn: &str) -> io::Result<TlsStream> {
     TlsStream::connect(host, port, alpn)
 }
+
+/// The codes of mbed TLS for a certificate that is not valid and for a host
+/// without a trust store.
+const X509_CERT_VERIFY_FAILED: i32 = -0x2700;
+const SSL_CA_CHAIN_REQUIRED: i32 = -0x7680;
 
 /// Largest answer that is accepted from a web server.
 const MAX_ANSWER: u64 = 1024 * 1024;

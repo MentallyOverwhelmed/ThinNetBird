@@ -1307,6 +1307,7 @@ fn json_list(items: &[String]) -> String {
 pub fn peer_states(
     peers: &[crate::client::PeerInfo],
     connected: &std::collections::HashMap<String, std::net::SocketAddr>,
+    relayed: &std::collections::HashSet<String>,
 ) -> Vec<PeerState> {
     peers
         .iter()
@@ -1318,15 +1319,18 @@ pub fn peer_states(
                 .filter_map(|a| a.split('/').next().map(|s| s.to_string()))
                 .filter(|a| a.contains(':') || a.parse::<std::net::Ipv4Addr>().is_ok())
                 .collect();
+            let (connection, connected) = if connected.contains_key(&p.wg_pubkey) {
+                ("P2P", true)
+            } else if relayed.contains(&p.wg_pubkey) {
+                ("Relayed", true)
+            } else {
+                ("N/A", false)
+            };
             PeerState {
                 name: p.fqdn.clone(),
                 ips,
-                connection: if connected.contains_key(&p.wg_pubkey) {
-                    "P2P".to_string()
-                } else {
-                    "N/A".to_string()
-                },
-                connected: connected.contains_key(&p.wg_pubkey),
+                connection: connection.to_string(),
+                connected,
                 latency_ms: 0,
             }
         })

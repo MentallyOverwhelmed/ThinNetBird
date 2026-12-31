@@ -9,6 +9,7 @@
 //!   3. `Sync` → stream of encrypted `SyncResponse` (network map).
 
 use crate::h2client::{grpc_status, first_message, H2Conn, MgmtConn};
+use crate::live::{self, Problem};
 use crate::nacl::PeerKey;
 use crate::pb;
 use crate::tls;
@@ -24,6 +25,14 @@ pub struct MgmtClient {
     authority: String,
     /// Session token (JWT) for authenticated calls.
     token: Option<String>,
+}
+
+/// Records the problem behind the error of a call.
+fn recorded<T>(result: Result<T, String>) -> Result<T, String> {
+    if let Err(e) = &result {
+        live::server(Some(Problem::of_call(e)));
+    }
+    result
 }
 
 /// How long the management server may take to answer a call.
@@ -42,10 +51,17 @@ impl MgmtClient {
     /// management server refuses to add the same key twice.
     ///
     /// The address is a host with an optional port, 443 by default.
+    ///
+    /// The problem that it finds is recorded for the state file, here and in
+    /// the calls that follow; the first map of the network clears it.
     pub fn connect(address: &str, key: PeerKey) -> Result<Self, String> {
         let (host, port, _, authority) =
             crate::tls::parse_https_url(&format!("https://{}", address))?;
-        let stream = tls::connect(&host, port, "h2").map_err(|e| format!("tls: {}", e))?;
+        let stream = tls::connect(&host, port, "h2").map_err(|e| {
+            live::server(Some(Problem::of_connection(&e)));
+            format!("tls: {}", e)
+        })?;
+        live::beat();
         crate::servers::remember(&host, stream.peer_ip());
         // The management stream is idle when no map updates arrive; keepalive
         // probes keep the NAT mapping open and wake a dead read to reconnect.
@@ -57,7 +73,7 @@ impl MgmtClient {
         stream
             .set_read_timeout(Some(REPLY_TIMEOUT))
             .map_err(|e| format!("read timeout: {}", e))?;
-        let conn = H2Conn::new(stream).start().map_err(|e| format!("h2: {}", e))?;
+        let conn = recorded(H2Conn::new(stream).start().map_err(|e| format!("h2: {}", e)))?;
 
         let mut me = Self {
             conn,
@@ -66,7 +82,8 @@ impl MgmtClient {
             authority,
             token: None,
         };
-        me.server_key = me.get_server_key()?;
+        me.server_key = recorded(me.get_server_key())?;
+        live::beat();
         Ok(me)
     }
 
@@ -97,6 +114,12 @@ impl MgmtClient {
     ///
     /// The body is encrypted with NaCl box: server key + our key.
     pub fn login(&mut self, setup_key: &str, jwt_token: &str, meta: pb::PeerSystemMeta) -> Result<pb::LoginResponse, String> {
+        let login = recorded(self.call_login(setup_key, jwt_token, meta));
+        live::beat();
+        login
+    }
+
+    fn call_login(&mut self, setup_key: &str, jwt_token: &str, meta: pb::PeerSystemMeta) -> Result<pb::LoginResponse, String> {
         let req = pb::LoginRequest {
             setup_key: setup_key.to_string(),
             meta: Some(meta),
@@ -238,6 +261,12 @@ impl MgmtClient {
         &mut self,
         meta: &pb::PeerSystemMeta,
     ) -> Result<(pb::SyncResponse, u32), String> {
+        let stream = recorded(self.open_sync(meta))?;
+        live::server(None);
+        Ok(stream)
+    }
+
+    fn open_sync(&mut self, meta: &pb::PeerSystemMeta) -> Result<(pb::SyncResponse, u32), String> {
         let req = pb::SyncRequest { meta: Some(meta.clone()) };
         let body = prost::Message::encode_to_vec(&req);
         let sealed = self.key.seal(&self.server_key, &body);
