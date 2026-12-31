@@ -113,28 +113,12 @@ impl Layout {
         peer_keepalive: 5,
         peer_allowed_ip: 9,
         peer_preshared_key: 2,
-        peer_flags: 10,
+        peer_flags: 3,
         fwmark: 7,
     };
 
-    /// The layout of the old out-of-tree modules: generic netlink with the
-    /// original attribute numbers.
-    pub const OLD: Layout = Layout {
-        ynl: false,
-        ifname: 1,
-        private_key: 2,
-        listen_port: 3,
-        peers: 5,
-        peer_public_key: 1,
-        peer_endpoint: 3,
-        peer_keepalive: 4,
-        peer_allowed_ip: 5,
-        peer_preshared_key: 2,
-        peer_flags: 6,
-        fwmark: 4,
-    };
-
-    /// Every layout the client knows, in the order they are probed.
+    /// Every layout the client knows, in the order they are probed: the one of
+    /// the kernel is the first.
     pub fn variants() -> Vec<Layout> {
         let mut out = Vec::new();
         for ynl in [false, true] {
@@ -147,7 +131,7 @@ impl Layout {
                     (1, 3, 4, 5),
                     (1, 2, 3, 5),
                 ] {
-                    for flags in [10u16, 3, 6, 0] {
+                    for flags in [3u16, 10, 6, 0] {
                         for fwmark in [7u16, 4, 5, 0] {
                             out.push(Layout {
                                 ynl,
@@ -1025,7 +1009,10 @@ pub fn detect_layout(
         let _ = remove_peer(layout, ifname, &probe_key);
         return Ok(layout);
     }
-    Ok(Layout::OLD)
+    Err(io::Error::new(
+        io::ErrorKind::Unsupported,
+        "the module knows none of the layouts",
+    ))
 }
 
 /// Configures the interface: private key and listen port.
@@ -1465,6 +1452,15 @@ fn _unused(_: Ipv4Addr, _: Ipv6Addr) {}
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The numbers of `linux/wireguard.h`.
+    #[test]
+    fn the_layout_of_the_kernel_is_probed_first() {
+        let first = Layout::variants()[0];
+        assert_eq!(first, Layout::NEW);
+        assert_eq!(first.peer_flags, 3);
+        assert_eq!(first.fwmark, 7);
+    }
 
     #[test]
     fn a_removed_peer_carries_the_remove_flag() {
