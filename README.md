@@ -36,10 +36,10 @@ as a router/exit node). See [Compatibility](#compatibility) and
 Download the archive for your architecture from the
 [releases](https://github.com/MentallyOverwhelmed/ThinNetBird/releases) page. The
 assets are named `thinnetbird-<version>-<arch>.tar.gz`, for example
-`thinnetbird-v0.38.2-x86-64.tar.gz`:
+`thinnetbird-v0.48.0-x86-64.tar.gz`:
 
 ```bash
-V=v0.38.2
+V=v0.48.0
 curl -LO https://github.com/MentallyOverwhelmed/ThinNetBird/releases/download/$V/thinnetbird-$V-x86-64.tar.gz
 tar xzf thinnetbird-$V-x86-64.tar.gz
 sudo install -m755 thinnetbird-$V-x86-64/thinnetbird /usr/local/bin/
@@ -151,13 +151,13 @@ removed as well, because `panic=abort` never uses them. Current build:
 
 | Target | Bytes | KiB |
 |---|---:|---:|
-| `x86_64` | 885 112 | 864.4 |
-| `i686` | 838 300 | 818.7 |
-| `aarch64` | 770 736 | 752.7 |
-| `armv7` (hardfloat) | 928 324 | 906.6 |
-| `armv6` (softfloat) | 938 688 | 916.7 |
-| `mips` (BE) | 1 247 968 | 1 218.7 |
-| `mipsel` (LE) | 1 247 824 | 1 218.6 |
+| `x86_64` | 897 960 | 876.9 |
+| `i686` | 850 012 | 830.1 |
+| `aarch64` | 781 264 | 763.0 |
+| `armv7` (hardfloat) | 940 420 | 918.4 |
+| `armv6` (softfloat) | 951 536 | 929.2 |
+| `mips` (BE) | 1 264 240 | 1 234.6 |
+| `mipsel` (LE) | 1 264 336 | 1 234.7 |
 
 The Rosenpass exchange is always compiled in, so there is no smaller build
 without it. On `x86_64` the binary is over **45× smaller** than the 41 MB
