@@ -20,10 +20,12 @@ use std::collections::HashMap;
 use std::io;
 use std::net::{SocketAddr, UdpSocket};
 use std::sync::mpsc::{self, Receiver};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use crate::ice::{Candidate, IceSession};
 use crate::stun::{self, IceCredentials};
+use crate::thread::Waker;
 
 /// Events produced by the socket reader thread.
 pub enum IceEvent {
@@ -74,6 +76,7 @@ impl IceRunner {
         wg_port: u16,
         wg_addr: Option<std::net::Ipv4Addr>,
         creds: IceCredentials,
+        client: Arc<Waker>,
     ) -> io::Result<(Self, Receiver<IceEvent>)> {
         let socket = bind_ice_socket()?;
         socket.set_read_timeout(Some(Duration::from_millis(200)))?;
@@ -125,6 +128,7 @@ impl IceRunner {
                         {
                             break;
                         }
+                        client.wake();
                     }
                     Err(e) if e.kind() == io::ErrorKind::WouldBlock => continue,
                     Err(_) => continue,
@@ -638,6 +642,10 @@ fn transparent_socket(addr: SocketAddr) -> io::Result<UdpSocket> {
 mod tests {
     use super::*;
 
+    fn waker() -> Arc<Waker> {
+        Arc::new(Waker::new().unwrap())
+    }
+
     fn creds(ufrag: &str, pwd: &str) -> IceCredentials {
         IceCredentials {
             ufrag: ufrag.to_string(),
@@ -647,7 +655,7 @@ mod tests {
 
     #[test]
     fn only_the_peer_can_answer_a_check() {
-        let (mut ice, _events) = IceRunner::new(0, None, creds("ours", "our password")).unwrap();
+        let (mut ice, _events) = IceRunner::new(0, None, creds("ours", "our password"), waker()).unwrap();
         ice.add_session("peer", creds("theirs", "their password"));
         let peer = UdpSocket::bind("127.0.0.1:0").unwrap();
         peer.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
@@ -670,7 +678,7 @@ mod tests {
 
     #[test]
     fn an_ipv4_peer_is_seen_as_ipv4_on_the_dual_stack_socket() {
-        let (ice, events) = IceRunner::new(0, None, creds("ours", "our password")).unwrap();
+        let (ice, events) = IceRunner::new(0, None, creds("ours", "our password"), waker()).unwrap();
         let peer = UdpSocket::bind("127.0.0.1:0").unwrap();
         let addr = peer.local_addr().unwrap();
         peer.send_to(b"ping", ("127.0.0.1", ice.local_port)).unwrap();
@@ -688,7 +696,7 @@ mod tests {
             Ok(s) => s,
             Err(_) => return,
         };
-        let (mut ice, events) = IceRunner::new(0, None, creds("ours", "our password")).unwrap();
+        let (mut ice, events) = IceRunner::new(0, None, creds("ours", "our password"), waker()).unwrap();
         assert!(ice.socket.local_addr().unwrap().is_ipv6());
         ice.add_session("peer", creds("theirs", "their password"));
         peer.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
@@ -736,7 +744,7 @@ mod tests {
 
     #[test]
     fn a_check_needs_our_password() {
-        let (ice, _events) = IceRunner::new(0, None, creds("ours", "our password")).unwrap();
+        let (ice, _events) = IceRunner::new(0, None, creds("ours", "our password"), waker()).unwrap();
         let authentic = |password: &str| {
             let theirs = creds("theirs", "their password");
             let data = stun::binding_request(&theirs, "ours", password, &[1; 12], 1, true);

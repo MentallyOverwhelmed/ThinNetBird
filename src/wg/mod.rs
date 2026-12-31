@@ -41,6 +41,14 @@ pub enum Tunnel {
 }
 
 impl Tunnel {
+    /// The device of the tunnel in userspace, to wait for its packets.
+    pub fn device_fd(&self) -> Option<i32> {
+        match self {
+            Tunnel::Kernel { .. } => None,
+            Tunnel::Userspace { tun, .. } => Some(tun.fd()),
+        }
+    }
+
     /// Whether the tunnel lives in the module of the kernel.
     pub fn is_kernel(&self) -> bool {
         matches!(self, Tunnel::Kernel { .. })

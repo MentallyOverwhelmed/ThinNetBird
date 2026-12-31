@@ -28,6 +28,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use crate::nacl::PeerKey;
+use crate::thread::Waker;
 
 /// Current version of the relay protocol.
 pub const PROTOCOL_VERSION: u8 = 1;
@@ -60,8 +61,8 @@ const MAGIC: [u8; 4] = [0x21, 0x12, 0xA4, 0x42];
 /// Size of the peer id: the "sha-" prefix and the hash.
 pub const PEER_ID_SIZE: usize = 4 + 32;
 
-/// The time the reader waits for the server before it goes back to the
-/// messages that the client sends.
+/// How long a read waits for the rest of a TLS record. The reader only reads
+/// when the socket has something.
 const READ_TIMEOUT: Duration = Duration::from_millis(50);
 
 /// Largest WebSocket frame the client accepts from the relay.
@@ -166,20 +167,6 @@ impl Socket {
         }
     }
 
-    /// Whether the server sent something that was not read.
-    fn is_ready(&self) -> bool {
-        let fd = match self {
-            Socket::Plain(s) => s.as_raw_fd(),
-            Socket::Tls(s) => s.as_raw_fd(),
-        };
-        let mut poll = libc::pollfd {
-            fd,
-            events: libc::POLLIN,
-            revents: 0,
-        };
-        unsafe { libc::poll(&mut poll, 1, 0) > 0 }
-    }
-
     /// Whether the error means that there was nothing to read.
     fn is_timeout(e: &std::io::Error) -> bool {
         matches!(
@@ -264,12 +251,14 @@ impl Relay {
             let sock = crate::resolve::connect_marked(host, port, crate::firewall::FW_MARK)
                 .map_err(|e| format!("relay connect {}: {}", url, e))?;
             let _ = crate::tls::set_dead_path_timeout(sock.as_raw_fd());
+            let _ = sock.set_nodelay(true);
             Socket::Plain(sock)
         } else {
             // TLS: the "rels://" scheme.
             let tls = crate::tls::connect(host, port, "http/1.1")
                 .map_err(|e| format!("relay tls {}: {}", url, e))?;
             let _ = tls.set_dead_path_timeout();
+            let _ = tls.set_nodelay();
             Socket::Tls(Box::new(tls))
         };
         Relay::login(socket, url, key, token)
@@ -367,7 +356,7 @@ impl Relay {
         // The server answers with the instance URL.
         let instance_url = {
             let (kind, payload) = self
-                .read_message_view(true)?
+                .read_message_view()?
                 .ok_or("relay: the server did not answer the authentication")?;
             if kind != msg::AUTH_RESPONSE {
                 return Err(format!("relay: unexpected message type {}", kind));
@@ -376,8 +365,6 @@ impl Relay {
         };
         self.instance_url = instance_url;
 
-        // The reads have a timeout from now on: the reader thread goes back
-        // to the messages that the client sends every few milliseconds.
         self.socket
             .set_read_timeout(Some(READ_TIMEOUT))
             .map_err(|e| format!("relay timeout: {}", e))?;
@@ -424,83 +411,92 @@ impl Relay {
     /// Reads the next message of the protocol, borrowing its payload from
     /// the receive buffer.
     ///
-    /// It returns `Ok(None)` when the server did not send anything yet: the
-    /// socket has a timeout, so the reader thread can go back to the
-    /// messages that the client sends. Without `wait` it only takes what is
-    /// already here. An error means that the connection with the server is
-    /// gone.
-    pub(crate) fn read_message_view(&mut self, wait: bool) -> Result<Option<(u8, &[u8])>, String> {
+    /// It returns `Ok(None)` when the server did not send anything in the read
+    /// timeout. An error means that the connection with the server is gone.
+    pub(crate) fn read_message_view(&mut self) -> Result<Option<(u8, &[u8])>, String> {
         loop {
-            self.compact_buf();
-            // The frames that are already in the buffer go first.
-            if let Some(frame) = parse_frame_in_place(&mut self.buf[self.buf_pos..])? {
-                let end = self.buf_pos + frame.end;
-                let payload_start = self.buf_pos + frame.payload.start;
-                let payload_end = self.buf_pos + frame.payload.end;
-                match frame.opcode {
-                    0x2 => {
-                        if payload_end - payload_start < 2 {
-                            self.buf_pos = end;
-                            continue;
-                        }
-                        let kind = self.buf[payload_start + 1];
-                        // The server probes the connection with a health check
-                        // and closes it when there is no answer, so the probe
-                        // is answered at once and never reaches the client.
-                        if kind == msg::HEALTH_CHECK {
-                            self.buf_pos = end;
-                            if let Err(e) = write_frame_parts(
-                                &mut self.socket,
-                                &mut self.write_buf,
-                                0x2,
-                                &[PROTOCOL_VERSION, msg::HEALTH_CHECK],
-                            ) {
-                                return Err(format!("relay healthcheck: {}", e));
-                            }
-                            continue;
-                        }
-                        self.buf_pos = end;
-                        return Ok(Some((kind, &self.buf[payload_start + 2..payload_end])));
-                    }
-                    0x9 => {
-                        let _ = write_frame_parts(
-                            &mut self.socket,
-                            &mut self.write_buf,
-                            0xa,
-                            &self.buf[payload_start..payload_end],
-                        );
-                        self.buf_pos = end;
-                        continue;
-                    }
-                    0x8 => {
-                        return Err("relay: the server closed the connection".into())
-                    }
-                    _ => {
-                        self.buf_pos = end;
-                        continue;
-                    }
-                }
+            if let Some((kind, payload)) = self.next_message()? {
+                return Ok(Some((kind, &self.buf[payload])));
             }
-            // More bytes are needed: the read has a timeout.
-            if !wait && !self.socket.is_ready() {
+            if !self.read_more()? {
                 return Ok(None);
             }
-            // A whole record of TLS fits, so no part of it stays behind where
-            // the socket does not show it.
-            let mut chunk = [0u8; 16384];
-            match self.socket.read(&mut chunk) {
-                Ok(0) => {
-                    return Err("relay: the server closed the connection".into())
-                }
-                Ok(n) => {
-                    self.buf.extend_from_slice(&chunk[..n]);
-                    if self.buf.len() - self.buf_pos > MAX_BUFFER {
-                        return Err("relay: the frame exceeds the size limit".into());
+        }
+    }
+
+    /// The next message among the bytes that were read already, borrowing its
+    /// payload from the receive buffer.
+    pub(crate) fn take_message(&mut self) -> Result<Option<(u8, &[u8])>, String> {
+        let message = self.next_message()?;
+        Ok(message.map(|(kind, payload)| (kind, &self.buf[payload])))
+    }
+
+    /// The kind of the next message in `buf` and where its payload is.
+    fn next_message(&mut self) -> Result<Option<(u8, std::ops::Range<usize>)>, String> {
+        loop {
+            self.compact_buf();
+            let Some(frame) = parse_frame_in_place(&mut self.buf[self.buf_pos..])? else {
+                return Ok(None);
+            };
+            let payload_start = self.buf_pos + frame.payload.start;
+            let payload_end = self.buf_pos + frame.payload.end;
+            self.buf_pos += frame.end;
+            match frame.opcode {
+                0x2 => {
+                    if payload_end - payload_start < 2 {
+                        continue;
                     }
+                    let kind = self.buf[payload_start + 1];
+                    // The server probes the connection with a health check
+                    // and closes it when there is no answer, so the probe
+                    // is answered at once and never reaches the client.
+                    if kind == msg::HEALTH_CHECK {
+                        if let Err(e) = self.write_frame(&[PROTOCOL_VERSION, msg::HEALTH_CHECK]) {
+                            return Err(format!("relay healthcheck: {}", e));
+                        }
+                        continue;
+                    }
+                    return Ok(Some((kind, payload_start + 2..payload_end)));
                 }
-                Err(e) if Socket::is_timeout(&e) => return Ok(None),
-                Err(e) => return Err(format!("relay read: {}", e)),
+                0x9 => {
+                    let _ = write_frame_parts(
+                        &mut self.socket,
+                        &mut self.write_buf,
+                        0xa,
+                        &self.buf[payload_start..payload_end],
+                    );
+                }
+                0x8 => return Err("relay: the server closed the connection".into()),
+                _ => {}
             }
+        }
+    }
+
+    /// Reads once from the socket. Returns whether bytes arrived in time.
+    ///
+    /// The buffer takes a whole TLS record, so no byte stays behind in the TLS
+    /// library, where waiting for the socket would not see it.
+    pub fn read_more(&mut self) -> Result<bool, String> {
+        let mut chunk = [0u8; 16384];
+        match self.socket.read(&mut chunk) {
+            Ok(0) => Err("relay: the server closed the connection".into()),
+            Ok(n) => {
+                self.buf.extend_from_slice(&chunk[..n]);
+                if self.buf.len() - self.buf_pos > MAX_BUFFER {
+                    return Err("relay: the frame exceeds the size limit".into());
+                }
+                Ok(true)
+            }
+            Err(e) if Socket::is_timeout(&e) => Ok(false),
+            Err(e) => Err(format!("relay read: {}", e)),
+        }
+    }
+
+    /// The socket, to wait for it.
+    pub fn as_raw_fd(&self) -> std::os::fd::RawFd {
+        match &self.socket {
+            Socket::Plain(s) => s.as_raw_fd(),
+            Socket::Tls(s) => s.as_raw_fd(),
         }
     }
 
@@ -509,7 +505,7 @@ impl Relay {
     /// This is the owning form of `read_message_view`, for callers that
     /// need the payload to outlive the connection buffer.
     pub fn read_message(&mut self) -> Result<Option<Message>, String> {
-        match self.read_message_view(true)? {
+        match self.read_message_view()? {
             Some((kind, payload)) => Ok(Some(Message {
                 kind,
                 payload: payload.to_vec(),
@@ -736,13 +732,29 @@ impl Drop for PooledBuf {
 pub struct Handle {
     /// The channel of the outgoing messages.
     tx: SyncSender<Vec<u8>>,
+    /// Wakes the thread that sends them.
+    waker: Arc<Waker>,
     pool: BufferPool,
 }
 
+/// The side of the thread that owns the connection.
+pub struct Outgoing {
+    pub messages: Receiver<Vec<u8>>,
+    pub waker: Arc<Waker>,
+    pub pool: BufferPool,
+}
+
 impl Handle {
-    pub(crate) fn new(pool: BufferPool) -> (Handle, Receiver<Vec<u8>>) {
+    pub fn new() -> Result<(Handle, Outgoing), String> {
         let (tx, messages) = std::sync::mpsc::sync_channel(QUEUE_SIZE);
-        (Handle { tx, pool }, messages)
+        let waker = Arc::new(Waker::new().map_err(|e| format!("relay: {}", e))?);
+        let pool = BufferPool::default();
+        let handle = Handle {
+            tx,
+            waker: waker.clone(),
+            pool: pool.clone(),
+        };
+        Ok((handle, Outgoing { messages, waker, pool }))
     }
 
     /// Sends a message of the protocol. It never waits for the server.
@@ -750,7 +762,9 @@ impl Handle {
         self.tx.try_send(msg).map_err(|e| match e {
             TrySendError::Full(_) => "too many messages wait for the relay".to_string(),
             TrySendError::Disconnected(_) => "the relay connection is gone".to_string(),
-        })
+        })?;
+        self.waker.wake();
+        Ok(())
     }
 
     /// Sends a transport message using a buffer of the connection. It is lost
@@ -759,14 +773,16 @@ impl Handle {
     pub(crate) fn send_transport(&self, dst: &[u8; PEER_ID_SIZE], payload: &[u8]) -> bool {
         let mut msg = self.pool.take();
         transport_message_into(&mut msg, dst, payload);
-        match self.tx.try_send(msg) {
+        let sent = match self.tx.try_send(msg) {
             Ok(()) => true,
             Err(TrySendError::Full(msg)) => {
                 self.pool.put(msg);
                 true
             }
             Err(TrySendError::Disconnected(_)) => false,
-        }
+        };
+        self.waker.wake();
+        sent
     }
 }
 
@@ -817,6 +833,11 @@ impl Proxy {
             .send_to(data, std::net::SocketAddr::from(([127, 0, 0, 1], wg_port)))
             .map(|_| ())
             .map_err(|e| format!("relay proxy inject: {}", e))
+    }
+
+    /// The socket, to wait for it.
+    pub fn as_raw_fd(&self) -> std::os::fd::RawFd {
+        self.socket.as_raw_fd()
     }
 
     /// Reads the datagram the kernel sent to the proxy.

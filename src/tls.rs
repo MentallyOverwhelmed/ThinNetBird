@@ -169,6 +169,11 @@ impl TlsStream {
         set_tcp_keepalive(self.socket.as_raw_fd(), idle_secs, interval_secs, count)
     }
 
+    /// Sends small messages at once instead of collecting them.
+    pub fn set_nodelay(&self) -> io::Result<()> {
+        self.socket.set_nodelay(true)
+    }
+
     /// Notices within seconds that the path to the server is gone, see
     /// `set_dead_path_timeout`.
     pub fn set_dead_path_timeout(&self) -> io::Result<()> {

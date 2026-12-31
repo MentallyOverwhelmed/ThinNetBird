@@ -201,6 +201,67 @@ impl Stop {
     }
 }
 
+/// Wakes a loop that waits for sockets, when another thread has work for it.
+///
+/// The work is queued first and the loop looks at its queues after every wait,
+/// so nothing is missed. A loop that was woken already costs no system call.
+pub struct Waker {
+    fd: std::os::fd::OwnedFd,
+    woken: std::sync::atomic::AtomicBool,
+}
+
+impl Waker {
+    pub fn new() -> std::io::Result<Waker> {
+        use std::os::fd::FromRawFd;
+        let fd = unsafe { libc::eventfd(0, libc::EFD_CLOEXEC | libc::EFD_NONBLOCK) };
+        if fd < 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        Ok(Waker {
+            fd: unsafe { std::os::fd::OwnedFd::from_raw_fd(fd) },
+            woken: std::sync::atomic::AtomicBool::new(false),
+        })
+    }
+
+    /// Ends the wait of the loop, or the next one when it does not wait.
+    pub fn wake(&self) {
+        use std::os::fd::AsRawFd;
+        if !self.woken.swap(true, std::sync::atomic::Ordering::SeqCst) {
+            let one = 1u64.to_ne_bytes();
+            unsafe { libc::write(self.fd.as_raw_fd(), one.as_ptr() as *const c_void, one.len()) };
+        }
+    }
+
+    /// Waits until somebody wakes the loop, one of the sockets can be read or
+    /// the time is over. Returns whether one of the sockets can be read.
+    pub fn wait(&self, sockets: &[std::os::fd::RawFd], timeout: std::time::Duration) -> bool {
+        use std::os::fd::AsRawFd;
+        let mut polls: Vec<libc::pollfd> = sockets
+            .iter()
+            .copied()
+            .chain([self.fd.as_raw_fd()])
+            .map(|fd| libc::pollfd {
+                fd,
+                events: libc::POLLIN,
+                revents: 0,
+            })
+            .collect();
+        // Rounded up: a wait that ends too early would only start again.
+        let ms = timeout.as_micros().div_ceil(1000) as libc::c_int;
+        if unsafe { libc::poll(polls.as_mut_ptr(), polls.len() as libc::nfds_t, ms) } <= 0 {
+            return false;
+        }
+        if polls[sockets.len()].revents != 0 {
+            let mut count = [0u8; 8];
+            unsafe {
+                libc::read(self.fd.as_raw_fd(), count.as_mut_ptr() as *mut c_void, count.len())
+            };
+            self.woken.store(false, std::sync::atomic::Ordering::SeqCst);
+        }
+        polls[..sockets.len()].iter().any(|p| p.revents != 0)
+    }
+}
+
 /// Trips a flag when it is dropped, unless it was disarmed.
 ///
 /// A start that fails half way returns from the middle of its work: the
@@ -265,6 +326,33 @@ fn set_name_directly(name: &std::ffi::CString) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A wake ends a wait, also one that starts later, and only once.
+    #[test]
+    fn a_wake_ends_the_wait() {
+        use std::os::fd::AsRawFd;
+        use std::time::{Duration, Instant};
+        let long = Duration::from_secs(10);
+        let waker = std::sync::Arc::new(Waker::new().unwrap());
+        let start = Instant::now();
+        waker.wake();
+        waker.wake();
+        assert!(!waker.wait(&[], long));
+        let other = waker.clone();
+        let thread = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(50));
+            other.wake();
+        });
+        assert!(!waker.wait(&[], long));
+        thread.join().unwrap();
+        assert!(start.elapsed() >= Duration::from_millis(50));
+
+        let socket = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        assert!(!waker.wait(&[socket.as_raw_fd()], Duration::from_millis(20)));
+        socket.send_to(b"x", socket.local_addr().unwrap()).unwrap();
+        assert!(waker.wait(&[socket.as_raw_fd()], long));
+        assert!(start.elapsed() < long);
+    }
 
     /// A start that fails trips the flag, one that works leaves it alone.
     #[test]
