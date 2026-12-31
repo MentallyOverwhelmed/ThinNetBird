@@ -1046,6 +1046,24 @@ fn peer_key_bytes(key: &str) -> Option<[u8; 32]> {
 /// The type of a UDP name server in the network map; 0 is an invalid one.
 const UDP_NAME_SERVER: i64 = 1;
 
+/// The error of a kernel without WireGuard in a build that needs it.
+pub const NO_KERNEL_WIREGUARD: &str =
+    "the kernel has no usable WireGuard and this build has no userspace-wg";
+
+/// Says why the WireGuard of the kernel is not used. It is an error in a build
+/// without the tunnel in userspace.
+fn fall_back_to_userspace(reason: &str) -> Result<(), String> {
+    if !cfg!(feature = "userspace-wg") {
+        eprintln!("  the kernel module is not usable ({})", reason);
+        return Err(NO_KERNEL_WIREGUARD.to_string());
+    }
+    eprintln!(
+        "WARNING: the kernel module is not usable ({}): the tunnel runs in userspace, which is slower",
+        reason
+    );
+    Ok(())
+}
+
 /// Reads the DNS of the network map.
 ///
 /// Returns the flat list of the addresses (for the state file and the
@@ -1524,18 +1542,19 @@ pub fn up(
                     Some(l)
                 }
                 Err(e) => {
-                    eprintln!("  the kernel module is not usable ({}), the tunnel goes to userspace", e);
+                    fall_back_to_userspace(&e.to_string())?;
                     None
                 }
             },
             Err(e) => {
-                eprintln!("  the kernel module is not usable ({}), the tunnel goes to userspace", e);
+                fall_back_to_userspace(&e.to_string())?;
                 None
             }
         }
     };
     // In userspace the interface is a TUN device of this program: it has
     // to exist before the address and the routes are set.
+    #[cfg(feature = "userspace-wg")]
     let tun = if layout.is_none() {
         eprintln!("wireguard: the tunnel runs in userspace");
         #[cfg(target_os = "android")]
@@ -1735,6 +1754,9 @@ pub fn up(
             iface: iface.to_string(),
             port: wg_port,
         },
+        #[cfg(not(feature = "userspace-wg"))]
+        None => return Err(NO_KERNEL_WIREGUARD.to_string()),
+        #[cfg(feature = "userspace-wg")]
         None => {
             let tun = tun.ok_or("the TUN device of the tunnel is not open")?;
             let mut device = crate::wg::device::Device::new(priv_key);
@@ -4987,6 +5009,12 @@ mod tests {
         let (_, groups) = parse_dns(&nm, false);
         assert_eq!(groups.len(), 1);
         assert_eq!(groups[0].servers, ["192.0.2.1:53".parse().unwrap()]);
+    }
+
+    #[test]
+    fn the_tunnel_only_goes_to_userspace_when_it_is_built_in() {
+        let result = fall_back_to_userspace("no module");
+        assert_eq!(result.is_ok(), cfg!(feature = "userspace-wg"));
     }
 
     /// The Rosenpass seed key is the same on both ends and matches the one

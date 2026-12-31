@@ -12,6 +12,21 @@
 //!   thinnetbird version     [flags]   print the version
 //! ```
 
+// A build without some of the parts does not use all that they share.
+#![cfg_attr(
+    not(all(
+        feature = "userspace-wg",
+        feature = "rosenpass",
+        feature = "ssh",
+        feature = "socks",
+        feature = "portfwd",
+        feature = "oauth",
+        feature = "dns",
+        feature = "netmon"
+    )),
+    allow(dead_code, unused_variables, unused_imports)
+)]
+
 pub mod blake2;
 pub mod blake2b;
 pub mod cipher;
@@ -65,7 +80,10 @@ mod counting_alloc {
 }
 
 pub mod cli;
+#[cfg(feature = "dns")]
 pub mod dns;
+#[cfg(not(feature = "dns"))]
+pub use without::dns;
 pub mod client;
 pub mod conn;
 pub mod debug;
@@ -79,24 +97,43 @@ pub mod hpack_tables;
 pub mod ice;
 pub mod mgmt;
 pub mod nacl;
+#[cfg(feature = "oauth")]
 pub mod oauth;
+#[cfg(not(feature = "oauth"))]
+pub use without::oauth;
+#[cfg(feature = "portfwd")]
 pub mod portfwd;
+#[cfg(not(feature = "portfwd"))]
+pub use without::portfwd;
+#[cfg(feature = "socks")]
 pub mod socks;
+#[cfg(not(feature = "socks"))]
+pub use without::socks;
 pub mod netlink;
+#[cfg(feature = "netmon")]
 pub mod netmon;
+#[cfg(not(feature = "netmon"))]
+pub use without::netmon;
 pub mod relay;
 pub mod resolve;
+#[cfg(feature = "rosenpass")]
 pub mod rosenpass;
+#[cfg(not(feature = "rosenpass"))]
+pub use without::rosenpass;
 pub mod proc;
 pub mod selector;
 pub mod thread;
 pub mod sha1;
 pub mod signal;
+#[cfg(feature = "ssh")]
 pub mod sshd;
+#[cfg(not(feature = "ssh"))]
+pub use without::sshd;
 pub mod state;
 pub mod stun;
 pub mod tls;
 pub mod wg;
+pub mod without;
 pub mod x25519;
 pub mod xsalsa;
 
@@ -155,6 +192,11 @@ fn main() {
         return;
     }
 
+    if let Some(part) = missing_part(&c, |name| std::env::var_os(name).is_some()) {
+        eprintln!("Error: this build has no {}", part);
+        std::process::exit(1);
+    }
+
     match c.command.as_str() {
         "up" => cmd_up(&c),
         "down" => cmd_down(&c),
@@ -171,6 +213,31 @@ fn main() {
         // An unknown command never reaches here: `Cli::parse` refuses it.
         _ => print_help(&c),
     }
+}
+
+/// The part that the command line or the environment asks for and that this
+/// build does not have, by the name of its feature.
+fn missing_part(c: &Cli, env: impl Fn(&str) -> bool) -> Option<&'static str> {
+    let up = c.command == "up";
+    let asked = [
+        (
+            cfg!(feature = "rosenpass"),
+            up && (c.has("enable-rosenpass") || c.has("rosenpass-permissive")),
+            "rosenpass",
+        ),
+        (cfg!(feature = "ssh"), up && c.has("allow-server-ssh"), "ssh"),
+        (cfg!(feature = "netmon"), up && c.has("network-monitor"), "netmon"),
+        (cfg!(feature = "socks"), up && env("NB_SOCKS5_LISTENER_PORT"), "socks"),
+        (
+            cfg!(feature = "portfwd"),
+            c.command == "expose" || (up && env("TNB_PORT_FORWARD")),
+            "portfwd",
+        ),
+    ];
+    asked
+        .into_iter()
+        .find(|(built, asked, _)| *asked && !built)
+        .map(|(_, _, name)| name)
 }
 
 /// Prints the help of a command.
@@ -334,7 +401,7 @@ fn options(c: &Cli) -> client::Options {
             .flag("wireguard-port")
             .and_then(|v| v.parse().ok())
             .unwrap_or(0),
-        disable_dns: c.has("disable-dns"),
+        disable_dns: c.has("disable-dns") || !cfg!(feature = "dns"),
         disable_firewall: c.has("disable-firewall"),
         disable_ipv6: c.has("disable-ipv6"),
         disable_client_routes: c.has("disable-client-routes"),
@@ -454,7 +521,14 @@ fn cmd_up(c: &Cli) {
         }
     }
     if setup_key.is_empty() && !restored {
+        if !cfg!(feature = "oauth") {
+            eprintln!("Error: a setup key is needed: this build has no oauth");
+            std::process::exit(1);
+        }
         eprintln!("no setup key: trying the device authorization flow");
+    }
+    if !cfg!(feature = "dns") && !c.has("disable-dns") {
+        eprintln!("dns: this build has no dns, the names of the network are not resolved");
     }
 
     // The key is never rotated.  On the management server a peer IS its public
@@ -489,6 +563,11 @@ fn cmd_up(c: &Cli) {
             restored,
         ) {
             Ok((c, j)) => (c, j),
+            Err(e) if e == client::NO_KERNEL_WIREGUARD => {
+                release_host(&opts, &c.state_path());
+                eprintln!("Error: {}", e);
+                std::process::exit(1);
+            }
             Err(e) => {
                 eprintln!("up failed: {}", e);
                 failures = failures.saturating_add(1);
@@ -831,6 +910,7 @@ fn write_state(
         routes: c.routes.clone(),
         peers: cli::peer_states(&c.peers, &c.connected_peers()),
         connected: true,
+        userspace: !c.tunnel.is_kernel(),
         ssh_enabled: false,
         // The exit node, the routing and the relay follow the map and the
         // options, not a flag of their own.
@@ -1239,6 +1319,7 @@ fn live_state(c: &Cli) -> Option<State> {
         routes,
         peers: cli::peer_states(&peers, &Default::default()),
         connected: false,
+        userspace: false,
         ssh_enabled: false,
         exit_node: false,
         firewall: true,
@@ -1361,5 +1442,28 @@ mod tests {
         let start = Instant::now();
         sleep_unless(&AtomicBool::new(false), Duration::from_millis(50));
         assert!(start.elapsed() >= Duration::from_millis(50));
+    }
+
+    #[test]
+    fn a_part_that_is_not_built_in_is_refused() {
+        let missing = |line: &str, variable: &str| {
+            let argv: Vec<String> = line.split(' ').map(str::to_string).collect();
+            missing_part(&Cli::parse(&argv), |name| name == variable)
+        };
+        let wanted = |built: bool, name| if built { None } else { Some(name) };
+        assert_eq!(missing("up", ""), None);
+        assert_eq!(missing("up --network-monitor=false", ""), None);
+        assert_eq!(
+            missing("up --enable-rosenpass", ""),
+            wanted(cfg!(feature = "rosenpass"), "rosenpass")
+        );
+        assert_eq!(missing("up --allow-server-ssh", ""), wanted(cfg!(feature = "ssh"), "ssh"));
+        assert_eq!(missing("up -N", ""), wanted(cfg!(feature = "netmon"), "netmon"));
+        assert_eq!(
+            missing("up", "NB_SOCKS5_LISTENER_PORT"),
+            wanted(cfg!(feature = "socks"), "socks")
+        );
+        assert_eq!(missing("up", "TNB_PORT_FORWARD"), wanted(cfg!(feature = "portfwd"), "portfwd"));
+        assert_eq!(missing("expose 80", ""), wanted(cfg!(feature = "portfwd"), "portfwd"));
     }
 }

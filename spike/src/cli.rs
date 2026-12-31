@@ -1021,6 +1021,9 @@ Flags:
 /// Prints the state of the client in the format of the official client.
 pub fn print_status(state: &State, detail: bool) {
     println!("Peers count: {}", state.peers.len());
+    if state.userspace {
+        println!("Interface type: Userspace (the WireGuard of the kernel is not usable)");
+    }
     println!();
 
     if detail {
@@ -1104,6 +1107,7 @@ pub fn print_status_json(state: &State) {
     println!("  \"dns_servers\": [{}],", json_list(&state.dns_servers));
     println!("  \"relay_servers\": [{}],", json_list(&state.relay_servers));
     println!("  \"stun_servers\": [{}],", json_list(&state.stun_servers));
+    println!("  \"userspace\": {},", state.userspace);
     println!("  \"ssh_enabled\": {},", state.ssh_enabled);
     println!("  \"exit_node\": {},", state.exit_node);
     println!("  \"firewall\": {},", state.firewall);
@@ -1142,6 +1146,7 @@ pub fn print_status_yaml(state: &State) {
     println!("public_key: {}", state.public_key);
     println!("mtu: {}", state.mtu);
     println!("wg_port: {}", state.wg_port);
+    println!("userspace: {}", state.userspace);
     println!(
         "state: {}",
         if state.connected { "Connected" } else { "Disconnected" }

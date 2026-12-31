@@ -10,9 +10,20 @@
 # unwind tables removed: with panic=abort they are not used, and they cost
 # ~95 KB.
 #
-# Usage: scripts/build-matrix.sh [target...]
+# Usage: scripts/build-matrix.sh [--features LIST] [target...]
+#
+# With --features only the optional parts of the list are built in (see the
+# features of spike/Cargo.toml; "" is none of them), and the binary is
+# dist/<target>/thinnetbird-custom.
 
 set -uo pipefail
+NAME=thinnetbird
+FEATURES=()
+if [ "${1:-}" = "--features" ]; then
+    NAME=thinnetbird-custom
+    FEATURES=(--no-default-features --features "${2?the list of the features is needed}")
+    shift 2
+fi
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 SPIKE="$ROOT/spike"
 export PATH="$HOME/.cargo/bin:$PATH"
@@ -130,7 +141,7 @@ build_one() {
 
     local log="$logdir/build-$rust_target.log"
     if ! ( cd "$SPIKE" && cargo +nightly build --release -Zbuild-std=std,panic_abort \
-            --target "$rust_target" ) > "$log" 2>&1; then
+            --target "$rust_target" ${FEATURES[@]+"${FEATURES[@]}"} ) > "$log" 2>&1; then
         printf '  %-34s FAIL\n' "$rust_target"
         tail -6 "$log" | sed 's/^/      /'
         return 1
@@ -148,15 +159,15 @@ build_one() {
     mkdir -p "$out"
     # Unlink first: the destination may still be running, and renaming over
     # a running binary fails with ETXTBSY.
-    rm -f "$out/thinnetbird"
-    cp "$bin" "$out/thinnetbird"
+    rm -f "$out/$NAME"
+    cp "$bin" "$out/$NAME"
     if command -v objcopy >/dev/null; then
         objcopy --remove-section=.eh_frame --remove-section=.eh_frame_hdr \
-            "$out/thinnetbird" 2>/dev/null || true
+            "$out/$NAME" 2>/dev/null || true
     fi
 
     local size limit status
-    size=$(stat -c%s "$out/thinnetbird")
+    size=$(stat -c%s "$out/$NAME")
     limit=$LIMIT
     case "$rust_target" in
         mips*-*) limit=$LIMIT_MIPS ;;

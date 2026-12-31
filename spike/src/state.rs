@@ -45,6 +45,8 @@ pub struct State {
     pub peers: Vec<PeerState>,
     /// Whether the client is connected.
     pub connected: bool,
+    /// Whether the tunnel runs in this program and not in the kernel.
+    pub userspace: bool,
     /// Whether the SSH server is enabled.
     pub ssh_enabled: bool,
     /// Whether the client acts as an exit node.
@@ -201,6 +203,7 @@ impl State {
             routes,
             peers,
             connected: get("connected") == "true",
+            userspace: get("userspace") == "true",
             ssh_enabled: get("ssh_enabled") == "true",
             exit_node: get("exit_node") == "true",
             firewall: get("firewall") == "true",
@@ -246,6 +249,7 @@ impl State {
         put("routes", &self.join_routes());
         put("peers", &self.join_peers());
         put("connected", if self.connected { "true" } else { "false" });
+        put("userspace", if self.userspace { "true" } else { "false" });
         put("ssh_enabled", if self.ssh_enabled { "true" } else { "false" });
         put("exit_node", if self.exit_node { "true" } else { "false" });
         put("firewall", if self.firewall { "true" } else { "false" });

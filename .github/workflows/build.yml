@@ -49,6 +49,13 @@ jobs:
         if: matrix.target == 'x86_64-unknown-linux-musl'
         run: ./dist/x86_64-unknown-linux-musl/thinnetbird selftest
 
+      - name: Build without the optional parts
+        run: ./scripts/build-matrix.sh --features "" ${{ matrix.target }}
+
+      - name: Smoke test without the optional parts
+        if: matrix.target == 'x86_64-unknown-linux-musl'
+        run: ./dist/x86_64-unknown-linux-musl/thinnetbird-custom selftest
+
   release:
     name: release artifacts
     needs: matrix

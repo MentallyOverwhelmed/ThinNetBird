@@ -159,8 +159,8 @@ removed as well, because `panic=abort` never uses them. Current build:
 | `mips` (BE) | 1 264 240 | 1 234.6 |
 | `mipsel` (LE) | 1 264 336 | 1 234.7 |
 
-The Rosenpass exchange is always compiled in, so there is no smaller build
-without it. On `x86_64` the binary is over **45× smaller** than the 41 MB
+Every optional part is compiled in; see [Building](#building) for a smaller
+binary without some of them. On `x86_64` the binary is over **45× smaller** than the 41 MB
 official client. The build fails a target whose binary goes over 1 MiB, or
 over 1.25 MiB for the two `mips` ones.
 
@@ -206,6 +206,18 @@ publishing a release — use:
 GitHub Actions only runs its copy of the workflow manually; pushes do not
 spend Actions minutes.
 
+The optional parts are Cargo features: `userspace-wg`, `rosenpass`, `ssh`,
+`socks`, `portfwd`, `oauth`, `dns` and `netmon`. This build has only the DNS,
+and `""` leaves all of them out:
+
+```bash
+./scripts/build-matrix.sh --features "dns" aarch64-unknown-linux-musl
+```
+
+It lands in `dist/<target>/thinnetbird-custom`. An option whose part is left out
+is refused with a message. Without `userspace-wg` the client needs the WireGuard
+of the kernel and ends with an error when there is none.
+
 ## Branches and releases
 
 `main` is the nightly/integration branch: features, fixes and PRs land there,
@@ -223,7 +235,7 @@ containing `-nightly.` is published with `--prerelease` by `release` too.
 - **`operation not permitted` on `up`** — the client needs `CAP_NET_ADMIN`.
   Run it as root or grant the capability to the binary.
 - **No interface after `up`** — the kernel WireGuard module is missing. Load it
-  (`modprobe wireguard`) or use the userspace fallback.
+  (`modprobe wireguard`) or use a build with the userspace fallback.
 - **A new peer on every boot** — keep the peer key file: the identity of a peer
   is its WireGuard key, stored in `/var/lib/netbird/peer.key` next to the state
   file (`--config` moves both). Point it at a persistent directory, or register
