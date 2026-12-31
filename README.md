@@ -35,11 +35,11 @@ as a router/exit node). See [Compatibility](#compatibility) and
 
 Download the archive for your architecture from the
 [releases](https://github.com/MentallyOverwhelmed/ThinNetBird/releases) page. The
-assets are named `thinnetbird-<version>-<arch>.tar.gz`, for example
-`thinnetbird-v0.48.0-x86-64.tar.gz`:
+assets are named `thinnetbird-<version>-<arch>.tar.gz`; use the tag of the
+release you pick as `V`:
 
 ```bash
-V=v0.48.0
+V=<release-tag>
 curl -LO https://github.com/MentallyOverwhelmed/ThinNetBird/releases/download/$V/thinnetbird-$V-x86-64.tar.gz
 tar xzf thinnetbird-$V-x86-64.tar.gz
 sudo install -m755 thinnetbird-$V-x86-64/thinnetbird /usr/local/bin/
