@@ -530,8 +530,6 @@ enum Frame {
 pub struct Handle {
     /// The channel of the outgoing messages.
     pub tx: Sender<Vec<u8>>,
-    /// The address of the relay server.
-    pub address: String,
 }
 
 /// A local proxy that carries the traffic of a relayed peer.

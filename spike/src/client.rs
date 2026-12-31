@@ -1969,13 +1969,23 @@ fn connect_relay_to(
         Ok(u) if !u.is_empty() => u,
         _ => url,
     };
-    let relay = crate::relay::Relay::connect(&url, key, token)?;
-    eprintln!("  relay connected: {} ({})", url, relay.instance_url);
+    // A relay that does not answer is not an error of the start: the reader
+    // thread keeps trying, as the relay manager of the official client does.
+    let relay = match crate::relay::Relay::connect(&url, key, token) {
+        Ok(relay) => {
+            eprintln!("  relay connected: {} ({})", url, relay.instance_url);
+            Some(relay)
+        }
+        Err(e) => {
+            eprintln!("  relay: {}", e);
+            None
+        }
+    };
     let (tx, rx) = mpsc::channel::<Vec<u8>>();
     // The reader thread owns the connection and writes the messages that
     // the client sends through the channel.
-    let events = spawn_relay_reader(url.clone(), key.clone(), token.to_vec(), control, stop, relay, rx);
-    Ok((crate::relay::Handle { tx, address: url }, events))
+    let events = spawn_relay_reader(url, key.clone(), token.to_vec(), control, stop, relay, rx);
+    Ok((crate::relay::Handle { tx }, events))
 }
 
 /// Decodes the list of peer ids of a message of the relay server.
@@ -2025,7 +2035,9 @@ pub enum RelayEvent {
 ///
 /// When the connection drops the thread reopens it in place, with the backoff
 /// of the official streams, and tells the client with `Reconnected` so it
-/// subscribes to the peers again. The thread ends when the client is gone
+/// subscribes to the peers again. Without a connection to start with
+/// (`relay` is `None`) the thread begins with that same step, so a relay that
+/// comes up after the client is found. The thread ends when the client is gone
 /// (the channel of the outgoing messages is dropped), so a session that is
 /// rebuilt does not leave it behind.
 pub fn spawn_relay_reader(
@@ -2034,27 +2046,56 @@ pub fn spawn_relay_reader(
     token: Vec<u8>,
     control: Arc<ControlPlane>,
     stop: Arc<crate::thread::Stop>,
-    relay: crate::relay::Relay,
+    relay: Option<crate::relay::Relay>,
     outgoing: Receiver<Vec<u8>>,
 ) -> Receiver<RelayEvent> {
     let (tx, rx) = mpsc::channel();
     crate::thread::spawn_named("tnb-relay", move || {
-        let mut relay = relay;
         let mut failures: u32 = 0;
-        // Whether the relay was already up once: a relay that comes back after
-        // dropping is the one that tells the client to subscribe again.
-        let mut first = true;
-        'connected: loop {
-            control.relay_up(true);
-            if !first {
-                if tx.send(RelayEvent::Reconnected).is_err() {
-                    return;
+        // The client subscribes to the peers itself when the relay is up from
+        // the start; every connection opened here has to announce itself.
+        let mut announce = relay.is_none();
+        let mut current = relay;
+        loop {
+            let mut relay = match current.take() {
+                Some(relay) => relay,
+                None => {
+                    // Reopen with the backoff of the official streams: the
+                    // connection is a control connection of the client.
+                    let wait = stream_reconnect_delay(failures);
+                    failures = failures.saturating_add(1);
+                    eprintln!("reconnecting the relay in {} ms", wait.as_millis());
+                    stop.sleep(wait);
+                    if stop.tripped() {
+                        return;
+                    }
+                    let opened = crate::relay::Relay::connect(&url, &key, &token);
+                    // What the client queued meanwhile is of no use to the new
+                    // connection, and would pile up while the relay is away.
+                    if !discard_queued(&outgoing) {
+                        return;
+                    }
+                    match opened {
+                        Ok(relay) => {
+                            failures = 0;
+                            eprintln!("  relay connected: {} ({})", url, relay.instance_url);
+                            relay
+                        }
+                        Err(e) => {
+                            eprintln!("  the relay could not be reopened: {}", e);
+                            continue;
+                        }
+                    }
                 }
+            };
+            control.relay_up(true);
+            if announce && tx.send(RelayEvent::Reconnected).is_err() {
+                return;
             }
-            first = false;
+            announce = true;
 
             // Serve the connection until it fails or the client goes down.
-            let lost = loop {
+            loop {
                 // The messages that the client sends go first, so the peers do
                 // not wait for the server to say something.
                 loop {
@@ -2098,36 +2139,27 @@ pub fn spawn_relay_reader(
                         break;
                     }
                 }
-            };
-            let _ = lost;
+            }
             control.relay_up(false);
             if tx.send(RelayEvent::Disconnected).is_err() {
                 return;
             }
-
-            // Reopen with the backoff of the official streams: the connection
-            // is a control connection of the client.
-            loop {
-                let wait = stream_reconnect_delay(failures);
-                failures = failures.saturating_add(1);
-                eprintln!("reconnecting the relay in {} ms", wait.as_millis());
-                stop.sleep(wait);
-                if stop.tripped() {
-                    return;
-                }
-                match crate::relay::Relay::connect(&url, &key, &token) {
-                    Ok(r) => {
-                        relay = r;
-                        failures = 0;
-                        eprintln!("  relay connected: {} ({})", url, relay.instance_url);
-                        continue 'connected;
-                    }
-                    Err(e) => eprintln!("  the relay could not be reopened: {}", e),
-                }
-            }
         }
     });
     rx
+}
+
+/// Empties the channel of the outgoing messages of the relay.
+///
+/// Returns `false` when the client is gone and nobody sends any more.
+fn discard_queued(outgoing: &Receiver<Vec<u8>>) -> bool {
+    loop {
+        match outgoing.try_recv() {
+            Ok(_) => {}
+            Err(mpsc::TryRecvError::Empty) => return true,
+            Err(mpsc::TryRecvError::Disconnected) => return false,
+        }
+    }
 }
 
 /// Events coming from the signal reader thread.
@@ -2267,7 +2299,6 @@ pub fn spawn_signal_reader(
 pub fn run(
     client: &mut Client,
     events: Receiver<SignalEvent>,
-    relay_events: Receiver<RelayEvent>,
     netmon_events: Option<Receiver<crate::netmon::Change>>,
     duration: Option<Duration>,
     mut on_change: Option<Box<dyn FnMut(&Client)>>,
@@ -2500,7 +2531,7 @@ pub fn run(
         }
 
         // The traffic of the peers that go through the relay.
-        while let Ok(ev) = relay_events.try_recv() {
+        while let Some(ev) = client.relay_events.as_ref().and_then(|rx| rx.try_recv().ok()) {
             match ev {
                 RelayEvent::Datagram { id, data } => {
                     if let Some(peer) = client.peer_of_id(&id) {
@@ -4473,10 +4504,9 @@ impl Client {
         if self.relay.is_some() {
             return Ok(());
         }
-        let url = match self.relay_urls.first() {
-            Some(u) => u.clone(),
-            None => return Err("no relay server in the network".into()),
-        };
+        if self.relay_urls.is_empty() {
+            return Err("no relay server in the network".into());
+        }
         if self.relay_token.is_empty() {
             return Err("no relay token in the network".into());
         }
@@ -4484,7 +4514,6 @@ impl Client {
         let stop = self.stop.clone();
         let (handle, events) =
             connect_relay_to(&self.relay_urls, &self.relay_token, &self.mgmt_key, control, stop)?;
-        eprintln!("relay connected: {} ({})", url, handle.address);
         self.relay = Some(handle);
         self.relay_events = Some(events);
         // The state of the peers is watched, so the server tells us which
@@ -5232,6 +5261,39 @@ mod tests {
             MarkVerdict::Drop
         );
     }
+    /// A relay that is away does not collect the messages of the client, and
+    /// the reader learns that the client is gone.
+    #[test]
+    fn the_queue_of_an_absent_relay_is_discarded() {
+        let (tx, rx) = mpsc::channel();
+        tx.send(vec![1]).unwrap();
+        tx.send(vec![2]).unwrap();
+        assert!(discard_queued(&rx));
+        assert!(matches!(rx.try_recv(), Err(mpsc::TryRecvError::Empty)));
+        drop(tx);
+        assert!(!discard_queued(&rx));
+    }
+
+    /// The reader starts without a connection and ends when it is told to.
+    #[test]
+    fn the_relay_reader_starts_without_a_relay() {
+        let stop = crate::thread::Stop::new();
+        let control = Arc::new(ControlPlane::default());
+        let (_tx, outgoing) = mpsc::channel();
+        stop.trip();
+        let events = spawn_relay_reader(
+            "rel://127.0.0.1:1".to_string(),
+            crate::nacl::PeerKey::generate(),
+            vec![0],
+            control.clone(),
+            stop,
+            None,
+            outgoing,
+        );
+        assert!(events.recv_timeout(Duration::from_secs(5)).is_err());
+        assert!(!control.relay_is_up());
+    }
+
     #[test]
     fn a_reflexive_candidate_advertises_the_mapped_port() {
         let mapped: SocketAddr = "203.0.113.5:45123".parse().unwrap();

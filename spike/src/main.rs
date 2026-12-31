@@ -111,7 +111,6 @@ pub mod sigpb {
     include!(concat!(env!("OUT_DIR"), "/signalexchange.rs"));
 }
 
-use std::sync::mpsc;
 use std::time::Duration;
 use std::time::Instant;
 
@@ -541,13 +540,6 @@ fn cmd_up(c: &Cli) {
             c2.send_offers();
         }
 
-        // The events of the relay server: the reader thread owns the
-        // connection, so the client only reads the events it sends.
-        let relay_events = c2
-            .relay_events
-            .take()
-            .unwrap_or_else(|| mpsc::channel().1);
-
         // Port forwarding: a local port is forwarded to a remote address
         // through the tunnel. The specification has the form
         // `local_port:remote_host:remote_port`. It is an extra of
@@ -625,7 +617,6 @@ fn cmd_up(c: &Cli) {
         client::run(
             &mut c2,
             events,
-            relay_events,
             netmon_events,
             run_for,
             Some(Box::new(move |c: &client::Client| {
