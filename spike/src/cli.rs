@@ -238,6 +238,33 @@ const SSH_EXEC_FLAGS: &[&str] = &[
     "working-dir",
 ];
 
+/// The flags that are accepted for the scripts of the official client and that
+/// this one does not act on.
+const FLAGS_WITHOUT_EFFECT: &[&str] = &[
+    "allow-remote-jobs",
+    "anonymize",
+    "anonymize-level",
+    "disable-auto-connect",
+    "dns-resolver-address",
+    "dns-router-interval",
+    "enable-local-metrics",
+    "external-ip-map",
+    "extra-dns-labels",
+    "extra-iface-blacklist",
+    "filter-by-connection-type",
+    "filter-by-ips",
+    "filter-by-names",
+    "filter-by-status",
+    "local-metrics-address",
+    "log-file",
+    "log-level",
+    "with-custom-domain",
+    "with-name-prefix",
+];
+
+/// The flags that protect an exposed port and that this client does not have.
+const EXPOSE_PROTECTION_FLAGS: &[&str] = &["with-password", "with-pin", "with-user-groups"];
+
 /// The flags a command defines on top of the global ones.
 fn command_flags(command: &str) -> &'static [&'static str] {
     match command {
@@ -489,12 +516,27 @@ impl Cli {
         }
     }
 
+    /// The given flags that have no effect.
+    pub fn without_effect(&self) -> Vec<&'static str> {
+        given(self, FLAGS_WITHOUT_EFFECT)
+    }
+
+    /// The given flags that ask for a protection the port would not have.
+    pub fn missing_protection(&self) -> Vec<&'static str> {
+        given(self, EXPOSE_PROTECTION_FLAGS)
+    }
+
     /// The path of the state file.
     pub fn state_path(&self) -> PathBuf {
         let from_env = std::env::var("NB_CONFIG").ok();
         let from_profile = self.flag("profile").map(|p| format!("/var/lib/netbird/{}.json", p));
         State::path(self.flag("config").or(from_env.as_deref()).or(from_profile.as_deref()))
     }
+}
+
+/// The flags of a list that were given and not switched off.
+fn given(c: &Cli, list: &[&'static str]) -> Vec<&'static str> {
+    list.iter().copied().filter(|f| c.has(f)).collect()
 }
 
 /// The global help.
@@ -1228,4 +1270,27 @@ pub fn peer_states(
             }
         })
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn parse(line: &str) -> Cli {
+        let argv: Vec<String> = line.split(' ').map(str::to_string).collect();
+        Cli::parse(&argv)
+    }
+
+    #[test]
+    fn the_flags_without_effect_are_named() {
+        let c = parse("up --external-ip-map 192.0.2.1 --allow-remote-jobs=false -l debug --mtu 1280");
+        assert_eq!(c.without_effect(), ["external-ip-map", "log-level"]);
+        assert!(parse("up --foreground-mode").without_effect().is_empty());
+    }
+
+    #[test]
+    fn a_protection_that_is_missing_is_noticed() {
+        assert_eq!(parse("expose 80 --with-pin 123456").missing_protection(), ["with-pin"]);
+        assert!(parse("expose 80").missing_protection().is_empty());
+    }
 }

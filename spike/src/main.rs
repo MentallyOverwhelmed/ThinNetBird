@@ -198,6 +198,13 @@ fn main() {
         std::process::exit(1);
     }
 
+    if let Some(flag) = c.missing_protection().first() {
+        eprintln!("Error: --{} is not supported: the port would be open without it", flag);
+        std::process::exit(1);
+    }
+    for flag in c.without_effect() {
+        eprintln!("Warning: --{} has no effect in this client", flag);
+    }
     match c.command.as_str() {
         "up" => cmd_up(&c),
         "down" => cmd_down(&c),

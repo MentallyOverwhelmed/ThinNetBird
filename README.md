@@ -106,7 +106,7 @@ the client does:
 | `--block-inbound` | Drop every inbound connection. |
 | `--allow-server-ssh` | Let the management service ask this peer to run an SSH server. |
 | `--profile` | Use a named profile (several peers from one machine). |
-| `--log-level` | `trace`, `debug`, `info`, `warn`, `error`. |
+| `--log-level` | Accepted for the scripts of the official client, without effect. |
 
 > `--enable-rosenpass` and `--rosenpass-permissive` are kept for parity: the
 > official client marks them deprecated and hides them from `--help`.
