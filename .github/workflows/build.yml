@@ -1,8 +1,12 @@
 name: build
 
-# Builds run locally with scripts/run-workflow.sh; kept dispatch-only to avoid
-# spending GitHub Actions quota on every push.
+# Builds run on pushes to the long-lived branches and on pull requests. Tags
+# are still released locally with scripts/run-workflow.sh.
 on:
+  push:
+    branches: [main, stable]
+  pull_request:
+    branches: [main, stable]
   workflow_dispatch:
 
 jobs:
