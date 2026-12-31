@@ -42,11 +42,24 @@ require_clean() {
     fi
 }
 
+release_notes() {
+    local tag="$1" prev
+    printf '## Changes\n\n'
+    prev="$(git -C "$ROOT" describe --tags --abbrev=0 "$tag^" 2>/dev/null || true)"
+    if [ -n "$prev" ]; then
+        git -C "$ROOT" log --format='- %h %s' "$prev..$tag"
+    else
+        git -C "$ROOT" log --format='- %h %s' -n 50 "$tag"
+    fi
+}
+
 publish_release() {
     local tag="$1" notes="$2" prerelease="$3"
-    local notes_args=(--notes "Automated release.")
+    local notes_args
     if [ -n "$notes" ]; then
         notes_args=(--notes-file "$notes")
+    else
+        notes_args=(--notes "$(release_notes "$tag")")
     fi
     if [ "$prerelease" = 1 ]; then
         gh release create "$tag" "$ROOT"/release/*.tar.gz --repo "$REPO" \

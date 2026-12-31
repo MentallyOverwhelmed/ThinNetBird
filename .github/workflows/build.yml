@@ -117,5 +117,16 @@ jobs:
           case "$GITHUB_REF_NAME" in
             *-nightly.*) prerelease=--prerelease ;;
           esac
+          notes_file="$(mktemp)"
+          prev="$(git describe --tags --abbrev=0 "$GITHUB_REF_NAME^" 2>/dev/null || true)"
+          {
+            echo "## Changes"
+            echo
+            if [ -n "$prev" ]; then
+              git log --format='- %h %s' "$prev..$GITHUB_REF_NAME"
+            else
+              git log --format='- %h %s' -n 50 "$GITHUB_REF_NAME"
+            fi
+          } > "$notes_file"
           gh release create "$GITHUB_REF_NAME" --title "ThinNetBird $GITHUB_REF_NAME" \
-            --notes "Automated release." $prerelease release/*.tar.gz
+            --notes-file "$notes_file" $prerelease release/*.tar.gz
