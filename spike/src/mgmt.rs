@@ -160,6 +160,14 @@ impl MgmtClient {
         Self::peer_meta_v6(hostname, true)
     }
 
+    /// The NetBird release whose control-plane features this client implements.
+    ///
+    /// The management server gates firewall port ranges on 0.48.0. Later gates
+    /// would change the protocol in ways this client does not implement: the DNS
+    /// forwarder port on 0.59.0 and native SSH on 0.60.0. The `-thinnetbird`
+    /// suffix identifies the client; the server strips it before comparing.
+    const NETBIRD_COMPAT_VERSION: &str = "0.48.0";
+
     /// The same, telling whether the overlay speaks IPv6.
     ///
     /// The capabilities are the ones of the official client
@@ -179,7 +187,7 @@ impl MgmtClient {
             core: std::env::consts::ARCH.to_string(),
             platform: "linux".to_string(),
             os: "linux".to_string(),
-            netbird_version: format!("{}-thinnetbird", env!("CARGO_PKG_VERSION")),
+            netbird_version: format!("{}-thinnetbird", Self::NETBIRD_COMPAT_VERSION),
             ui_version: String::new(),
             kernel_version: kernel_version(),
             os_version: os_version(),
@@ -373,4 +381,18 @@ pub fn base64_decode(s: &str) -> Option<Vec<u8>> {
         }
     }
     Some(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn peer_meta_reports_the_version_that_negotiates_port_ranges() {
+        let meta = MgmtClient::peer_meta_v6("host", true);
+        assert_eq!(meta.netbird_version, "0.48.0-thinnetbird");
+        assert_eq!(meta.capabilities, vec![1, 2]);
+        let meta = MgmtClient::peer_meta_v6("host", false);
+        assert_eq!(meta.capabilities, vec![1]);
+    }
 }
