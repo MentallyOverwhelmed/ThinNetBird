@@ -14,9 +14,11 @@ use std::collections::BTreeSet;
 use std::io;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::sync::mpsc::{self, Receiver, Sender};
+use std::sync::Arc;
 use std::time::Duration;
 
 use crate::firewall::FW_MARK;
+use crate::thread::Stop;
 
 /// The debounce of the official monitor (`debounceTime`).
 pub const DEBOUNCE: Duration = Duration::from_secs(2);
@@ -220,22 +222,25 @@ fn classify_family(before: &Option<Nexthop>, after: &Option<Nexthop>) -> ChangeK
 
 /// Starts the monitor thread and returns the channel of the changes it finds.
 ///
-/// The thread exits when the receiver is dropped (the client is going down).
-pub fn spawn() -> Receiver<Change> {
+/// The thread exits when `stop` is tripped (the client is going down).
+pub fn spawn(stop: Arc<Stop>) -> Receiver<Change> {
     let (tx, rx) = mpsc::channel();
     crate::thread::spawn_named("tnb-netmon", move || {
         let baseline = read_snapshot().unwrap_or_default();
         if crate::debug::on("NETMON") {
             eprintln!("netmon: baseline v4={:?} v6={:?}", baseline.v4, baseline.v6);
         }
-        monitor_loop(baseline, &tx);
+        monitor_loop(baseline, &tx, &stop);
     });
     rx
 }
 
-fn monitor_loop(mut baseline: NextHops, tx: &Sender<Change>) {
+fn monitor_loop(mut baseline: NextHops, tx: &Sender<Change>, stop: &Stop) {
     loop {
-        std::thread::sleep(POLL);
+        stop.sleep(POLL);
+        if stop.tripped() {
+            return;
+        }
         // A failed lookup says nothing about the network: it is reported as
         // `Unknown` and the baseline stays.
         let after = match read_snapshot() {
@@ -269,7 +274,7 @@ fn monitor_loop(mut baseline: NextHops, tx: &Sender<Change>) {
         }
 
         // Debounce: wait for the change to settle, then classify again.
-        std::thread::sleep(DEBOUNCE);
+        stop.sleep(DEBOUNCE);
         let settled = read_snapshot().unwrap_or(after);
         let kind = kind_of(&baseline, &settled);
         if kind == ChangeKind::None {
@@ -304,6 +309,15 @@ mod tests {
             ifname: name.to_string(),
             gateway: gw.parse().ok(),
         })
+    }
+
+    #[test]
+    fn the_monitor_ends_with_the_client() {
+        let stop = Stop::new();
+        let changes = spawn(stop.clone());
+        stop.trip();
+        let end = changes.recv_timeout(Duration::from_secs(5));
+        assert!(matches!(end, Err(mpsc::RecvTimeoutError::Disconnected)));
     }
 
     #[test]

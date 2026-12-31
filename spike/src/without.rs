@@ -105,7 +105,7 @@ pub mod netmon {
         pub kind: ChangeKind,
     }
 
-    pub fn spawn() -> std::sync::mpsc::Receiver<Change> {
+    pub fn spawn(_stop: std::sync::Arc<crate::thread::Stop>) -> std::sync::mpsc::Receiver<Change> {
         std::sync::mpsc::channel().1
     }
 }

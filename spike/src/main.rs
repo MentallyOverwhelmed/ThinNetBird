@@ -711,7 +711,7 @@ fn cmd_up(c: &Cli) {
         // route and lets the client renegotiate instead of tearing the tunnel
         // down. It is off on Linux unless `-N` enables it.
         let netmon_events = if opts.network_monitor {
-            Some(netmon::spawn())
+            Some(netmon::spawn(c2.stop.clone()))
         } else {
             None
         };
