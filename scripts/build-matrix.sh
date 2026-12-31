@@ -124,6 +124,9 @@ build_one() {
     else
         export RUSTFLAGS="-C force-unwind-tables=no -C relocation-model=static -Zunstable-options -Cpanic=immediate-abort -C link-self-contained=no"
     fi
+    case "$rust_target" in
+        mips*-*) RUSTFLAGS="$RUSTFLAGS -C link-arg=-Wl,-T,$ROOT/scripts/mips.ld" ;;
+    esac
 
     # The build logs go to a temporary directory that works both locally
     # and in CI. They are kept (not discarded) so a failure in CI can be
