@@ -3303,6 +3303,7 @@ impl Client {
 
         // The peers that left the map leave their guard.
         self.guards.retain(|k, _| peers.contains(k));
+        self.ice.retain_sessions(&peers);
         if offered {
             self.send_candidates();
         }
@@ -4862,7 +4863,18 @@ fn remember_rosenpass(client: &mut Client, from: &str, body: &sigpb::Body) {
     }
 }
 
+/// Handles a message of the signal server.
+///
+/// Anybody who knows our public key can send one, so only the peers of the
+/// network map are heard. A peer whose message arrives before the map that
+/// brings it repeats its offer.
 fn handle_signal_message(client: &mut Client, from: &str, body: &sigpb::Body) {
+    if !client.peers.iter().any(|p| p.wg_pubkey == from) {
+        if crate::debug::on("ICE") {
+            eprintln!("signal message from {}: not a peer of the network", from);
+        }
+        return;
+    }
     let r#type = body.r#type;
     // One line per message used to be printed here; with a chatty peer that is
     // thousands of lines an hour and a measurable amount of the core.

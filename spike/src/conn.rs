@@ -64,6 +64,10 @@ pub struct IceRunner {
     last_scan: Option<Instant>,
 }
 
+/// The datagrams that may wait for the main loop. Anybody can send to the
+/// socket, so the queue has a limit.
+const QUEUED_DATAGRAMS: usize = 1024;
+
 impl IceRunner {
     /// Creates the ICE socket and starts the reader thread.
     pub fn new(
@@ -89,7 +93,7 @@ impl IceRunner {
             std::net::IpAddr::V6(v6) if v6.is_unspecified() => None,
             ip => Some(ip),
         };
-        let (tx, rx) = mpsc::channel();
+        let (tx, rx) = mpsc::sync_channel(QUEUED_DATAGRAMS);
 
         let read_socket = socket.try_clone()?;
         let events = tx.clone();
@@ -110,9 +114,10 @@ impl IceRunner {
                         {
                             eprintln!("  ice recv WG {} bytes (type {}) from {}", n, buf[0], from);
                         }
-                        if events
-                            .send(IceEvent::Datagram(buf[..n].to_vec(), from))
-                            .is_err()
+                        // A full queue drops the datagram, like a full
+                        // socket does.
+                        if let Err(mpsc::TrySendError::Disconnected(_)) =
+                            events.try_send(IceEvent::Datagram(buf[..n].to_vec(), from))
                         {
                             break;
                         }
@@ -158,6 +163,12 @@ impl IceRunner {
         if session_id.is_some() {
             session.session_id = session_id;
         }
+    }
+
+    /// Forgets the sessions of the peers that left the network.
+    pub fn retain_sessions(&mut self, peers: &[String]) {
+        self.sessions.retain(|k, _| peers.contains(k));
+        self.last_check.retain(|k, _| peers.contains(k));
     }
 
     /// The session id of a peer, if it is known.

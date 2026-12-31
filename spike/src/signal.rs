@@ -44,6 +44,10 @@ pub const HEADER_ID: &str = "x-wiretrustee-peer-id";
 /// Header the server sends back once the peer is registered.
 pub const HEADER_REGISTERED: &str = "x-wiretrustee-peer-registered";
 
+/// The secretbox keys kept of the senders. Anybody can write to us, so the
+/// cache starts again when it is full.
+const MAX_PEER_KEYS: usize = 1024;
+
 /// The sender threads, each with its own connection to the signal server.
 ///
 /// Four is what the bench with three peers needs to keep every one of them
@@ -294,6 +298,9 @@ impl SignalClient {
             Some(k) => *k,
             None => {
                 let k = own_key.secretbox_key(&sender);
+                if self.peer_keys.len() >= MAX_PEER_KEYS {
+                    self.peer_keys.clear();
+                }
                 self.peer_keys.insert(sender, k);
                 k
             }
@@ -318,21 +325,29 @@ impl SignalClient {
     /// stream that is merely idle (the read timeout) so the watchdog of the
     /// reader can send a probe and only reconnect when the probe is lost.
     pub fn recv_event(&mut self) -> SignalRecv {
-        let conn = match self.conn.as_mut() {
-            Some(c) => c,
-            None => return SignalRecv::Failed("signal client cannot receive".into()),
-        };
-        let raw = match conn.recv_message(self.stream_id) {
-            Ok(Some(m)) => m,
-            Ok(None) => return SignalRecv::Closed,
-            Err(H2Error::Io(ref e)) if e.kind() == std::io::ErrorKind::TimedOut => {
-                return SignalRecv::Inactive;
+        loop {
+            let conn = match self.conn.as_mut() {
+                Some(c) => c,
+                None => return SignalRecv::Failed("signal client cannot receive".into()),
+            };
+            let raw = match conn.recv_message(self.stream_id) {
+                Ok(Some(m)) => m,
+                Ok(None) => return SignalRecv::Closed,
+                Err(H2Error::Io(ref e)) if e.kind() == std::io::ErrorKind::TimedOut => {
+                    return SignalRecv::Inactive;
+                }
+                Err(e) => return SignalRecv::Failed(e.to_string()),
+            };
+            // A message that does not decrypt says something about its sender,
+            // not about the stream: the next one is read.
+            match self.decode_stream_message(&raw) {
+                Ok((from, body)) => return SignalRecv::Message(from, body),
+                Err(e) => {
+                    if crate::debug::on("ICE") {
+                        eprintln!("signal message ignored: {}", e);
+                    }
+                }
             }
-            Err(e) => return SignalRecv::Failed(e.to_string()),
-        };
-        match self.decode_stream_message(&raw) {
-            Ok((from, body)) => SignalRecv::Message(from, body),
-            Err(e) => SignalRecv::Failed(e),
         }
     }
 
