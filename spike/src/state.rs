@@ -486,7 +486,7 @@ fn temp_path(path: &Path) -> PathBuf {
 /// reader or a power loss finds the old text or the new one, never a part of
 /// it. A file that has the text already is not written again. With `sync` the
 /// call waits until the text is on the disk; a `secret` is for its owner only.
-fn replace_file(path: &Path, text: &str, secret: bool, sync: bool) -> std::io::Result<()> {
+pub fn replace_file(path: &Path, text: &str, secret: bool, sync: bool) -> std::io::Result<()> {
     // The rename has to replace the file, not a link that points to it.
     let path = match std::fs::read_link(path) {
         Ok(target) => path.parent().unwrap_or(Path::new("")).join(target),

@@ -1022,6 +1022,29 @@ mod tests {
     use super::*;
     use std::net::{TcpStream, UdpSocket};
 
+    #[test]
+    fn the_configuration_is_replaced_and_keeps_its_mode() {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        let dir = std::env::temp_dir().join(format!("tnb-resolv-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("resolv.conf");
+        let backup = backup_path(&path);
+        std::fs::write(&path, "nameserver 192.0.2.1\n").unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o664)).unwrap();
+        std::fs::write(&backup, "nameserver 192.0.2.1\n").unwrap();
+        let before = std::fs::metadata(&path).unwrap();
+
+        replace_conf(&path, b"nameserver 192.0.2.2\n").unwrap();
+        let after = std::fs::metadata(&path).unwrap();
+        assert_ne!(after.ino(), before.ino());
+        assert_eq!(after.mode(), before.mode());
+
+        restore_conf(&path, b"nameserver 192.0.2.1\n");
+        assert_eq!(std::fs::read(&path).unwrap(), b"nameserver 192.0.2.1\n");
+        assert!(!backup.exists());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
     /// The resolver forwards the query to the server of the network and
     /// gives the answer back to the one that asked.
     #[test]
@@ -1351,7 +1374,9 @@ impl ResolvConf {
             Ok(b) => Some(b),
             Err(_) => match std::fs::read(path) {
                 Ok(b) => {
-                    let _ = std::fs::write(&backup, &b);
+                    if let Err(e) = replace_conf(&backup, &b) {
+                        eprintln!("  the copy {} can not be written: {}", backup.display(), e);
+                    }
                     Some(b)
                 }
                 Err(_) => None,
@@ -1580,15 +1605,16 @@ impl ResolvConf {
         for up in upstreams {
             out.push_str(&format!("nameserver {}\n", up));
         }
-        let _ = std::fs::write(&self.path, out);
+        if let Err(e) = replace_conf(&self.path, out.as_bytes()) {
+            eprintln!("  {} can not be written: {}", self.path.display(), e);
+        }
     }
 
     /// Puts the original file back and drops the backup.
     fn restore_file(&self) {
         if let Some(original) = &self.original {
-            let _ = std::fs::write(&self.path, original);
+            restore_conf(&self.path, original);
         }
-        let _ = std::fs::remove_file(backup_path(&self.path));
     }
 }
 
@@ -1603,6 +1629,29 @@ impl Drop for ResolvConf {
             }
         }
         self.restore();
+    }
+}
+
+/// Replaces a file of the DNS of the host in one step, with the mode it had.
+fn replace_conf(path: &Path, data: &[u8]) -> io::Result<()> {
+    let Ok(text) = std::str::from_utf8(data) else {
+        return std::fs::write(path, data);
+    };
+    let mode = std::fs::metadata(path).map(|m| m.permissions());
+    crate::state::replace_file(path, text, false, true)?;
+    match mode {
+        Ok(mode) => std::fs::set_permissions(path, mode),
+        Err(_) => Ok(()),
+    }
+}
+
+/// Puts the original file back. The copy goes away once it is in place.
+fn restore_conf(path: &Path, original: &[u8]) {
+    match replace_conf(path, original) {
+        Ok(()) => {
+            let _ = std::fs::remove_file(backup_path(path));
+        }
+        Err(e) => eprintln!("  {} can not be restored: {}", path.display(), e),
     }
 }
 
@@ -1631,8 +1680,7 @@ pub fn restore_unclean(manager: &str, iface: &str, path: &str) {
             let path = Path::new(path);
             let backup = backup_path(path);
             if let Ok(original) = std::fs::read(&backup) {
-                let _ = std::fs::write(path, original);
-                let _ = std::fs::remove_file(&backup);
+                restore_conf(path, &original);
             }
         }
         _ => return,
