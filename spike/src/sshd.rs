@@ -937,8 +937,7 @@ fn http_get_once(url: &str) -> Result<(String, Option<String>), String> {
     stream
         .write_all(req.as_bytes())
         .map_err(|e| e.to_string())?;
-    let mut buf = Vec::new();
-    stream.read_to_end(&mut buf).map_err(|e| e.to_string())?;
+    let buf = crate::tls::read_answer(stream).map_err(|e| e.to_string())?;
     let split = buf
         .windows(4)
         .position(|w| w == b"\r\n\r\n")
@@ -1009,7 +1008,7 @@ fn decode_chunked(mut body: &[u8]) -> Result<Vec<u8>, String> {
         if size == 0 {
             break;
         }
-        if body.len() < size + 2 {
+        if body.get(size..size.saturating_add(2)).is_none() {
             return Err("truncated chunk".into());
         }
         out.extend_from_slice(&body[..size]);

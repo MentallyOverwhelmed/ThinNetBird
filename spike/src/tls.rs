@@ -304,6 +304,22 @@ pub fn connect(host: &str, port: u16, alpn: &str) -> io::Result<TlsStream> {
     TlsStream::connect(host, port, alpn)
 }
 
+/// Largest answer that is accepted from a web server.
+const MAX_ANSWER: u64 = 1024 * 1024;
+
+/// Reads the answer of a web server until it closes the connection.
+pub fn read_answer(stream: impl Read) -> io::Result<Vec<u8>> {
+    let mut buf = Vec::new();
+    stream.take(MAX_ANSWER + 1).read_to_end(&mut buf)?;
+    if buf.len() as u64 > MAX_ANSWER {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "the answer of the server is too large",
+        ));
+    }
+    Ok(buf)
+}
+
 /// Number of roots available in the system trust store.
 pub fn native_roots_count() -> usize {
     system_roots().len()
@@ -382,6 +398,12 @@ mod tests {
         };
         assert_eq!(rc, 0);
         assert_eq!(value, DEAD_PATH_TIMEOUT_MS);
+    }
+
+    #[test]
+    fn an_answer_without_an_end_is_refused() {
+        assert_eq!(read_answer(io::Cursor::new(b"abc")).unwrap(), b"abc");
+        assert!(read_answer(io::repeat(b'x').take(2 * MAX_ANSWER)).is_err());
     }
 
     #[test]

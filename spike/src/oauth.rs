@@ -4,7 +4,7 @@
 //! a URL and enters a code, and the client receives a JWT that it sends
 //! to the management server instead of a setup key.
 
-use std::io::{Read, Write};
+use std::io::Write;
 use std::time::Duration;
 
 const HTTP_TIMEOUT: Duration = Duration::from_secs(15);
@@ -118,7 +118,7 @@ fn decode_chunked(mut body: &[u8]) -> Result<Vec<u8>, String> {
         if size == 0 {
             break;
         }
-        if body.len() < size + 2 || &body[size..size + 2] != b"\r\n" {
+        if body.get(size..size.saturating_add(2)) != Some(b"\r\n".as_slice()) {
             return Err("oauth: truncated chunked response".into());
         }
         out.extend_from_slice(&body[..size]);
@@ -195,8 +195,7 @@ fn http_post(url: &str, body: &str) -> Result<HttpResponse, String> {
         path, host_header, body.len(), body
     );
     stream.write_all(req.as_bytes()).map_err(|e| e.to_string())?;
-    let mut buf = Vec::new();
-    stream.read_to_end(&mut buf).map_err(|e| e.to_string())?;
+    let buf = crate::tls::read_answer(stream).map_err(|e| e.to_string())?;
     parse_http_response(&buf)
 }
 
@@ -339,5 +338,6 @@ mod tests {
     fn http_error_helpers_validate_input() {
         assert!(parse_http_response(b"not http").is_err());
         assert!(decode_chunked(b"5\r\nhello").is_err());
+        assert!(decode_chunked(b"ffffffffffffffff\r\nhello").is_err());
     }
 }

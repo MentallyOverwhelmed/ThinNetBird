@@ -13,6 +13,10 @@ use std::collections::VecDeque;
 /// HPACK header.
 pub type Header = (String, String);
 
+/// Largest header list that is accepted, counted as RFC 7541 does: a few
+/// bytes of a block can name an entry of the table again and again.
+pub const MAX_HEADER_LIST: usize = 64 * 1024;
+
 /// HPACK decoder with dynamic table.
 pub struct Decoder {
     dynamic: VecDeque<Header>,
@@ -37,9 +41,11 @@ impl Decoder {
 
     /// Decodes a complete header block.
     pub fn decode(&mut self, buf: &[u8]) -> Result<Vec<Header>, String> {
-        let mut out = Vec::new();
+        let mut out: Vec<Header> = Vec::new();
+        let mut listed = 0usize;
         let mut i = 0usize;
         while i < buf.len() {
+            let known = out.len();
             let b = buf[i];
             if b & 0x80 != 0 {
                 // 6.1 Indexed Header Field
@@ -63,6 +69,12 @@ impl Decoder {
                 // 6.2.2/6.2.3 Literal without indexing / never indexed
                 let (name, value) = self.literal(buf, &mut i, 4)?;
                 out.push((name, value));
+            }
+            for (name, value) in &out[known..] {
+                listed += name.len() + value.len() + 32;
+            }
+            if listed > MAX_HEADER_LIST {
+                return Err("HPACK: the header list is too long".into());
             }
         }
         Ok(out)
@@ -153,7 +165,7 @@ fn read_string(buf: &[u8], i: &mut usize) -> Result<String, String> {
     }
     let huffman = buf[*i] & 0x80 != 0;
     let len = read_int(buf, i, 7)? as usize;
-    if *i + len > buf.len() {
+    if len > buf.len() - *i {
         return Err("HPACK: truncated string".into());
     }
     let raw = &buf[*i..*i + len];
@@ -225,4 +237,26 @@ fn huffman_decode(raw: &[u8]) -> Result<String, String> {
         }
     }
     Ok(String::from_utf8_lossy(&out).into_owned())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_small_block_with_a_long_header_list_is_refused() {
+        // An entry of 4000 bytes for the table, that is then named by one byte.
+        let mut block = vec![0x40, 1, b'a', 0x7f, 0xa1, 0x1e];
+        block.extend_from_slice(&[b'x'; 4000]);
+        assert_eq!(Decoder::new().decode(&block).unwrap()[0].1.len(), 4000);
+        block.extend_from_slice(&[0xbe; 100]);
+        assert!(Decoder::new().decode(&block).is_err());
+    }
+
+    #[test]
+    fn a_string_longer_than_the_block_is_refused() {
+        // The length is u32::MAX, which overflows an index of 32 bits.
+        let block = [0x00, 0x7f, 0x80, 0xff, 0xff, 0xff, 0xf];
+        assert!(Decoder::new().decode(&block).is_err());
+    }
 }
