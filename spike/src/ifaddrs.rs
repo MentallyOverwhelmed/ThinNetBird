@@ -41,8 +41,8 @@ fn ifreq(name: &str) -> io::Result<[u8; 40]> {
 
 /// Returns the index of an interface.
 pub fn if_index(ifname: &str) -> io::Result<u32> {
-    let sock = open_if_socket()?;
     let mut ifr = ifreq(ifname)?;
+    let sock = open_if_socket()?;
     let rc = unsafe {
         libc::ioctl(
             sock,
@@ -69,8 +69,8 @@ pub fn if_index(ifname: &str) -> io::Result<u32> {
 /// Brings an interface up or down.
 /// Sets the MTU of an interface.
 pub fn set_mtu(ifname: &str, mtu: u16) -> io::Result<()> {
-    let sock = open_if_socket()?;
     let mut ifr = ifreq(ifname)?;
+    let sock = open_if_socket()?;
     // The ifreq has the interface name in the first 16 bytes and the
     // MTU in the union that follows it.
     ifr[16..18].copy_from_slice(&mtu.to_ne_bytes());
@@ -91,8 +91,8 @@ pub fn set_mtu(ifname: &str, mtu: u16) -> io::Result<()> {
 }
 
 pub fn set_link_up(ifname: &str, up: bool) -> io::Result<()> {
-    let sock = open_if_socket()?;
     let mut ifr = ifreq(ifname)?;
+    let sock = open_if_socket()?;
 
     // Read the current flags.
     let rc = unsafe {

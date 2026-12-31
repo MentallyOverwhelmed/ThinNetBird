@@ -3227,7 +3227,10 @@ impl Client {
         let active = self.connected.len() + self.relay_proxies.len();
         if active > 0 && now.saturating_duration_since(self.last_wg_scan) >= WG_SCAN_INTERVAL {
             self.last_wg_scan = now;
-            self.wg_ages = self.tunnel.handshake_epochs();
+            // The last list stays valid when the kernel cannot give a whole one.
+            if let Ok(ages) = self.tunnel.handshake_epochs() {
+                self.wg_ages = ages;
+            }
         }
 
         let peers: Vec<String> = self.peers.iter().map(|p| p.wg_pubkey.clone()).collect();

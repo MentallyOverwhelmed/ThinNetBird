@@ -348,28 +348,25 @@ impl Tunnel {
     /// `None` means the peer never handshaked. It is the input of the
     /// watchdog: a peer whose handshake does not advance has a dead tunnel,
     /// whatever the state of the ICE negotiation is (`wg_watcher.go`).
-    pub fn handshake_epochs(&self) -> Vec<([u8; 32], Option<i64>)> {
+    pub fn handshake_epochs(&self) -> std::io::Result<Vec<([u8; 32], Option<i64>)>> {
         let now = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map(|d| d.as_secs() as i64)
             .unwrap_or(0);
-        match self {
+        Ok(match self {
             Tunnel::Kernel { layout, iface, .. } => {
-                match crate::netlink::peer_handshakes(*layout, iface) {
-                    Ok(peers) => peers
-                        .into_iter()
-                        .map(|(k, secs)| {
-                            // Zero means "never": the kernel never reports a
-                            // handshake at the epoch.
-                            if secs <= 0 || secs > now {
-                                (k, None)
-                            } else {
-                                (k, Some(secs))
-                            }
-                        })
-                        .collect(),
-                    Err(_) => Vec::new(),
-                }
+                crate::netlink::peer_handshakes(*layout, iface)?
+                    .into_iter()
+                    .map(|(k, secs)| {
+                        // Zero means "never": the kernel never reports a
+                        // handshake at the epoch.
+                        if secs <= 0 || secs > now {
+                            (k, None)
+                        } else {
+                            (k, Some(secs))
+                        }
+                    })
+                    .collect()
             }
             #[cfg(feature = "userspace-wg")]
             Tunnel::Userspace { device, .. } => device
@@ -382,7 +379,7 @@ impl Tunnel {
                     (p.public, epoch.filter(|s| *s > 0))
                 })
                 .collect(),
-        }
+        })
     }
 }
 
