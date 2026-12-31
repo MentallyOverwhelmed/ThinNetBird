@@ -626,9 +626,7 @@ fn mix_chain(chain: &[u8; HASH_SIZE], data: &[u8]) -> [u8; HASH_SIZE] {
 /// A random key for the ephemeral keys.
 fn random_key() -> [u8; 32] {
     let mut key = [0u8; 32];
-    unsafe {
-        libc::getrandom(key.as_mut_ptr() as *mut libc::c_void, 32, 0);
-    }
+    crate::random::fill(&mut key);
     key
 }
 

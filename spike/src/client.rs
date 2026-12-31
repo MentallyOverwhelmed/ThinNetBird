@@ -241,9 +241,7 @@ fn wg_stale_secs() -> i64 {
 /// A random `u32`, for the jitter of the backoff and the timeout of a peer.
 fn random_u32() -> u32 {
     let mut b = [0u8; 4];
-    unsafe {
-        libc::getrandom(b.as_mut_ptr() as *mut libc::c_void, b.len(), 0);
-    }
+    crate::random::fill(&mut b);
     u32::from_le_bytes(b)
 }
 
@@ -3544,7 +3542,7 @@ impl Client {
         };
         match ice::resolve_stun(stun, 3478) {
             Ok(server) => {
-                let tx_id = self.ice.next_transaction_id();
+                let tx_id = crate::random::bytes();
                 let req = ice::srflx_request(&tx_id);
                 match self.ice.send(&req, server) {
                     Ok(_) => {
@@ -4741,9 +4739,7 @@ impl Client {
 /// Generates a random session id (5 bytes, like the upstream client).
 fn random_session_id() -> Vec<u8> {
     let mut id = vec![0u8; 5];
-    unsafe {
-        libc::getrandom(id.as_mut_ptr() as *mut libc::c_void, id.len(), 0);
-    }
+    crate::random::fill(&mut id);
     id
 }
 
@@ -4751,9 +4747,7 @@ fn random_session_id() -> Vec<u8> {
 fn free_udp_port() -> Result<u16, String> {
     for _ in 0..32 {
         let mut b = [0u8; 2];
-        unsafe {
-            libc::getrandom(b.as_mut_ptr() as *mut libc::c_void, 2, 0);
-        }
+        crate::random::fill(&mut b);
         let port = 49152u16 + (u16::from_le_bytes(b) % 16384);
         // Check that the port is free.
         let sock = unsafe {

@@ -114,6 +114,7 @@ pub mod netlink;
 pub mod netmon;
 #[cfg(not(feature = "netmon"))]
 pub use without::netmon;
+pub mod random;
 pub mod relay;
 pub mod resolve;
 #[cfg(feature = "rosenpass")]

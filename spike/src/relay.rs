@@ -439,9 +439,7 @@ impl Relay {
             frame.extend_from_slice(&(len as u64).to_be_bytes());
         }
         let mut mask = [0u8; 4];
-        unsafe {
-            libc::getrandom(mask.as_mut_ptr() as *mut libc::c_void, 4, 0);
-        }
+        crate::random::fill(&mut mask);
         frame.extend_from_slice(&mask);
         for (i, b) in data.iter().enumerate() {
             frame.push(b ^ mask[i % 4]);

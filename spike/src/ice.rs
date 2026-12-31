@@ -371,9 +371,7 @@ impl IceSession {
             eprintln!("  ice check dest={}:{}", c.address, c.port);
         }
         let mut tx_id = [0u8; 12];
-        unsafe {
-            libc::getrandom(tx_id.as_mut_ptr() as *mut libc::c_void, 12, 0);
-        }
+        crate::random::fill(&mut tx_id);
         // NetBird assigns the controlling role to the peer with the greater
         // base64 public key; the signal handler sets peer_controlling from it.
         let controlling = !self.peer_controlling.unwrap_or(true);

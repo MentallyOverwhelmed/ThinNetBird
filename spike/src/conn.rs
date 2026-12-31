@@ -62,7 +62,6 @@ pub struct IceRunner {
     /// intervening scans only clone the session keys and their candidates, which
     /// measured 22 kB/s of allocation churn and a fifth of the router's core.
     last_scan: Option<Instant>,
-    next_tx: u32,
 }
 
 impl IceRunner {
@@ -136,7 +135,6 @@ impl IceRunner {
             pending: HashMap::new(),
             last_check: HashMap::new(),
             last_scan: None,
-            next_tx: 0,
         };
         Ok((runner, rx))
     }
@@ -449,19 +447,6 @@ impl IceRunner {
                 Err(e)
             }
         }
-    }
-
-    /// Generates a new transaction id.
-    pub fn next_transaction_id(&mut self) -> [u8; 12] {
-        self.next_tx = self.next_tx.wrapping_add(1);
-        let mut id = [0u8; 12];
-        id[..4].copy_from_slice(&self.next_tx.to_be_bytes());
-        let ts = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_nanos() as u64)
-            .unwrap_or(0);
-        id[4..12].copy_from_slice(&ts.to_be_bytes());
-        id
     }
 }
 

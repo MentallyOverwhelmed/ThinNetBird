@@ -83,9 +83,7 @@ impl IceCredentials {
 
 fn random_alpha(alpha: &[u8], n: usize) -> String {
     let mut buf = vec![0u8; n];
-    unsafe {
-        libc::getrandom(buf.as_mut_ptr() as *mut libc::c_void, n, 0);
-    }
+    crate::random::fill(&mut buf);
     buf.iter()
         .map(|b| alpha[*b as usize % alpha.len()] as char)
         .collect()

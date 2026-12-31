@@ -142,11 +142,7 @@ impl ResolvConfig {
 
 /// Asks a server of the resolvers for the addresses of a name.
 fn query(name: &str, qtype: u16, servers: &[IpAddr]) -> Option<Vec<IpAddr>> {
-    let id: u16 = (std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_nanos() as u64)
-        .unwrap_or(0)
-        ^ ((std::process::id() as u64) << 16)) as u16;
+    let id = u16::from_ne_bytes(crate::random::bytes());
     let message = build_query(id, name, qtype);
     let socket = UdpSocket::bind(std::net::SocketAddr::from(([0, 0, 0, 0], 0))).ok()?;
     socket.set_read_timeout(Some(TIMEOUT)).ok()?;
