@@ -753,9 +753,10 @@ fn rule_peers(rule: &pb::FirewallRule) -> Option<Vec<netlink::AllowedIp>> {
 fn rule_port(rule: &pb::FirewallRule) -> Option<String> {
     let (start, end) = match rule.port_info.as_ref().and_then(|i| i.port_selection.as_ref()) {
         Some(pb::port_info::PortSelection::Port(p)) if *p != 0 => (*p, *p),
-        Some(pb::port_info::PortSelection::Range(r)) if r.start != 0 && r.end != 0 => {
-            (r.start, r.end)
+        Some(pb::port_info::PortSelection::Range(r)) if r.start == 0 && r.end == 0 => {
+            return Some(String::new());
         }
+        Some(pb::port_info::PortSelection::Range(r)) => (r.start, r.end),
         _ if rule.port.is_empty() => return Some(String::new()),
         _ => {
             let port = rule.port.parse().ok()?;
@@ -5028,6 +5029,8 @@ mod tests {
         };
         let port = |text| rule_port(&acl("100.64.0.1", pb::RuleProtocol::Tcp, text));
         assert_eq!(range(0, 0).as_deref(), Some(""));
+        assert_eq!(range(0, 1000), None);
+        assert_eq!(range(2000, 0), None);
         assert_eq!(range(1000, 2000).as_deref(), Some("1000-2000"));
         assert_eq!(range(22, 22).as_deref(), Some("22"));
         assert_eq!(range(2000, 1000), None);
