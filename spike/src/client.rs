@@ -922,8 +922,7 @@ pub struct Options {
     pub preshared_key: Option<[u8; 32]>,
     /// `--enable-rosenpass`: derive the rendezvous key of every peer from
     /// the pair of WireGuard public keys (`presharedKey` of the official
-    /// client). The post-quantum exchange of Rosenpass itself is not
-    /// implemented; only the seed it leaves in WireGuard is.
+    /// client) and replace it with the ones of the post-quantum exchange.
     pub enable_rosenpass: bool,
     /// `--rosenpass-permissive`: a peer without Rosenpass keeps the account
     /// key instead of the seed.

@@ -28,7 +28,7 @@ Minimal NetBird client. Each module is real code (not stubs):
 | `proc.rs` | Own process module (fork/exec via posix_spawn) |
 | `thread.rs` | Own threads (no backtrace trampoline) |
 | `state.rs` | State file management |
-| `rosenpass` | `--preshared-key` and the seed; the exchange is not implemented |
+| `rosenpass` | the post-quantum exchange that renews the pre-shared keys (`--enable-rosenpass`) |
 | `portfwd.rs` | TCP port forwarding |
 | `socks.rs` | SOCKS5 proxy |
 | `oauth.rs` | OAuth 2.0 device authorization grant |
