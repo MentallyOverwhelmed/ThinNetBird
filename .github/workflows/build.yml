@@ -1,12 +1,15 @@
 name: build
 
-# Builds run on pushes to the long-lived branches and on pull requests. Tags
-# are still released locally with scripts/run-workflow.sh.
+# Builds run on pushes to the long-lived branches, on pull requests and daily
+# for the nightly prerelease. Verified releases are still made locally with
+# scripts/run-workflow.sh.
 on:
   push:
     branches: [main, stable]
   pull_request:
     branches: [main, stable]
+  schedule:
+    - cron: '0 3 * * *'
   workflow_dispatch:
 
 jobs:
@@ -60,6 +63,13 @@ jobs:
         if: matrix.target == 'x86_64-unknown-linux-musl'
         run: ./dist/x86_64-unknown-linux-musl/thinnetbird-custom selftest
 
+      - name: Upload binary
+        uses: actions/upload-artifact@v4
+        with:
+          name: thinnetbird-${{ matrix.target }}
+          path: dist/${{ matrix.target }}/thinnetbird
+          retention-days: 1
+
   features:
     name: optional parts
     runs-on: ubuntu-latest
@@ -81,56 +91,63 @@ jobs:
         run: ./scripts/check-features.sh
 
   release:
-    name: release artifacts
+    name: nightly release
     needs: matrix
-    if: startsWith(github.ref, 'refs/tags/v')
+    if: github.event_name == 'schedule'
     runs-on: ubuntu-latest
     permissions:
       contents: write
     steps:
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
 
-      - name: Install toolchain
+      - name: Download binaries
+        uses: actions/download-artifact@v4
+        with:
+          pattern: thinnetbird-*
+          path: artifacts
+
+      - name: Arrange binaries
         run: |
-          rustup toolchain install nightly --profile minimal --component rust-src
-          rustup +nightly target add \
-            x86_64-unknown-linux-musl i686-unknown-linux-musl \
-            aarch64-unknown-linux-musl arm-unknown-linux-musleabi \
-            arm-unknown-linux-musleabihf
-          sudo apt-get update -qq
-          sudo apt-get install -y -qq protobuf-compiler
-          mkdir -p /opt/zig
-          curl -sL https://ziglang.org/download/0.16.0/zig-x86_64-linux-0.16.0.tar.xz \
-            | tar xJ -C /opt/zig --strip-components=1
-          echo "/opt/zig" >> "$GITHUB_PATH"
+          mkdir -p dist
+          for dir in artifacts/thinnetbird-*; do
+            target="${dir##*/thinnetbird-}"
+            mkdir -p "dist/$target"
+            cp "$dir/thinnetbird" "dist/$target/thinnetbird"
+          done
 
-      - name: Build every target
-        run: ./scripts/build-matrix.sh
-
-      - name: Smoke test
-        run: ./dist/x86_64-unknown-linux-musl/thinnetbird selftest
+      - name: Determine tag
+        id: tag
+        run: |
+          version="$(sed -n 's/^version = "\([^"]*\)"/\1/p' Cargo.toml | head -n1)"
+          echo "tag=v${version}-nightly.$(date -u +%Y%m%d)" >> "$GITHUB_OUTPUT"
 
       - name: Package
-        run: ./scripts/package-release.sh ${GITHUB_REF_NAME}
+        run: ./scripts/package-release.sh "${{ steps.tag.outputs.tag }}"
 
-      - name: Publish
+      - name: Publish nightly prerelease
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          prerelease=
-          case "$GITHUB_REF_NAME" in
-            *-nightly.*) prerelease=--prerelease ;;
-          esac
+          tag="${{ steps.tag.outputs.tag }}"
+          if gh release view "$tag" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            echo "release $tag already exists; skipping"
+            exit 0
+          fi
           notes_file="$(mktemp)"
-          prev="$(git describe --tags --abbrev=0 "$GITHUB_REF_NAME^" 2>/dev/null || true)"
+          prev="$(git describe --tags --abbrev=0 HEAD 2>/dev/null || true)"
           {
             echo "## Changes"
             echo
             if [ -n "$prev" ]; then
-              git log --format='- %h %s' "$prev..$GITHUB_REF_NAME"
+              git log --format='- %h %s' "$prev..HEAD"
             else
-              git log --format='- %h %s' -n 50 "$GITHUB_REF_NAME"
+              git log --format='- %h %s' -n 50 HEAD
             fi
           } > "$notes_file"
-          gh release create "$GITHUB_REF_NAME" --title "ThinNetBird $GITHUB_REF_NAME" \
-            --notes-file "$notes_file" $prerelease release/*.tar.gz
+          gh release create "$tag" release/*.tar.gz \
+            --repo "$GITHUB_REPOSITORY" \
+            --target "$GITHUB_SHA" \
+            --title "ThinNetBird $tag" \
+            --notes-file "$notes_file" --prerelease
