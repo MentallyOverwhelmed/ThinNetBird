@@ -408,9 +408,14 @@ impl IceRunner {
     /// records that source as the endpoint of the peer, so it has to be the
     /// same endpoint the rest of the tunnel uses.
     pub fn forward_to_wg(&mut self, data: &[u8], from: SocketAddr) -> io::Result<usize> {
-        let dst = match self.wg_addr {
-            Some(ip) => std::net::SocketAddr::from((ip, self.wg_port)),
-            None => std::net::SocketAddr::from(([127, 0, 0, 1], self.wg_port)),
+        let dst = match from {
+            SocketAddr::V4(_) => match self.wg_addr {
+                Some(ip) => std::net::SocketAddr::from((ip, self.wg_port)),
+                None => std::net::SocketAddr::from(([127, 0, 0, 1], self.wg_port)),
+            },
+            SocketAddr::V6(_) => {
+                std::net::SocketAddr::from((std::net::Ipv6Addr::LOCALHOST, self.wg_port))
+            }
         };
         if !self.forward_socks.contains_key(&from) {
             if self.forward_socks.len() >= 64 {
@@ -550,26 +555,26 @@ fn last_transaction_id(msg: &[u8]) -> Option<[u8; 12]> {
 /// replacing it with the ephemeral port of a shared forwarding socket.
 fn transparent_socket(addr: SocketAddr) -> io::Result<UdpSocket> {
     const IP_TRANSPARENT: libc::c_int = 19;
-    let ip = match addr.ip() {
-        std::net::IpAddr::V4(v4) => v4,
-        std::net::IpAddr::V6(_) => {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "IPv6 transparent socket not supported",
-            ))
-        }
+    let domain = match addr {
+        SocketAddr::V4(_) => libc::AF_INET,
+        SocketAddr::V6(_) => libc::AF_INET6,
     };
-    let fd = unsafe { libc::socket(libc::AF_INET, libc::SOCK_DGRAM | libc::SOCK_CLOEXEC, 0) };
+    let fd = unsafe { libc::socket(domain, libc::SOCK_DGRAM | libc::SOCK_CLOEXEC, 0) };
     if fd < 0 {
         return Err(io::Error::last_os_error());
     }
     let result = (|| -> io::Result<()> {
         let enabled = 1i32;
+        let (level, option) = if addr.is_ipv6() {
+            (libc::IPPROTO_IPV6, libc::IPV6_TRANSPARENT)
+        } else {
+            (libc::IPPROTO_IP, IP_TRANSPARENT)
+        };
         unsafe {
             if libc::setsockopt(
                 fd,
-                libc::IPPROTO_IP,
-                IP_TRANSPARENT,
+                level,
+                option,
                 &enabled as *const i32 as *const libc::c_void,
                 std::mem::size_of::<i32>() as libc::socklen_t,
             ) != 0
@@ -577,21 +582,44 @@ fn transparent_socket(addr: SocketAddr) -> io::Result<UdpSocket> {
                 return Err(io::Error::last_os_error());
             }
         }
-        let mut sa: libc::sockaddr_in = unsafe { std::mem::zeroed() };
-        sa.sin_family = libc::AF_INET as u16;
-        sa.sin_port = addr.port().to_be();
-        sa.sin_addr = libc::in_addr {
-            s_addr: u32::from_ne_bytes(ip.octets()),
-        };
-        if unsafe {
-            libc::bind(
-                fd,
-                &sa as *const libc::sockaddr_in as *const libc::sockaddr,
-                std::mem::size_of::<libc::sockaddr_in>() as libc::socklen_t,
-            )
-        } != 0
-        {
-            return Err(io::Error::last_os_error());
+        match addr {
+            SocketAddr::V4(v4) => {
+                let mut sa: libc::sockaddr_in = unsafe { std::mem::zeroed() };
+                sa.sin_family = libc::AF_INET as u16;
+                sa.sin_port = addr.port().to_be();
+                sa.sin_addr = libc::in_addr {
+                    s_addr: u32::from_ne_bytes(v4.ip().octets()),
+                };
+                if unsafe {
+                    libc::bind(
+                        fd,
+                        &sa as *const libc::sockaddr_in as *const libc::sockaddr,
+                        std::mem::size_of::<libc::sockaddr_in>() as libc::socklen_t,
+                    )
+                } != 0
+                {
+                    return Err(io::Error::last_os_error());
+                }
+            }
+            SocketAddr::V6(v6) => {
+                let mut sa: libc::sockaddr_in6 = unsafe { std::mem::zeroed() };
+                sa.sin6_family = libc::AF_INET6 as u16;
+                sa.sin6_port = addr.port().to_be();
+                sa.sin6_addr = libc::in6_addr {
+                    s6_addr: v6.ip().octets(),
+                };
+                sa.sin6_scope_id = v6.scope_id();
+                if unsafe {
+                    libc::bind(
+                        fd,
+                        &sa as *const libc::sockaddr_in6 as *const libc::sockaddr,
+                        std::mem::size_of::<libc::sockaddr_in6>() as libc::socklen_t,
+                    )
+                } != 0
+                {
+                    return Err(io::Error::last_os_error());
+                }
+            }
         }
         Ok(())
     })();
@@ -683,6 +711,27 @@ mod tests {
             ice.on_stun_response(&stun::StunMessage::parse(&data).unwrap(), &data),
             Some(("peer".to_string(), addr))
         );
+    }
+
+    #[test]
+    fn transparent_socket_keeps_an_ipv6_source() {
+        let Ok(receiver) = UdpSocket::bind("[::1]:0") else {
+            return;
+        };
+        let from: SocketAddr = "[fd00::2]:23456".parse().unwrap();
+        let sock = match transparent_socket(from) {
+            Ok(s) => s,
+            Err(e) if e.kind() == io::ErrorKind::PermissionDenied => return,
+            Err(e) => panic!("transparent IPv6 socket: {}", e),
+        };
+        receiver
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .unwrap();
+        sock.send_to(b"v6", receiver.local_addr().unwrap()).unwrap();
+        let mut buf = [0u8; 8];
+        let (n, src) = receiver.recv_from(&mut buf).unwrap();
+        assert_eq!(&buf[..n], b"v6");
+        assert_eq!(src, from);
     }
 
     #[test]
