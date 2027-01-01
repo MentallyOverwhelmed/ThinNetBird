@@ -166,10 +166,10 @@ impl Candidate {
 }
 
 /// Gathers the host candidates of the local host.
-pub fn host_candidates(port: u16) -> Vec<Candidate> {
+pub fn host_candidates(port: u16, skip_iface: &str) -> Vec<Candidate> {
     let mut out = Vec::new();
-    for (index, (_name, ip)) in interface_addresses().into_iter().enumerate() {
-        if ip.is_loopback() {
+    for (index, (name, ip)) in interface_addresses().into_iter().enumerate() {
+        if ip.is_loopback() || name == skip_iface {
             continue;
         }
         let mut c = Candidate::new(CandidateType::Host, ip, port, 1);
@@ -600,7 +600,7 @@ mod tests {
 
     #[test]
     fn host_candidates_use_ice_char_foundations() {
-        for c in host_candidates(51820) {
+        for c in host_candidates(51820, "") {
             let line = c.to_ice_string();
             let foundation = line
                 .strip_prefix("candidate:")

@@ -1249,7 +1249,13 @@ pub fn up(
     let netbird_config = login.netbird_config.clone().unwrap_or_default();
 
     let our_ip = peer_config.address.split('/').next().unwrap_or("").to_string();
-    let our_ip6 = String::new();
+    let our_ip6 = if peer_config.address_v6.len() >= 17 {
+        let mut oct = [0u8; 16];
+        oct.copy_from_slice(&peer_config.address_v6[..16]);
+        std::net::Ipv6Addr::from(oct).to_string()
+    } else {
+        String::new()
+    };
     let dns = peer_config.dns.clone();
     let mtu = if opts.mtu > 0 {
         opts.mtu
@@ -3524,7 +3530,7 @@ impl Client {
     /// through the tunnel that this negotiation is setting up, so they are
     /// never a usable path and they only add traffic and failed checks.
     fn local_candidates(&self) -> Vec<Candidate> {
-        let mut candidates = ice::host_candidates(self.ice.local_port);
+        let mut candidates = ice::host_candidates(self.ice.local_port, &self.iface);
         let own: Vec<std::net::IpAddr> = [self.our_ip.as_str(), self.our_ip6.as_str()]
             .iter()
             .filter_map(|s| s.parse().ok())
