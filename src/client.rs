@@ -2071,10 +2071,20 @@ fn connect_relay_to(
         }
     };
     let (tx, rx) = mpsc::channel::<Vec<u8>>();
+    let pool = crate::relay::BufferPool::default();
     // The reader thread owns the connection and writes the messages that
     // the client sends through the channel.
-    let events = spawn_relay_reader(urls, key.clone(), token.clone(), control, stop, relay, rx);
-    Ok((crate::relay::Handle { tx }, events))
+    let events = spawn_relay_reader(
+        urls,
+        key.clone(),
+        token.clone(),
+        control,
+        stop,
+        relay,
+        rx,
+        pool.clone(),
+    );
+    Ok((crate::relay::Handle::new(tx, pool), events))
 }
 
 /// The relay servers that are tried at the same time (`maxConcurrentServers`).
@@ -2134,7 +2144,7 @@ const FOREIGN_RELAY_IDLE: Duration = Duration::from_secs(60);
 /// this value is dropped.
 struct ForeignRelay {
     /// The messages for the server. They wait here until it is connected.
-    tx: mpsc::Sender<Vec<u8>>,
+    tx: crate::relay::Handle,
     events: Receiver<RelayEvent>,
     /// The peers that are online there.
     online: HashSet<String>,
@@ -2149,17 +2159,19 @@ impl ForeignRelay {
     {
         let (tx, outgoing) = mpsc::channel();
         let (events_tx, events) = mpsc::channel();
+        let pool = crate::relay::BufferPool::default();
+        let thread_pool = pool.clone();
         crate::thread::spawn_named("tnb-relay-peer", move || {
             match dial() {
                 Ok(mut relay) => {
                     eprintln!("  relay of a peer connected: {}", relay.address);
-                    serve_relay(&mut relay, &outgoing, &events_tx);
+                    serve_relay(&mut relay, &outgoing, &events_tx, &thread_pool);
                 }
                 Err(e) => eprintln!("  relay of a peer: {}", e),
             }
         });
         ForeignRelay {
-            tx,
+            tx: crate::relay::Handle::new(tx, pool),
             events,
             online: HashSet::new(),
             used: Instant::now(),
@@ -2198,7 +2210,7 @@ pub enum RelayEvent {
         /// The id of the peer that sent it.
         id: [u8; crate::relay::PEER_ID_SIZE],
         /// The payload of the datagram.
-        data: Vec<u8>,
+        data: crate::relay::PooledBuf,
     },
     /// The peers that are online in the relay server.
     PeersOnline(Vec<[u8; crate::relay::PEER_ID_SIZE]>),
@@ -2235,6 +2247,7 @@ pub fn spawn_relay_reader(
     stop: Arc<crate::thread::Stop>,
     relay: Option<crate::relay::Relay>,
     outgoing: Receiver<Vec<u8>>,
+    pool: crate::relay::BufferPool,
 ) -> Receiver<RelayEvent> {
     let (tx, rx) = mpsc::channel();
     crate::thread::spawn_named("tnb-relay", move || {
@@ -2281,7 +2294,7 @@ pub fn spawn_relay_reader(
             }
             announce = true;
 
-            if !serve_relay(&mut relay, &outgoing, &tx) {
+            if !serve_relay(&mut relay, &outgoing, &tx, &pool) {
                 return;
             }
             control.set_relay_home(None);
@@ -2301,6 +2314,7 @@ fn serve_relay(
     relay: &mut crate::relay::Relay,
     outgoing: &Receiver<Vec<u8>>,
     tx: &mpsc::Sender<RelayEvent>,
+    pool: &crate::relay::BufferPool,
 ) -> bool {
     loop {
         // The messages that the client sends go first, so the peers do
@@ -2308,7 +2322,9 @@ fn serve_relay(
         loop {
             match outgoing.try_recv() {
                 Ok(msg) => {
-                    if let Err(e) = relay.send(&msg) {
+                    let result = relay.send(&msg);
+                    pool.put(msg);
+                    if let Err(e) = result {
                         eprintln!("  relay write: {}", e);
                         break;
                     }
@@ -2318,21 +2334,23 @@ fn serve_relay(
                 Err(mpsc::TryRecvError::Disconnected) => return false,
             }
         }
-        match relay.read_message() {
-            Ok(Some(m)) => match m.kind {
+        match relay.read_message_view() {
+            Ok(Some((kind, payload))) => match kind {
                 crate::relay::msg::TRANSPORT => {
-                    if m.payload.len() >= crate::relay::PEER_ID_SIZE {
+                    if payload.len() >= crate::relay::PEER_ID_SIZE {
                         let mut id = [0u8; crate::relay::PEER_ID_SIZE];
-                        id.copy_from_slice(&m.payload[..crate::relay::PEER_ID_SIZE]);
-                        let data = m.payload[crate::relay::PEER_ID_SIZE..].to_vec();
+                        id.copy_from_slice(&payload[..crate::relay::PEER_ID_SIZE]);
+                        let mut data = pool.take();
+                        data.extend_from_slice(&payload[crate::relay::PEER_ID_SIZE..]);
+                        let data = crate::relay::PooledBuf::new(data, pool.clone());
                         let _ = tx.send(RelayEvent::Datagram { id, data });
                     }
                 }
                 crate::relay::msg::PEERS_ONLINE => {
-                    let _ = tx.send(RelayEvent::PeersOnline(peer_ids_of(&m.payload)));
+                    let _ = tx.send(RelayEvent::PeersOnline(peer_ids_of(payload)));
                 }
                 crate::relay::msg::PEERS_WENT_OFFLINE => {
-                    let _ = tx.send(RelayEvent::PeersWentOffline(peer_ids_of(&m.payload)));
+                    let _ = tx.send(RelayEvent::PeersWentOffline(peer_ids_of(payload)));
                 }
                 _ => {}
             },
@@ -4811,22 +4829,21 @@ impl Client {
     /// owns the connection with the server.
     pub fn relay_send(&mut self, peer: &str, payload: &[u8]) -> Result<(), String> {
         let dst = crate::relay::hash_peer_id(peer);
-        let msg = crate::relay::transport_message(&dst, payload);
         if let Some(url) = self.peer_relays.get(peer) {
             let relay = self
                 .foreign_relays
                 .get(url)
                 .ok_or("the relay of the peer is not connected")?;
-            return relay
-                .tx
-                .send(msg)
-                .map_err(|_| "the connection with the relay of the peer is gone".to_string());
+            if relay.tx.send_transport(&dst, payload) {
+                return Ok(());
+            }
+            return Err("the connection with the relay of the peer is gone".to_string());
         }
         let relay = self.relay.as_ref().ok_or("the relay is not connected")?;
-        relay
-            .tx
-            .send(msg)
-            .map_err(|_| "the relay connection is gone".to_string())
+        if relay.send_transport(&dst, payload) {
+            return Ok(());
+        }
+        Err("the relay connection is gone".to_string())
     }
 
     /// The public key of the peer with the given relay id.
@@ -4938,7 +4955,7 @@ impl Client {
         if !relay.online.contains(peer) {
             let id = crate::relay::hash_peer_id(peer);
             let msg = crate::relay::peer_ids_message(crate::relay::msg::SUBSCRIBE_PEER_STATE, &[id]);
-            let _ = relay.tx.send(msg);
+            let _ = relay.tx.tx.send(msg);
         }
         Ok(())
     }
@@ -5825,6 +5842,7 @@ mod tests {
             stop,
             None,
             outgoing,
+            crate::relay::BufferPool::default(),
         );
         assert!(events.recv_timeout(Duration::from_secs(5)).is_err());
         assert!(!control.relay_is_up());
