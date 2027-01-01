@@ -278,7 +278,7 @@ fn send_dump(fd: i32, msg: &[u8], _seq: u32) -> io::Result<Vec<Vec<u8>>> {
         return Err(io::Error::last_os_error());
     }
     let mut out = Vec::new();
-    let mut buf = vec![0u8; 16384];
+    let mut buf = [0u8; 16384];
     loop {
         let n = recv_timeout(fd, &mut buf, 2)?;
         if read_dump(&buf[..n], &mut out)? {
