@@ -67,7 +67,13 @@ impl Child {
         // The pipe of the input is closed, so the program sees the end of
         // it and does not wait for more.
         self.stdin = None;
-        Ok(finish(&self.program, self.pid, self.out_fd, self.err_fd, LIMIT))
+        Ok(finish(
+            &self.program,
+            self.pid,
+            self.out_fd,
+            self.err_fd,
+            LIMIT,
+        ))
     }
 }
 
@@ -179,9 +185,7 @@ impl Command {
             unsafe {
                 libc::close(in_pipe[0]);
             }
-            Some(unsafe {
-                std::fs::File::from_raw_fd(in_pipe[1])
-            })
+            Some(unsafe { std::fs::File::from_raw_fd(in_pipe[1]) })
         } else {
             None
         };
@@ -351,6 +355,7 @@ fn finish(
     let mut buf = [0u8; 4096];
     while fds.iter().any(|fd| fd.is_some()) {
         if Instant::now() >= deadline {
+            unsafe { libc::kill(pid, libc::SIGKILL) };
             break;
         }
         let mut polls = fds.map(|fd| libc::pollfd {
@@ -358,12 +363,17 @@ fn finish(
             events: libc::POLLIN,
             revents: 0,
         });
-        let left = deadline.saturating_duration_since(Instant::now()).as_millis();
+        let left = deadline
+            .saturating_duration_since(Instant::now())
+            .as_millis();
         let rc = unsafe { libc::poll(polls.as_mut_ptr(), 2, left as libc::c_int) };
         if rc < 0 && interrupted() {
             continue;
         }
         if rc <= 0 {
+            if rc == 0 {
+                unsafe { libc::kill(pid, libc::SIGKILL) };
+            }
             break;
         }
         for i in 0..fds.len() {
@@ -415,7 +425,10 @@ fn wait(program: &CString, pid: libc::pid_t, deadline: Instant) -> Status {
             return Status { code: -1 };
         }
         if Instant::now() >= deadline {
-            eprintln!("{} did not end in time and was killed", program.to_string_lossy());
+            eprintln!(
+                "{} did not end in time and was killed",
+                program.to_string_lossy()
+            );
             unsafe { libc::kill(pid, libc::SIGKILL) };
             flags = 0;
             continue;
@@ -456,7 +469,9 @@ mod tests {
 
     fn shell(script: &str, limit: Duration) -> Output {
         let mut cmd = Command::new("sh");
-        cmd.args(["-c", script]).stdout(Stdio::Piped).stderr(Stdio::Piped);
+        cmd.args(["-c", script])
+            .stdout(Stdio::Piped)
+            .stderr(Stdio::Piped);
         let (pid, out, err) = cmd.spawn_raw().unwrap();
         finish(&cmd.program, pid, out, err, limit)
     }
