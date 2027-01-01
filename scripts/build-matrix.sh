@@ -10,20 +10,10 @@
 # unwind tables removed: with panic=abort they are not used, and they cost
 # ~95 KB.
 #
-# Usage: scripts/build-matrix.sh [--features LIST] [target...]
-#
-# With --features only the optional parts of the list are built in (see the
-# features of Cargo.toml; "" is none of them), and the binary is
-# dist/<target>/thinnetbird-custom.
+# Usage: scripts/build-matrix.sh [target...]
 
 set -uo pipefail
 NAME=thinnetbird
-FEATURES=()
-if [ "${1:-}" = "--features" ]; then
-    NAME=thinnetbird-custom
-    FEATURES=(--no-default-features --features "${2?the list of the features is needed}")
-    shift 2
-fi
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 export PATH="$HOME/.cargo/bin:$PATH"
 
@@ -143,7 +133,7 @@ build_one() {
 
     local log="$logdir/build-$rust_target.log"
     if ! ( cd "$ROOT" && cargo +nightly build --release -Zbuild-std=std,panic_abort \
-            --target "$rust_target" ${FEATURES[@]+"${FEATURES[@]}"} ) > "$log" 2>&1; then
+            --target "$rust_target" ) > "$log" 2>&1; then
         printf '  %-34s FAIL\n' "$rust_target"
         tail -6 "$log" | sed 's/^/      /'
         return 1

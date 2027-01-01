@@ -25,10 +25,9 @@ ThinNetBird is a small static binary on the same platform.
 
 Usable, and exercised against a real self-hosted server: authentication, the
 signal channel, ICE/STUN connectivity checks, the relay fallback, the DNS
-resolver, exit nodes, route ACLs, local port forwarding, the pre-shared key and the
-post-quantum Rosenpass exchange all work, in **both roles** (as a plain peer and
-as a router/exit node). See [Compatibility](#compatibility) for the honest
-edges.
+resolver, exit nodes, route ACLs, local port forwarding and the pre-shared key
+all work, in **both roles** (as a plain peer and as a router/exit node). See
+[Compatibility](#compatibility) for the honest edges.
 
 ## Install
 
@@ -91,8 +90,6 @@ the client does:
 | `-k, --setup-key` | Register with a setup key (or `NB_SETUP_KEY`). |
 | `-m, --management-url` | Management server, e.g. `https://netbird.example.com`. |
 | `--preshared-key` | Account-wide WireGuard pre-shared key (base64 of 32 bytes). |
-| `--enable-rosenpass` | Turn on the post-quantum Rosenpass exchange. |
-| `--rosenpass-permissive` | Accept peers that do not speak Rosenpass. |
 | `--interface-name` | WireGuard interface name (default `thinwg0`). |
 | `--wireguard-port` | WireGuard listening port (default `51820`). |
 | `--mtu` | Interface MTU (default `1280`). |
@@ -105,9 +102,6 @@ the client does:
 | `--block-inbound` | Drop every inbound connection. |
 | `--allow-server-ssh` | Let the management service ask this peer to run an SSH server. |
 | `--profile` | Use a named profile (several peers from one machine). |
-
-> `--enable-rosenpass` and `--rosenpass-permissive` are kept for parity: the
-> official client marks them deprecated and hides them from `--help`.
 
 Flags that this client cannot honor fail with an error instead of being
 silently ignored. Only harmless display filters (`status --filter-by-*`) warn
@@ -152,15 +146,14 @@ Exit nodes are mutually exclusive, exactly as in the official client.
 | `NB_SETUP_KEY` | Setup key, if `--setup-key` is not given. |
 | `NB_SOCKS5_LISTENER_PORT` | Start a SOCKS5 proxy on that port (official variable). |
 | `TNB_PORT_FORWARD` | `local:remote_host:remote_port`, loopback-only local port forwarding on `up`. |
-| `TNB_DEBUG_<CATEGORY>` | Per-area debug logs, e.g. `TNB_DEBUG_ROSENPASS=1`. |
+| `TNB_DEBUG_<CATEGORY>` | Per-area debug logs, e.g. `TNB_DEBUG_ICE=1`. |
 
 ## Compatibility
 
 - Management, signal and relay servers of a self-hosted NetBird (checked with
   server **0.83.1**).
-- Interoperates with the **official client 0.83.1**, including the Rosenpass
-  exchange: both ends negotiate and program the same pre-shared key, and the
-  tunnel carries traffic in both directions.
+- Interoperates with the **official client 0.83.1**: the tunnel carries traffic
+  in both directions.
 - Setup-key authentication and the OAuth device flow.
 - `expose` is not implemented: there is no reverse proxy/ingress API in this
   client. The command exits with an error; `forward` is a loopback-only local
@@ -197,18 +190,6 @@ publishing a release — use:
 
 GitHub Actions only runs its copy of the workflow manually; pushes do not
 spend Actions minutes.
-
-The optional parts are Cargo features: `userspace-wg`, `rosenpass`, `ssh`,
-`socks`, `portfwd`, `oauth`, `dns` and `netmon`. The default build includes all
-of them; this builds only DNS, and `""` leaves all of them out:
-
-```bash
-./scripts/build-matrix.sh --features "dns" aarch64-unknown-linux-musl
-```
-
-It lands in `dist/<target>/thinnetbird-custom`. An option whose part is left out
-is refused with a message. Without `userspace-wg` the client needs the WireGuard
-of the kernel and ends with an error when there is none.
 
 ## Branches and releases
 

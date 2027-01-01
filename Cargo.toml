@@ -15,37 +15,12 @@ publish = false
 #   crypto_box         -> NaCl box (X25519 + HChaCha20 + XSalsa20-Poly1305)
 #   libc               -> netlink WireGuard, TUN, sockets
 
-[features]
-default = ["userspace-wg", "rosenpass", "ssh", "socks", "portfwd", "oauth", "dns", "netmon"]
-# The tunnel in this program, for a kernel without WireGuard.
-userspace-wg = []
-# The post-quantum exchange (`--enable-rosenpass`).
-rosenpass = ["dep:classic-mceliece-rust", "dep:pqc_kyber", "dep:rand_core"]
-# The SSH server for the peers (`--allow-server-ssh`).
-ssh = []
-# The SOCKS5 proxy (`NB_SOCKS5_LISTENER_PORT`).
-socks = []
-# The forwarding of ports (`expose`, `TNB_PORT_FORWARD`).
-portfwd = []
-# The login with a browser on another device, without a setup key.
-oauth = []
-# The names of the network: the resolver, the DNS of the host and the forwarder.
-dns = []
-# The network monitor (`--network-monitor`).
-netmon = []
-
 [dependencies]
 prost = "0.13"
 salsa20 = { version = "0.10.2", default-features = false, features = ["std"] }
 generic-array = "0.14"
 typenum = "1.17"
 libc = "0.2"
-# The post-quantum exchange of Rosenpass: the static KEM is the Classic
-# McEliece 460896 of the `cunicu/circl` fork (vendored and adapted to the
-# 188-byte round-3 ciphertext), the ephemeral KEM is Kyber-512.
-classic-mceliece-rust = { path = "vendor/classic-mceliece-rust", features = ["mceliece460896"], optional = true }
-pqc_kyber = { version = "0.7", default-features = false, features = ["std", "kyber512"], optional = true }
-rand_core = { version = "0.6", default-features = false, optional = true }
 
 [build-dependencies]
 prost-build = "0.13"

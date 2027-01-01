@@ -31,16 +31,6 @@ NetBird
 Third-party components
 ----------------------
 
-classic-mceliece-rust (vendored under vendor/classic-mceliece-rust and
-adapted to the round-3 ciphertext used by the Rosenpass fork)
-  https://github.com/Colfenor/classic-mceliece-rust
-  Copyright (C) 2022 Bernhard Berg, Lukas Prokop, Daniel Kales, Linus Färnstrand
-  MIT License. The full text is kept at
-  vendor/classic-mceliece-rust/LICENSE.txt.
-
-pqc_kyber (the Kyber-512 ephemeral KEM of the Rosenpass exchange)
-  Apache-2.0 / MIT.
-
 mbed TLS 3.6 (statically linked TLS stack)
   https://github.com/Mbed-TLS/mbedtls
   Apache-2.0.

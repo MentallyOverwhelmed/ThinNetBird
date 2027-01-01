@@ -82,7 +82,6 @@ const UP_FLAGS: &[&str] = &[
     "dns-router-interval",
     "enable-lazy-connection",
     "enable-local-metrics",
-    "enable-rosenpass",
     "external-ip-map",
     "extra-dns-labels",
     "extra-iface-blacklist",
@@ -94,7 +93,6 @@ const UP_FLAGS: &[&str] = &[
     "no-browser",
     "profile",
     "qr",
-    "rosenpass-permissive",
     "wireguard-port",
 ];
 
@@ -199,9 +197,8 @@ const DEBUG_FOR_FLAGS: &[&str] = &[
 ];
 
 /// The flags of `debug capture`.
-const DEBUG_CAPTURE_FLAGS: &[&str] = &[
-    "ascii", "duration", "output", "pcap", "snap-len", "verbose",
-];
+const DEBUG_CAPTURE_FLAGS: &[&str] =
+    &["ascii", "duration", "output", "pcap", "snap-len", "verbose"];
 
 /// The flags of `debug trace`.
 const DEBUG_TRACE_FLAGS: &[&str] = &[
@@ -542,8 +539,14 @@ impl Cli {
     /// The path of the state file.
     pub fn state_path(&self) -> PathBuf {
         let from_env = std::env::var("NB_CONFIG").ok();
-        let from_profile = self.flag("profile").map(|p| format!("/var/lib/netbird/{}.json", p));
-        State::path(self.flag("config").or(from_env.as_deref()).or(from_profile.as_deref()))
+        let from_profile = self
+            .flag("profile")
+            .map(|p| format!("/var/lib/netbird/{}.json", p));
+        State::path(
+            self.flag("config")
+                .or(from_env.as_deref())
+                .or(from_profile.as_deref()),
+        )
     }
 }
 
@@ -1108,22 +1111,38 @@ pub fn print_status(state: &State, detail: bool) {
         println!("  WireGuard port:{}", state.wg_port);
         println!(
             "  State:         {}",
-            if state.connected { "Connected" } else { "Disconnected" }
+            if state.connected {
+                "Connected"
+            } else {
+                "Disconnected"
+            }
         );
         println!("  DNS servers:   {}", state.dns_servers.join(", "));
         println!("  Relay servers: {}", state.relay_servers.join(", "));
         println!("  STUN servers:  {}", state.stun_servers.join(", "));
         println!(
             "  SSH server:    {}",
-            if state.ssh_enabled { "enabled" } else { "disabled" }
+            if state.ssh_enabled {
+                "enabled"
+            } else {
+                "disabled"
+            }
         );
         println!(
             "  Exit node:     {}",
-            if state.exit_node { "enabled" } else { "disabled" }
+            if state.exit_node {
+                "enabled"
+            } else {
+                "disabled"
+            }
         );
         println!(
             "  Firewall:      {}",
-            if state.firewall { "managed" } else { "unmanaged" }
+            if state.firewall {
+                "managed"
+            } else {
+                "unmanaged"
+            }
         );
         println!(
             "  Routing:       {}",
@@ -1131,7 +1150,11 @@ pub fn print_status(state: &State, detail: bool) {
         );
         println!(
             "  Port forward:  {}",
-            if state.port_forwarding { "enabled" } else { "disabled" }
+            if state.port_forwarding {
+                "enabled"
+            } else {
+                "disabled"
+            }
         );
         println!(
             "  Relay:         {}",
@@ -1140,17 +1163,18 @@ pub fn print_status(state: &State, detail: bool) {
         println!();
     }
 
-    println!(
-        "{} {} {} {}",
-        "Peer Name", "IP(s)", "Connection", "Status"
-    );
+    println!("{} {} {} {}", "Peer Name", "IP(s)", "Connection", "Status");
     for p in &state.peers {
         let ips = p.ips.join(", ");
         println!(
             "{} {} {} {}",
             p.name,
             ips,
-            if p.connection.is_empty() { "N/A" } else { &p.connection },
+            if p.connection.is_empty() {
+                "N/A"
+            } else {
+                &p.connection
+            },
             if p.connected { "Connected" } else { "Idle" }
         );
     }
@@ -1169,10 +1193,17 @@ pub fn print_status_json(state: &State) {
     println!("  \"wg_port\": {},", state.wg_port);
     println!(
         "  \"state\": \"{}\",",
-        if state.connected { "Connected" } else { "Disconnected" }
+        if state.connected {
+            "Connected"
+        } else {
+            "Disconnected"
+        }
     );
     println!("  \"dns_servers\": [{}],", json_list(&state.dns_servers));
-    println!("  \"relay_servers\": [{}],", json_list(&state.relay_servers));
+    println!(
+        "  \"relay_servers\": [{}],",
+        json_list(&state.relay_servers)
+    );
     println!("  \"stun_servers\": [{}],", json_list(&state.stun_servers));
     println!("  \"userspace\": {},", state.userspace);
     println!("  \"ssh_enabled\": {},", state.ssh_enabled);
@@ -1216,7 +1247,11 @@ pub fn print_status_yaml(state: &State) {
     println!("userspace: {}", state.userspace);
     println!(
         "state: {}",
-        if state.connected { "Connected" } else { "Disconnected" }
+        if state.connected {
+            "Connected"
+        } else {
+            "Disconnected"
+        }
     );
     println!("dns_servers:");
     for d in &state.dns_servers {
@@ -1244,16 +1279,17 @@ pub fn print_status_yaml(state: &State) {
 
 /// Prints the peers of the state as a table.
 pub fn print_peers(state: &State) {
-    println!(
-        "{} {} {} {}",
-        "Peer Name", "IP(s)", "Connection", "Status"
-    );
+    println!("{} {} {} {}", "Peer Name", "IP(s)", "Connection", "Status");
     for p in &state.peers {
         println!(
             "{} {} {} {}",
             p.name,
             p.ips.join(", "),
-            if p.connection.is_empty() { "N/A" } else { &p.connection },
+            if p.connection.is_empty() {
+                "N/A"
+            } else {
+                &p.connection
+            },
             if p.connected { "Connected" } else { "Idle" }
         );
     }
@@ -1308,7 +1344,8 @@ mod tests {
 
     #[test]
     fn semantic_flags_are_refused_not_warned() {
-        let c = parse("up --external-ip-map 192.0.2.1 --allow-remote-jobs=false -l debug --mtu 1280");
+        let c =
+            parse("up --external-ip-map 192.0.2.1 --allow-remote-jobs=false -l debug --mtu 1280");
         assert_eq!(c.unsupported(), ["external-ip-map", "log-level"]);
         assert!(c.without_effect().is_empty());
         assert_eq!(parse("up --anonymize").unsupported(), ["anonymize"]);
@@ -1348,7 +1385,10 @@ mod tests {
 
     #[test]
     fn a_protection_that_is_missing_is_noticed() {
-        assert_eq!(parse("expose 80 --with-pin 123456").missing_protection(), ["with-pin"]);
+        assert_eq!(
+            parse("expose 80 --with-pin 123456").missing_protection(),
+            ["with-pin"]
+        );
         assert!(parse("expose 80").missing_protection().is_empty());
     }
 }

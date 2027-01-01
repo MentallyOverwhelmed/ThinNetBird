@@ -542,10 +542,6 @@ pub struct Client {
     /// touches the resolver when the DNS of the network changed.
     pub dns_groups: Vec<crate::dns::Group>,
     pub dns_upstreams: Vec<std::net::SocketAddr>,
-    /// Whether the last signal message of a peer carried a Rosenpass public
-    /// key, so `peer_preshared_key` knows which branch applies. Every peer
-    /// starts as "no Rosenpass".
-    remote_rosenpass: HashMap<String, bool>,
     /// The route selector: the routes the user selected or deselected
     /// (`routeselector.RouteSelector` of the official client).
     selector: crate::selector::RouteSelector,
@@ -558,9 +554,6 @@ pub struct Client {
     /// The last map of the network, so a selection change re-applies the
     /// routes without waiting for the management server to send it again.
     last_map: Option<pb::NetworkMap>,
-    /// The post-quantum exchange of Rosenpass, when `--enable-rosenpass` is
-    /// on: the server, the per-peer recovery state and the events channel.
-    rosenpass: Option<crate::rosenpass::integration::Integration>,
 }
 
 /// Tells which peers of the map are new and which ones are gone.
@@ -791,14 +784,12 @@ fn rule_port(rule: &pb::FirewallRule) -> Option<String> {
 
 /// The firewall rules of the map, with the ones of the options of this host.
 ///
-/// `rosenpass` is the port of the post-quantum exchange, when it is on. It and
-/// the DNS forwarder of a routing peer are services of the client itself, which
-/// no rule of the map names.
+/// The DNS forwarder of a routing peer is a service of the client itself,
+/// which no rule of the map names.
 fn firewall_rules(
     nm: &pb::NetworkMap,
     opts: &Options,
     public_key: &str,
-    rosenpass: Option<u16>,
 ) -> crate::firewall::FirewallRules {
     let rule = |direction: &str, protocol: &str, port: String, action: &str| {
         crate::firewall::FirewallRule {
@@ -812,9 +803,6 @@ fn firewall_rules(
     };
     let mut forward = Vec::new();
     let mut input: Vec<crate::firewall::FirewallRule> = Vec::new();
-    if let Some(port) = rosenpass {
-        input.push(rule("in", "udp", port.to_string(), "accept"));
-    }
     if opts.block_inbound {
         forward.push(rule("in", "any", String::new(), "drop"));
         return crate::firewall::FirewallRules { forward, input };
@@ -945,13 +933,6 @@ pub struct Options {
     /// The pre-shared key of the account (`--preshared-key`), applied to
     /// every peer. `None` when the flag is absent.
     pub preshared_key: Option<[u8; 32]>,
-    /// `--enable-rosenpass`: derive the rendezvous key of every peer from
-    /// the pair of WireGuard public keys (`presharedKey` of the official
-    /// client) and replace it with the ones of the post-quantum exchange.
-    pub enable_rosenpass: bool,
-    /// `--rosenpass-permissive`: a peer without Rosenpass keeps the account
-    /// key instead of the seed.
-    pub rosenpass_permissive: bool,
     /// Descriptor of the TUN interface, when the caller already owns it.
     /// On Android the VpnService provides it, so the client does not open
     /// `/dev/net/tun` itself.
@@ -978,81 +959,10 @@ impl Default for Options {
             allow_server_ssh: false,
             network_monitor: false,
             preshared_key: None,
-            enable_rosenpass: false,
-            rosenpass_permissive: false,
             tun_fd: None,
             state_path: std::path::PathBuf::from(crate::state::DEFAULT_PATH),
         }
     }
-}
-
-/// The deterministic "seed" pre-shared key of Rosenpass
-/// (`rosenpass.DeterministicSeedKey` of the official client).
-///
-/// Both ends derive the same key from their pair of WireGuard public keys:
-/// the keys are ordered as strings and their first 16 bytes (the first 16
-/// characters of the base64 key) are concatenated. The official hands those
-/// 32 bytes to `wgtypes.NewKey`, which only checks the length and copies them
-/// as they are: the key is the literal ASCII of the concatenation, not a
-/// base64 decoding of it.
-///
-/// The key is not quantum-safe: it only seeds WireGuard until the post-
-/// quantum exchange of Rosenpass rotates in a real one. It exists so both
-/// ends of a keyless Rosenpass pair still negotiate the first handshake.
-pub(crate) fn deterministic_seed_key(local_key: &str, remote_key: &str) -> Option<[u8; 32]> {
-    let lk = local_key.as_bytes();
-    let rk = remote_key.as_bytes();
-    if lk.len() < 16 || rk.len() < 16 {
-        return None;
-    }
-    let mut key = [0u8; 32];
-    if local_key > remote_key {
-        key[..16].copy_from_slice(&lk[..16]);
-        key[16..].copy_from_slice(&rk[..16]);
-    } else {
-        key[..16].copy_from_slice(&rk[..16]);
-        key[16..].copy_from_slice(&lk[..16]);
-    }
-    Some(key)
-}
-
-/// The pre-shared key of a peer, the `presharedKey` of the official client
-/// (`peer/conn.go`).
-///
-/// The account key of `--preshared-key` seeds every peer. Without it, a peer
-/// of `--enable-rosenpass` uses the deterministic seed of the pair of keys,
-/// unless the remote peer has no Rosenpass and this one is permissive: then
-/// the account key (none) is kept, the way a permissive peer still accepts a
-/// keyless one. Once Rosenpass has completed an exchange for the peer, `None`
-/// is returned so the reconfiguration does not overwrite the managed key.
-pub(crate) fn peer_preshared_key(
-    account: Option<[u8; 32]>,
-    enable_rosenpass: bool,
-    permissive: bool,
-    remote_rosenpass: bool,
-    initialized: bool,
-    local_key: &str,
-    remote_key: &str,
-) -> Option<[u8; 32]> {
-    // `conn.config.RosenpassConfig.PubKey == nil`: Rosenpass is off here, so
-    // the account key (or none) is the key of the peer.
-    if !enable_rosenpass {
-        return account;
-    }
-    // A remote peer without Rosenpass keeps the account key in permissive
-    // mode; in strict mode it falls through to the seed, which the remote
-    // cannot know, so the peer cannot connect at all.
-    if !remote_rosenpass && permissive {
-        return account;
-    }
-    // Rosenpass has already set a key for the peer: do not overwrite it.
-    if initialized {
-        return None;
-    }
-    if let Some(key) = account {
-        return Some(key);
-    }
-    deterministic_seed_key(local_key, remote_key)
 }
 
 /// The 32-byte WireGuard public key of a base64 key, when it is one.
@@ -1069,22 +979,12 @@ fn peer_key_bytes(key: &str) -> Option<[u8; 32]> {
 /// The type of a UDP name server in the network map; 0 is an invalid one.
 const UDP_NAME_SERVER: i64 = 1;
 
-/// The error of a kernel without WireGuard in a build that needs it.
-pub const NO_KERNEL_WIREGUARD: &str =
-    "the kernel has no usable WireGuard and this build has no userspace-wg";
-
-/// Says why the WireGuard of the kernel is not used. It is an error in a build
-/// without the tunnel in userspace.
-fn fall_back_to_userspace(reason: &str) -> Result<(), String> {
-    if !cfg!(feature = "userspace-wg") {
-        eprintln!("  the kernel module is not usable ({})", reason);
-        return Err(NO_KERNEL_WIREGUARD.to_string());
-    }
+/// Says why the WireGuard of the kernel is not used.
+fn fall_back_to_userspace(reason: &str) {
     eprintln!(
         "WARNING: the kernel module is not usable ({}): the tunnel runs in userspace, which is slower",
         reason
     );
-    Ok(())
 }
 
 /// Reads the DNS of the network map.
@@ -1500,19 +1400,18 @@ pub fn up(
                     if let Err(ed) = netlink::delete_interface(iface) {
                         eprintln!("  delete_interface({}) after layout failure: {}", iface, ed);
                     }
-                    fall_back_to_userspace(&e.to_string())?;
+                    fall_back_to_userspace(&e.to_string());
                     None
                 }
             },
             Err(e) => {
-                fall_back_to_userspace(&e.to_string())?;
+                fall_back_to_userspace(&e.to_string());
                 None
             }
         }
     };
     // In userspace the interface is a TUN device of this program: it has
     // to exist before the address and the routes are set.
-    #[cfg(feature = "userspace-wg")]
     let tun = if layout.is_none() {
         eprintln!("wireguard: the tunnel runs in userspace");
         #[cfg(target_os = "android")]
@@ -1529,30 +1428,10 @@ pub fn up(
     };
 
     let public_key = mgmt_key.public_base64();
-    // The post-quantum exchange, when `--enable-rosenpass` is on: the server
-    // starts here, before the first offer, so the offers carry its key.
-    let rosenpass = if opts.enable_rosenpass {
-        match crate::rosenpass::integration::Integration::start(
-            public_key.clone(),
-            opts.preshared_key,
-        ) {
-            Ok(rp) => {
-                eprintln!("rosenpass: the post-quantum exchange is on");
-                Some(rp)
-            }
-            Err(e) => {
-                eprintln!("  rosenpass: the server does not start: {}", e);
-                None
-            }
-        }
-    } else {
-        None
-    };
     // The firewall of the peers, unless it is disabled. The rules come from
     // the map of the network, and they are in place before the interface is up.
     if !opts.disable_firewall {
-        let port = rosenpass.as_ref().map(|rp| rp.port());
-        let rules = firewall_rules(&nm, &opts, &public_key, port);
+        let rules = firewall_rules(&nm, &opts, &public_key);
         if let Err(e) = crate::firewall::apply_firewall(&rules, iface) {
             if opts.block_inbound {
                 return Err(format!("--block-inbound needs the firewall: {}", e));
@@ -1623,17 +1502,7 @@ pub fn up(
             }
         }
         if let Some(l) = layout {
-            // The pre-shared key of the peer. At this point no signal message
-            // has arrived, so the remote is assumed without Rosenpass.
-            let psk = peer_preshared_key(
-                opts.preshared_key,
-                opts.enable_rosenpass,
-                opts.rosenpass_permissive,
-                false,
-                false,
-                &mgmt_key.public_base64(),
-                &p.wg_pubkey,
-            );
+            let psk = opts.preshared_key;
             let _ = netlink::set_peers(
                 l,
                 iface,
@@ -1712,9 +1581,6 @@ pub fn up(
             iface: iface.to_string(),
             port: wg_port,
         },
-        #[cfg(not(feature = "userspace-wg"))]
-        None => return Err(NO_KERNEL_WIREGUARD.to_string()),
-        #[cfg(feature = "userspace-wg")]
         None => {
             let tun = tun.ok_or("the TUN device of the tunnel is not open")?;
             let mut device = crate::wg::device::Device::new(priv_key);
@@ -1972,12 +1838,10 @@ pub fn up(
         resolv_conf,
         dns_groups,
         dns_upstreams,
-        remote_rosenpass: HashMap::new(),
         selector,
         selector_path: crate::selector::path(&opts.state_path),
         selector_stamp: None,
         last_map: Some(nm.clone()),
-        rosenpass,
     };
     client.selector_stamp = selector_stamp(&client.selector_path);
     // The routes of the initial map are chosen with the selector in front, the
@@ -2921,10 +2785,6 @@ pub fn run(
             client.poll_selector();
         }
 
-        // The completed and expired exchanges of Rosenpass program the
-        // pre-shared keys of the peers.
-        client.poll_rosenpass();
-
         // The peers whose P2P path was lost move to the relay once it is back
         // (`MoveMarkedToRelay`).
         client.move_marked_to_relay(Instant::now());
@@ -3077,15 +2937,6 @@ impl Client {
         }
     }
 
-    /// The `RosenpassConfig` of the offers and answers, when the exchange is
-    /// on: our public key and the port of our server (`buildOfferAnswer`).
-    fn rosenpass_config(&self) -> Option<sigpb::RosenpassConfig> {
-        self.rosenpass.as_ref().map(|rp| sigpb::RosenpassConfig {
-            rosenpass_pub_key: rp.pub_key().to_vec(),
-            rosenpass_server_addr: rp.server_addr(),
-        })
-    }
-
     /// NetBird assigns the controlling ICE role to the peer with the
     /// lexicographically greater canonical base64 public key (`isController`).
     fn peer_controlling_for(&self, peer: &str) -> bool {
@@ -3101,51 +2952,12 @@ impl Client {
             .is_some_and(|p| canonical(&p.wg_pubkey).as_str() > mine.as_str())
     }
 
-    /// The overlay address of a peer, the first allowed IP without its prefix.
-    /// It is the `wireGuardIP` the official passes to `OnConnected`.
-    fn peer_overlay_ip(&self, peer: &str) -> Option<String> {
-        let p = self.peers.iter().find(|p| p.wg_pubkey == peer)?;
-        let first = p.allowed_ips.first()?;
-        Some(first.split('/').next().unwrap_or(first).to_string())
-    }
-
-    /// Whether Rosenpass has set a managed PSK for the peer.
-    fn rosenpass_initialized(&self, peer: &str) -> bool {
-        match (self.rosenpass.as_ref(), peer_key_bytes(peer)) {
-            (Some(rp), Some(wg_key)) => rp.is_initialized(&wg_key),
-            _ => false,
-        }
-    }
-
-    /// Applies the completed and expired exchanges of Rosenpass to the
-    /// tunnel: the exchanged key replaces the rendezvous key, the expiries
-    /// advance it by a ratchet step and later fall back.
-    fn poll_rosenpass(&mut self) {
-        let updates = match self.rosenpass.as_mut() {
-            Some(rp) => rp.poll(),
-            None => return,
-        };
-        for u in updates {
-            if crate::debug::on("ROSENPASS") {
-                eprintln!(
-                    "  rosenpass: key for {} (update only {})",
-                    crate::nacl::base64_encode(&u.wg_key),
-                    u.update_only
-                );
-            }
-            if let Err(e) = self.tunnel.set_preshared_key(&u.wg_key, &u.psk, u.update_only) {
-                eprintln!("  rosenpass: {}", e);
-            }
-        }
-    }
-
     /// Sends the offer of the signal negotiation to one peer.
     ///
     /// Returns whether the message was queued.
     fn offer_peer(&mut self, peer: &str) -> bool {
         let creds = self.ice.creds.clone();
         let payload = format!("{}:{}", creds.ufrag, creds.pwd);
-        let rosenpass_config = self.rosenpass_config();
         let relay_home = self.control.relay_home();
         let session_id = session_id_for(&mut self.session_ids, peer);
         let body = sigpb::Body {
@@ -3159,7 +2971,6 @@ impl Client {
             net_bird_version: "0.81.2".to_string(),
             mode: Some(sigpb::Mode { direct: Some(true) }),
             features_supported: vec![],
-            rosenpass_config,
             relay_server_address: relay_home.as_ref().map(|h| h.0.clone()),
             relay_server_ip: relay_home.and_then(|h| ip_bytes(h.1)),
         };
@@ -3505,7 +3316,6 @@ impl Client {
         self.answered.retain(|k, _| peers.contains(k));
         self.session_ids.retain(|k, _| peers.contains(k));
         self.last_refresh.retain(|k, _| peers.contains(k));
-        self.remote_rosenpass.retain(|k, _| peers.contains(k));
         if offered {
             self.send_candidates();
         }
@@ -3677,7 +3487,6 @@ impl Client {
                     net_bird_version: "0.81.2".to_string(),
                     mode: Some(sigpb::Mode { direct: Some(true) }),
                     features_supported: vec![],
-                    rosenpass_config: None,
                     relay_server_address: None,
                     relay_server_ip: None,
                 };
@@ -3914,18 +3723,7 @@ impl Client {
             if !allowed.is_empty() {
                 let ips: Vec<crate::wg::AllowedIp> =
                     allowed.iter().map(|a| (a.addr, a.prefix)).collect();
-                let psk = peer_preshared_key(
-                    self.options.preshared_key,
-                    self.options.enable_rosenpass,
-                    self.options.rosenpass_permissive,
-                    self.remote_rosenpass
-                        .get(&p.wg_pubkey)
-                        .copied()
-                        .unwrap_or(false),
-                    self.rosenpass_initialized(&p.wg_pubkey),
-                    &self.public_key,
-                    &p.wg_pubkey,
-                );
+                let psk = self.options.preshared_key;
                 let _ = self.tunnel.set_peer(&pubkey, &ips, None, 25, psk);
             }
             // The address of the peer goes through the tunnel, one route
@@ -3951,8 +3749,7 @@ impl Client {
         // The firewall rules of the network: the management server sends
         // them with the map, and the client applies them with nftables.
         if !self.options.disable_firewall {
-            let port = self.rosenpass.as_ref().map(|rp| rp.port());
-            let rules = firewall_rules(&nm, &self.options, &self.public_key, port);
+            let rules = firewall_rules(&nm, &self.options, &self.public_key);
             if let Err(e) = crate::firewall::apply_firewall(&rules, &self.iface) {
                 eprintln!("  firewall: the rules were not updated: {}", e);
             }
@@ -4009,12 +3806,6 @@ impl Client {
                 if let Err(e) = self.tunnel.remove_peer(&key) {
                     eprintln!("  {}", e);
                 }
-            }
-            // `OnDisconnected`: the exchange drops the peer as well.
-            if let (Some(rp), Some(wg_key)) =
-                (self.rosenpass.as_mut(), peer_key_bytes(&peer))
-            {
-                rp.on_disconnected(wg_key);
             }
         }
 
@@ -4777,15 +4568,7 @@ impl Client {
             .iter()
             .map(|a| (a.addr, a.prefix))
             .collect();
-        let psk = peer_preshared_key(
-            self.options.preshared_key,
-            self.options.enable_rosenpass,
-            self.options.rosenpass_permissive,
-            self.remote_rosenpass.get(peer).copied().unwrap_or(false),
-            self.rosenpass_initialized(peer),
-            &self.public_key,
-            peer,
-        );
+        let psk = self.options.preshared_key;
         if let Err(e) = self.tunnel.set_peer(&pubkey, &ips, endpoint, 25, psk) {
             eprintln!("  set_peers({}) failed: {}", fqdn, e);
         } else if let Some(endpoint) = endpoint {
@@ -5156,57 +4939,6 @@ fn offer_fingerprint(ufrag: &str, session_id: Option<&Vec<u8>>) -> u64 {
     h.finish()
 }
 
-/// Records whether the last signal message of a peer carried a Rosenpass
-/// public key, feeds the exchange and re-applies the pre-shared key of the
-/// peer when it changed.
-///
-/// The pre-shared key of a Rosenpass peer is the deterministic seed of the
-/// pair of WireGuard keys, but a permissive peer keeps the account key until
-/// it sees a Rosenpass key. The offer and the answer are where that key
-/// arrives, so the tunnel is reconfigured here.
-fn remember_rosenpass(client: &mut Client, from: &str, body: &sigpb::Body) {
-    if !client.options.enable_rosenpass {
-        return;
-    }
-    let config = body.rosenpass_config.as_ref();
-    let has = config
-        .map(|c| !c.rosenpass_pub_key.is_empty())
-        .unwrap_or(false);
-    if crate::debug::on("ROSENPASS") {
-        eprintln!(
-            "  rosenpass: message from {} type={} has={} key_bytes={} overlay={:?} addr={:?}",
-            from,
-            body.r#type,
-            has,
-            peer_key_bytes(from).is_some(),
-            client.peer_overlay_ip(from),
-            config.map(|c| c.rosenpass_server_addr.clone()),
-        );
-    }
-    if has {
-        // `OnConnected(remoteKey, remoteRosenpassPubKey, wireGuardIP, addr)`:
-        // register the peer of the exchange. The server ignores a repeated
-        // key, so the handshake is not restarted by a repeated offer.
-        if let (Some(cfg), Some(wg_key), Some(wg_ip)) = (
-            config,
-            peer_key_bytes(from),
-            client.peer_overlay_ip(from),
-        ) {
-            if let Some(rp) = client.rosenpass.as_mut() {
-                rp.on_connected(
-                    wg_key,
-                    cfg.rosenpass_pub_key.clone(),
-                    &wg_ip,
-                    &cfg.rosenpass_server_addr,
-                );
-            }
-        }
-    }
-    if client.remote_rosenpass.insert(from.to_string(), has) != Some(has) {
-        client.configure_peer(from);
-    }
-}
-
 /// Handles a message of the signal server.
 ///
 /// Anybody who knows our public key can send one, so only the peers of the
@@ -5242,8 +4974,7 @@ fn handle_signal_message(client: &mut Client, from: &str, body: &sigpb::Body) {
                     .add_session(from, creds.clone());
                 let peer_ctrl = client.peer_controlling_for(from);
                 client.ice.set_peer_role(from, peer_ctrl);
-                remember_rosenpass(client, from, body);
-                client.choose_relay_of(from, body.relay_server_address.as_deref());
+                                client.choose_relay_of(from, body.relay_server_address.as_deref());
                 // Answer with our credentials, once per offer.  The peer
                 // repeats the offer while it waits for the answer, and every
                 // repetition used to produce a new answer *and* the whole
@@ -5261,7 +4992,6 @@ fn handle_signal_message(client: &mut Client, from: &str, body: &sigpb::Body) {
                     }
                 } else {
                     let payload = format!("{}:{}", client.ice.creds.ufrag, client.ice.creds.pwd);
-                    let rosenpass_config = client.rosenpass_config();
                     let relay_home = client.control.relay_home();
                     let answer = sigpb::Body {
                         r#type: sigpb::body::Type::Answer as i32,
@@ -5271,7 +5001,6 @@ fn handle_signal_message(client: &mut Client, from: &str, body: &sigpb::Body) {
                         net_bird_version: "0.81.2".to_string(),
                         mode: Some(sigpb::Mode { direct: Some(true) }),
                         features_supported: vec![],
-                        rosenpass_config,
                         relay_server_address: relay_home.as_ref().map(|h| h.0.clone()),
                         relay_server_ip: relay_home.and_then(|h| ip_bytes(h.1)),
                     };
@@ -5305,8 +5034,7 @@ fn handle_signal_message(client: &mut Client, from: &str, body: &sigpb::Body) {
                     .add_session(from, creds);
                 let peer_ctrl = client.peer_controlling_for(from);
                 client.ice.set_peer_role(from, peer_ctrl);
-                remember_rosenpass(client, from, body);
-                client.choose_relay_of(from, body.relay_server_address.as_deref());
+                                client.choose_relay_of(from, body.relay_server_address.as_deref());
                 client.send_candidates();
             }
         }
@@ -5373,81 +5101,6 @@ mod tests {
         assert_ne!(session_id_for(&mut ids, "a"), a);
     }
 
-    #[test]
-    fn the_tunnel_only_goes_to_userspace_when_it_is_built_in() {
-        let result = fall_back_to_userspace("no module");
-        assert_eq!(result.is_ok(), cfg!(feature = "userspace-wg"));
-    }
-
-    /// The Rosenpass seed key is the same on both ends and matches the one
-    /// the official client derives: the first 16 characters of the two keys,
-    /// ordered by the key string, taken as the literal 32 bytes of the key.
-    #[test]
-    fn rosenpass_seed_key_matches_the_official() {
-        let a = "a".repeat(32);
-        let b = "b".repeat(32);
-        let key = deterministic_seed_key(&a, &b).expect("a seed key");
-        assert_eq!(
-            deterministic_seed_key(&b, &a),
-            Some(key),
-            "the order of the keys must not matter"
-        );
-        // `local` ("a"*32) sorts before `remote` ("b"*32), so the remote goes
-        // first: the key is the ASCII of "b"*16 followed by "a"*16, copied as
-        // it is (`wgtypes.NewKey` never decodes base64).
-        let mut expected = [0u8; 32];
-        expected[..16].fill(b'b');
-        expected[16..].fill(b'a');
-        assert_eq!(key, expected);
-    }
-
-    /// A key shorter than 16 bytes is refused, as the official client does.
-    #[test]
-    fn rosenpass_seed_key_of_a_short_key_is_none() {
-        assert!(deterministic_seed_key("short", &"x".repeat(32)).is_none());
-        assert!(deterministic_seed_key(&"x".repeat(32), "short").is_none());
-    }
-
-    /// The account key wins over the seed; without it, the branch of the
-    /// official `presharedKey` decides.
-    #[test]
-    fn the_account_key_wins_over_the_seed() {
-        let account = [7u8; 32];
-        let local = "a".repeat(32);
-        let remote = "b".repeat(32);
-        assert_eq!(
-            peer_preshared_key(Some(account), true, true, false, false, &local, &remote),
-            Some(account)
-        );
-        // Rosenpass off: no key at all.
-        assert_eq!(
-            peer_preshared_key(None, false, false, false, false, &local, &remote),
-            None
-        );
-        // Rosenpass on, remote without it and permissive: no key.
-        assert_eq!(
-            peer_preshared_key(None, true, true, false, false, &local, &remote),
-            None
-        );
-        // Rosenpass on and not permissive: the seed.
-        assert_eq!(
-            peer_preshared_key(None, true, false, false, false, &local, &remote),
-            deterministic_seed_key(&local, &remote)
-        );
-    }
-
-    /// Once Rosenpass has set a key for the peer, the reconfiguration does
-    /// not overwrite it (`rosenpassInitializedPresharedKeyValidator`).
-    #[test]
-    fn an_initialized_peer_keeps_its_rosenpass_key() {
-        let local = "a".repeat(32);
-        let remote = "b".repeat(32);
-        assert_eq!(
-            peer_preshared_key(Some([9u8; 32]), true, false, true, true, &local, &remote),
-            None
-        );
-    }
-
     fn peer(key: &str, ips: &[&str]) -> PeerInfo {
         PeerInfo {
             wg_pubkey: key.to_string(),
@@ -5470,7 +5123,7 @@ mod tests {
     }
 
     fn input_of(nm: &pb::NetworkMap, opts: &Options) -> Vec<String> {
-        firewall_rules(nm, opts, "own", None)
+        firewall_rules(nm, opts, "own")
             .input
             .iter()
             .map(|r| format!("{} {} {} {}", r.peers.join(","), r.protocol, r.port, r.action))
@@ -5569,7 +5222,7 @@ mod tests {
             block_lan_access: true,
             ..Default::default()
         };
-        let rules = firewall_rules(&pb::NetworkMap::default(), &opts, "own", None);
+        let rules = firewall_rules(&pb::NetworkMap::default(), &opts, "own");
         let blocked: Vec<&str> = rules
             .forward
             .iter()

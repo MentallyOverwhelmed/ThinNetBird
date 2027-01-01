@@ -1,8 +1,6 @@
-//! BLAKE2b, the hash of Rosenpass.
+//! BLAKE2b, the hash used for the SSH user hash.
 //!
-//! Rosenpass labels its keyed hashes "BLAKE2s" but computes them with
-//! BLAKE2b-256 (`blake2b.New256` with a 32-byte key), so this is the
-//! unkeyed and the keyed BLAKE2b of RFC 7693 with a 32-byte digest.
+//! The unkeyed two-parameter BLAKE2b of RFC 7693 with a 32-byte digest.
 
 /// The words of the initialization vector of BLAKE2b.
 const IV: [u64; 8] = [
@@ -144,13 +142,6 @@ pub fn blake2b256(data: &[u8]) -> [u8; 32] {
     h.finalize().try_into().unwrap()
 }
 
-/// Keyed BLAKE2b-256: the key is one of at most 32 bytes here.
-pub fn blake2b256_keyed(key: &[u8], data: &[u8]) -> [u8; 32] {
-    let mut h = Blake2b::new(key, 32);
-    h.update(data);
-    h.finalize().try_into().unwrap()
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -184,94 +175,5 @@ mod tests {
         h.update(&long[..100]);
         h.update(&long[100..]);
         assert_eq!(h.finalize(), blake2b256(&long).to_vec());
-    }
-
-    /// The HMAC construction of Rosenpass: the two keyed BLAKE2b of the
-    /// source (`hmac` of `crypto.go`).
-    fn hmac(k: &[u8; 32], d: &[u8]) -> [u8; 32] {
-        let mut ik = [0u8; 32];
-        let mut ok = [0u8; 32];
-        for i in 0..32 {
-            ik[i] = k[i] ^ 0x36;
-            ok[i] = k[i] ^ 0x5c;
-        }
-        let outer = blake2b256_keyed(&ik, d);
-        blake2b256_keyed(&ok, &outer)
-    }
-
-    /// `key.hash(data...)`: the key chained through `hmac`.
-    fn khash(k: &[u8; 32], data: &[&[u8]]) -> [u8; 32] {
-        let mut k = *k;
-        for d in data {
-            k = hmac(&k, d);
-        }
-        k
-    }
-
-    /// The precomputed `kh*` of `protocol.go`, cross-checked against the Go
-    /// oracle (`rporacle kh`). A mismatch here means the whole Rosenpass
-    /// handshake can never interoperate.
-    #[test]
-    fn the_precomputed_keyed_hashes() {
-        let proto = khash(
-            &[0u8; 32],
-            &[b"Rosenpass v1 mceliece460896 Kyber512 ChaChaPoly1305 BLAKE2s"],
-        );
-        assert_eq!(
-            hex(&proto),
-            "314afa43e9d7bf60bb6d54134ab8e115cb2afd4e0a67eada460202b09e6c28f2"
-        );
-
-        let cke = khash(&proto, &[b"chaining key extract"]);
-        let cki = khash(&proto, &[b"chaining key init"]);
-        let mac = khash(&proto, &[b"mac"]);
-        let biscuit = khash(&proto, &[b"biscuit additional data"]);
-        let peer_id = khash(&proto, &[b"peer id"]);
-        assert_eq!(
-            hex(&cke),
-            "ee012b3f1b77c05465a3195207910d6f7565077a0d611bc72572a138a0bb47cc"
-        );
-        assert_eq!(
-            hex(&cki),
-            "abea67e8d16035b6495cda4786bff0d0dad936ded93c54c8b533652ad98a6946"
-        );
-        assert_eq!(
-            hex(&mac),
-            "8779e72b17ae66d7e46d93dc16c3b3c4491e54e1c79b0d8bebb8f2817f297e4b"
-        );
-        assert_eq!(
-            hex(&biscuit),
-            "4876a3c65dd5d0724438b945c6e6d343e0ee02f573cc774a09045d655a85302a"
-        );
-        assert_eq!(
-            hex(&peer_id),
-            "9ff6e4c014424fc123ef6477229c8b761edf65d0d7392cdf85cba84dc1f2cfa7"
-        );
-
-        let mix = khash(&cke, &[b"mix"]);
-        let osk = khash(&cke, &[b"user", b"rosenpass.eu", b"wireguard psk"]);
-        let res = khash(&cke, &[b"responder handshake encryption"]);
-        let ini = khash(&cke, &[b"initiator handshake encryption"]);
-        let hs = khash(&cke, &[b"handshake encryption"]);
-        assert_eq!(
-            hex(&mix),
-            "41d20e68ac3b0eba4e4d8b3a1a01fe18404d9d30c61ae3ba6739053af8d6049f"
-        );
-        assert_eq!(
-            hex(&osk),
-            "0cf2591fd46ab229d5df5a72688ce75801e8e6b8673755189cc36482a7cac9c0"
-        );
-        assert_eq!(
-            hex(&res),
-            "c9181f95721584d0018142cb8b6d2791333913b8df77302a2b794de7bee95c6b"
-        );
-        assert_eq!(
-            hex(&ini),
-            "d34bb2a7858ed51ac7e824e9f1dc55868eed7cc2bee879e260aee150cd8784b3"
-        );
-        assert_eq!(
-            hex(&hs),
-            "1db8ec314788a2f1a70d5a8cae3dbbedb21f682426fdbab810c1adefe6a93375"
-        );
     }
 }

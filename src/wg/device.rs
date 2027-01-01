@@ -132,9 +132,8 @@ pub struct Peer {
     pub last_used: Instant,
     /// Whether the peer has to be kept awake.
     pub keepalive: bool,
-    /// The pre-shared key of the peer: the account key of `--preshared-key`
-    /// or the Rosenpass seed. All zeros when the peer has none, which is
-    /// what the handshake used before the key existed.
+    /// The pre-shared key of the peer: the account key of `--preshared-key`.
+    /// All zeros when the peer has none.
     pub preshared_key: [u8; 32],
     /// The index of the message of this side.
     pub index: u32,
@@ -194,7 +193,6 @@ impl Peer {
         }
     }
 
-    /// Sets the pre-shared key of the peer, the one of Rosenpass.
     /// Whether the tunnel of the peer is ready.
     pub fn is_up(&self) -> bool {
         self.session.is_some()

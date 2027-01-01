@@ -9,16 +9,12 @@
 //! traffic of the peers leaves with the same address the connectivity
 //! checks announced, which is what the peers expect behind a NAT.
 
-#[cfg(feature = "userspace-wg")]
 pub mod device;
-#[cfg(feature = "userspace-wg")]
 pub mod noise;
-#[cfg(feature = "userspace-wg")]
 pub mod tun;
 
 use std::net::{IpAddr, SocketAddr};
 
-#[cfg(feature = "userspace-wg")]
 use device::Device;
 
 /// The addresses a peer may use as the source of its packets.
@@ -36,7 +32,6 @@ pub enum Tunnel {
         port: u16,
     },
     /// The tunnel lives in this program.
-    #[cfg(feature = "userspace-wg")]
     Userspace {
         /// The device of the tunnel.
         device: Device,
@@ -55,7 +50,6 @@ impl Tunnel {
     pub fn port(&self) -> u16 {
         match self {
             Tunnel::Kernel { port, .. } => *port,
-            #[cfg(feature = "userspace-wg")]
             Tunnel::Userspace { .. } => 0,
         }
     }
@@ -64,17 +58,15 @@ impl Tunnel {
     pub fn layout(&self) -> Option<crate::netlink::Layout> {
         match self {
             Tunnel::Kernel { layout, .. } => Some(*layout),
-            #[cfg(feature = "userspace-wg")]
             Tunnel::Userspace { .. } => None,
         }
     }
 
     /// Configures a peer of the tunnel.
     ///
-    /// `preshared_key` is the account key of `--preshared-key` or the
-    /// Rosenpass seed, when the peer has one. The kernel module takes it as
-    /// an attribute of the peer; the userspace device mixes it into the
-    /// handshake.
+    /// `preshared_key` is the account key of `--preshared-key`, when the
+    /// peer has one. The kernel module takes it as an attribute of the peer;
+    /// the userspace device mixes it into the handshake.
     pub fn set_peer(
         &mut self,
         public: &[u8; 32],
@@ -109,7 +101,6 @@ impl Tunnel {
                 )
                 .map_err(|e| format!("set_peers: {}", e))
             }
-            #[cfg(feature = "userspace-wg")]
             Tunnel::Userspace { device, .. } => {
                 let peer = device.add_peer(*public);
                 peer.allowed_ips = allowed.to_vec();
@@ -131,7 +122,6 @@ impl Tunnel {
                 crate::netlink::remove_peer(*layout, iface, public)
                     .map_err(|e| format!("remove_peer: {}", e))
             }
-            #[cfg(feature = "userspace-wg")]
             Tunnel::Userspace { device, .. } => {
                 device.remove_peer(public);
                 Ok(())
@@ -155,7 +145,6 @@ impl Tunnel {
                 crate::netlink::set_preshared_key(*layout, iface, public, psk, update_only)
                     .map_err(|e| format!("set_preshared_key: {}", e))
             }
-            #[cfg(feature = "userspace-wg")]
             Tunnel::Userspace { device, .. } => match device.peers.get_mut(public) {
                 Some(peer) => {
                     peer.preshared_key = *psk;
@@ -182,7 +171,6 @@ impl Tunnel {
         match self {
             // The module of the kernel owns the socket of the tunnel.
             Tunnel::Kernel { .. } => None,
-            #[cfg(feature = "userspace-wg")]
             Tunnel::Userspace { device, tun } => {
                 if crate::debug::on("WG") {
                     eprintln!(
@@ -265,7 +253,6 @@ impl Tunnel {
         match self {
             // The module of the kernel sends the packet itself.
             Tunnel::Kernel { .. } => None,
-            #[cfg(feature = "userspace-wg")]
             Tunnel::Userspace { device, .. } => {
                 if crate::debug::on("WG") {
                     let p = device.peer(peer);
@@ -298,7 +285,6 @@ impl Tunnel {
         match self {
             // The module of the kernel has its own timers.
             Tunnel::Kernel { .. } => Vec::new(),
-            #[cfg(feature = "userspace-wg")]
             Tunnel::Userspace { device, .. } => device.run_timers(std::time::Instant::now()),
         }
     }
@@ -307,7 +293,6 @@ impl Tunnel {
     pub fn peer_of_address(&self, addr: &IpAddr) -> Option<[u8; 32]> {
         match self {
             Tunnel::Kernel { .. } => None,
-            #[cfg(feature = "userspace-wg")]
             Tunnel::Userspace { device, .. } => device.peer_by_address(addr).map(|p| p.public),
         }
     }
@@ -319,7 +304,6 @@ impl Tunnel {
     pub fn read_packet(&mut self, buf: &mut [u8]) -> std::io::Result<Option<(Vec<u8>, IpAddr)>> {
         match self {
             Tunnel::Kernel { .. } => Ok(None),
-            #[cfg(feature = "userspace-wg")]
             Tunnel::Userspace { tun, .. } => {
                 let n = match tun.read(buf) {
                     Ok(n) => n,
@@ -353,7 +337,6 @@ impl Tunnel {
     pub fn peers(&self) -> Vec<([u8; 32], Option<SocketAddr>, bool)> {
         match self {
             Tunnel::Kernel { .. } => Vec::new(),
-            #[cfg(feature = "userspace-wg")]
             Tunnel::Userspace { device, .. } => device
                 .peers
                 .values()
@@ -388,7 +371,6 @@ impl Tunnel {
                     })
                     .collect()
             }
-            #[cfg(feature = "userspace-wg")]
             Tunnel::Userspace { device, .. } => device
                 .peers
                 .values()
@@ -475,7 +457,6 @@ mod tests {
 
     /// A removed peer has no session any more: neither its packets nor a new
     /// handshake with its key are accepted.
-    #[cfg(feature = "userspace-wg")]
     #[test]
     fn a_removed_peer_can_not_use_the_userspace_tunnel() {
         let null = std::fs::File::options().read(true).write(true).open("/dev/null").unwrap();

@@ -1121,8 +1121,8 @@ pub struct Peer {
     pub allowed_ips: Vec<AllowedIp>,
     pub endpoint: Option<SocketAddr>,
     pub keepalive: u16,
-    /// The pre-shared key of the peer (`--preshared-key` or the Rosenpass
-    /// seed). `None` means the peer has none.
+    /// The pre-shared key of the peer (`--preshared-key`). `None` means the
+    /// peer has none.
     pub preshared_key: Option<[u8; 32]>,
 }
 

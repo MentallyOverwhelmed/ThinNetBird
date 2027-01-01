@@ -182,8 +182,6 @@ message FirewallRule {
 }
 
 message Flags {
-  bool rosenpassEnabled = 1;
-  bool rosenpassPermissive = 2;
   bool serverSSHAllowed = 3;
 
   bool disableClientRoutes = 4;
