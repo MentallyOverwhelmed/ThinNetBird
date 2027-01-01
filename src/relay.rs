@@ -23,7 +23,7 @@ use std::io::{Read, Write};
 use std::net::{TcpStream, UdpSocket};
 use std::ops::Deref;
 use std::os::fd::AsRawFd;
-use std::sync::mpsc::Sender;
+use std::sync::mpsc::{Receiver, SyncSender, TrySendError};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -650,8 +650,14 @@ pub struct BufferPool {
     free: Arc<Mutex<Vec<Vec<u8>>>>,
 }
 
-/// Buffers kept per relay connection.
-const POOL_SIZE: usize = 64;
+/// The messages that can wait in each direction of a relay connection. More
+/// packets are lost, like in a network card, so a slow server cannot fill the
+/// memory.
+pub(crate) const QUEUE_SIZE: usize = 256;
+/// Buffers kept per relay connection: enough for both directions.
+const POOL_SIZE: usize = 2 * QUEUE_SIZE;
+/// Size of a new buffer: a datagram of the tunnel fits with its header.
+const POOL_BUFFER: usize = 2048;
 /// Largest buffer kept in the pool.
 const POOL_BUFFER_MAX: usize = 4096;
 
@@ -661,7 +667,7 @@ impl BufferPool {
             .lock()
             .ok()
             .and_then(|mut free| free.pop())
-            .unwrap_or_default()
+            .unwrap_or_else(|| Vec::with_capacity(POOL_BUFFER))
     }
 
     pub(crate) fn put(&self, mut buf: Vec<u8>) {
@@ -709,25 +715,37 @@ impl Drop for PooledBuf {
 /// channel and the reader thread writes them in the socket.
 pub struct Handle {
     /// The channel of the outgoing messages.
-    pub tx: Sender<Vec<u8>>,
+    tx: SyncSender<Vec<u8>>,
     pool: BufferPool,
 }
 
 impl Handle {
-    pub(crate) fn new(tx: Sender<Vec<u8>>, pool: BufferPool) -> Handle {
-        Handle { tx, pool }
+    pub(crate) fn new(pool: BufferPool) -> (Handle, Receiver<Vec<u8>>) {
+        let (tx, messages) = std::sync::mpsc::sync_channel(QUEUE_SIZE);
+        (Handle { tx, pool }, messages)
     }
 
-    /// Sends a transport message using a buffer of the connection.
+    /// Sends a message of the protocol. It never waits for the server.
+    pub(crate) fn send(&self, msg: Vec<u8>) -> Result<(), String> {
+        self.tx.try_send(msg).map_err(|e| match e {
+            TrySendError::Full(_) => "too many messages wait for the relay".to_string(),
+            TrySendError::Disconnected(_) => "the relay connection is gone".to_string(),
+        })
+    }
+
+    /// Sends a transport message using a buffer of the connection. It is lost
+    /// when too many messages wait. Returns `false` when the connection is
+    /// gone.
     pub(crate) fn send_transport(&self, dst: &[u8; PEER_ID_SIZE], payload: &[u8]) -> bool {
         let mut msg = self.pool.take();
         transport_message_into(&mut msg, dst, payload);
-        match self.tx.send(msg) {
+        match self.tx.try_send(msg) {
             Ok(()) => true,
-            Err(e) => {
-                self.pool.put(e.0);
-                false
+            Err(TrySendError::Full(msg)) => {
+                self.pool.put(msg);
+                true
             }
+            Err(TrySendError::Disconnected(_)) => false,
         }
     }
 }
