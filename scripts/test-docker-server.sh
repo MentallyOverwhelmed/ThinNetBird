@@ -4,7 +4,7 @@
 # Runs the server locally in Docker with a test CA. The clients run in isolated
 # network namespaces so they do not touch the host's routes, firewall,
 # /etc/hosts or CA store. Requires root (network namespaces, TUN, nftables and
-# Docker) and ports 443/tcp and 3478/udp free on the host.
+# Docker) and ports 443/tcp, ALT_PORT/tcp and 3478/udp free on the host.
 #
 # Usage: sudo scripts/test-docker-server.sh [test...]
 #        scripts/test-docker-server.sh --list
@@ -14,11 +14,20 @@
 #   port-range     management ACL TCP port range is allowed, other ports blocked
 #   block-inbound  --block-inbound drops inbound traffic, outbound still works
 #   relay          traffic uses the server relay when direct UDP is blocked
+#   status         status without a running client does not register a peer
+#   down           down stops the running client and removes its interface
+#   management-port management URL with a non-default port
+#   proxies        local port forward and SOCKS5 proxy reach a peer
+#   setup-key      a deleted peer is not registered again by a saved setup key
+#   official       interoperates with the official NetBird client
+#   ipv6           peers connect directly over IPv6 with IPv4 forwarding blocked
 #
 # Environment:
 #   TNB_BIN        path to the x86_64 musl ThinNetBird binary
 #   NETBIRD_IMAGE  server image (default netbirdio/netbird-server:0.86.1)
 #   WAIT_SECONDS   timeout for each wait (default 60)
+#   ALT_PORT       host port for the alternate management port (default 18443)
+#   OFFICIAL_BIN   path to the official netbird binary (default downloads 0.86.1)
 
 set -euo pipefail
 
@@ -27,8 +36,11 @@ BIN="${TNB_BIN:-$ROOT/dist/x86_64-unknown-linux-musl/thinnetbird}"
 IMAGE="${NETBIRD_IMAGE:-netbirdio/netbird-server:0.86.1}"
 CONTAINER=tnb-test-server
 WAIT_SECONDS="${WAIT_SECONDS:-60}"
+ALT_PORT="${ALT_PORT:-18443}"
 HTTP_PORTS=(8080 18080 18081)
-TESTS=(tunnel port-range block-inbound relay)
+IPV6_FORWARD_ORIG=""
+TESTS=(tunnel port-range block-inbound relay status down management-port
+       proxies setup-key official ipv6)
 
 describe() {
     case "$1" in
@@ -36,6 +48,13 @@ describe() {
         port-range) echo "management ACL port range 18080-18081 allowed, 8080 blocked" ;;
         block-inbound) echo "--block-inbound drops inbound traffic, outbound still works" ;;
         relay) echo "traffic uses the server relay when direct UDP is blocked" ;;
+        status) echo "status without a running client does not register a peer" ;;
+        down) echo "down stops the running client and removes its interface" ;;
+        management-port) echo "management URL with a non-default port" ;;
+        proxies) echo "local port forward and SOCKS5 proxy reach a peer" ;;
+        setup-key) echo "a deleted peer is not registered again by a saved setup key" ;;
+        official) echo "interoperates with the official NetBird client" ;;
+        ipv6) echo "direct tunnel works over IPv6 with IPv4 forwarding blocked" ;;
     esac
 }
 
@@ -64,17 +83,19 @@ if [ "$(id -u)" -ne 0 ]; then
     echo "run as root (sudo $0)" >&2
     exit 1
 fi
-for cmd in docker openssl python3 ip nft unshare curl ss; do
+for cmd in docker openssl python3 ip nft unshare curl ss tar; do
     command -v "$cmd" >/dev/null || { echo "missing command: $cmd" >&2; exit 1; }
 done
 if [ ! -x "$BIN" ]; then
     echo "missing $BIN; run scripts/build-matrix.sh x86_64-unknown-linux-musl" >&2
     exit 1
 fi
-if ss -ltn "( sport = :443 )" 2>/dev/null | grep -q LISTEN; then
-    echo "port 443/tcp is already in use on the host" >&2
-    exit 1
-fi
+for port in 443 "$ALT_PORT"; do
+    if ss -ltn "( sport = :$port )" 2>/dev/null | grep -q LISTEN; then
+        echo "port $port/tcp is already in use on the host" >&2
+        exit 1
+    fi
+done
 
 STATE="$(mktemp -d /tmp/thinnetbird-docker-test.XXXXXX)"
 chmod 755 "$STATE"
@@ -133,6 +154,18 @@ elif command == "key":
         "usage_limit": 0,
     }, token)
     print(result["key"])
+elif command == "peers-count":
+    token = sys.argv[3]
+    print(len(request("GET", "/api/peers", token=token)))
+elif command == "peer":
+    token, name, field = sys.argv[3], sys.argv[4], sys.argv[5]
+    for peer in request("GET", "/api/peers", token=token):
+        if peer.get("name") == name:
+            print(peer.get(field, ""))
+            break
+elif command == "del-peer":
+    token, peer_id = sys.argv[3], sys.argv[4]
+    request("DELETE", "/api/peers/" + peer_id, token=token)
 elif command == "policy":
     token, protocol = sys.argv[3], sys.argv[4]
     ranges = []
@@ -169,7 +202,7 @@ api() { python3 "$STATE/api.py" "$STATE/certs/ca.crt" "$@"; }
 cleanup() {
     set +e
     if declare -F stop_client >/dev/null; then
-        for n in 1 2 3 4; do
+        for n in 1 2 3 4 5 6 7 8 9 10 11 12; do
             stop_client "$n"
         done
     fi
@@ -182,11 +215,15 @@ cleanup() {
         [ -f "$f" ] || continue
         while read -r pid; do kill -KILL "$pid" 2>/dev/null; done < "$f"
     done
-    for n in 1 2 3 4; do
+    for n in 1 2 3 4 5 6 7 8 9 10 11 12; do
         ip netns del "tnbtest$n" 2>/dev/null
         ip link del "vtnb$n" 2>/dev/null
     done
     nft delete table inet tnb_test_direct 2>/dev/null
+    nft delete table inet tnb_test_v6_underlay 2>/dev/null
+    if declare -F restore_ipv6_forwarding >/dev/null; then
+        restore_ipv6_forwarding
+    fi
     docker rm -f "$CONTAINER" >/dev/null 2>&1
     rm -rf "$STATE"
 }
@@ -230,7 +267,7 @@ openssl x509 -req -in "$STATE/certs/server.csr" -CA "$STATE/certs/ca.crt" \
 cat > "$STATE/config/config.yaml" <<EOF
 server:
   listenAddress: ":443"
-  exposedAddress: "https://netbird.test"
+  exposedAddress: "https://netbird.test:443"
   stunPorts: [3478]
   metricsPort: 9090
   healthcheckAddress: ":9000"
@@ -258,8 +295,9 @@ server:
 EOF
 
 docker run -d --name "$CONTAINER" \
-    -p 443:443 -p 3478:3478/udp \
+    -p 443:443 -p "$ALT_PORT:443" -p 3478:3478/udp \
     -e NB_SETUP_PAT_ENABLED=true \
+    -e NB_DISABLE_GEOLOCATION=true \
     -v "$STATE/config:/etc/netbird:ro" \
     -v "$STATE/certs:/certs:ro" \
     -v "$STATE/data:/var/lib/netbird" \
@@ -295,21 +333,30 @@ for n in 1 2; do
     create_namespace "$n"
 done
 
+create_ipv6_namespace() {
+    local n="$1"
+    create_namespace "$n"
+    ip -6 addr add "fd11:$n::1/64" nodad dev "vtnb$n"
+    ip netns exec "tnbtest$n" ip -6 addr add "fd11:$n::2/64" nodad dev "vtnbc$n"
+    ip netns exec "tnbtest$n" ip -6 route add default via "fd11:$n::1" dev "vtnbc$n"
+}
+
 start_client() {
     local n="$1"
     shift
     local extra="$*"
     local dir="$STATE/clients/peer$n"
     local log="$STATE/clients/peer$n.log"
+    local mgmt="${TNB_TEST_MGMT_URL:-netbird.test}"
     mkdir -p "$dir"
     : > "$log"
-    TNB_DURATION=600 HOME="$dir" \
+    TNB_DURATION="${TNB_CLIENT_DURATION:-600}" HOME="$dir" \
         ip netns exec "tnbtest$n" unshare -m sh -c "
             mount --make-rprivate /
             mount --bind $STATE/clients/hosts$n /etc/hosts
             mount --bind $STATE/clients/resolv.conf /etc/resolv.conf
             mount --bind $STATE/clients/ca-bundle.crt /etc/ssl/certs/ca-certificates.crt
-            exec $BIN up --management-url netbird.test --setup-key '$KEY' \
+            exec $BIN up --management-url $mgmt --setup-key '$KEY' \
                 --hostname peer$n --config $dir/state.conf --disable-dns $extra
         " > "$log" 2>&1 &
     echo $! > "$STATE/clients/peer$n.pid"
@@ -519,6 +566,341 @@ test_relay() {
     stop_client 3
     stop_client 4
     unblock_direct_paths
+}
+
+peer_registered() {
+    [ -n "$(api peer "$PAT" "peer$1" id 2>/dev/null)" ]
+}
+
+test_status() {
+    local dir="$STATE/clients/status"
+    local before after out rc
+    mkdir -p "$dir"
+    before="$(api peers-count "$PAT")"
+    if out="$(
+        ip netns exec tnbtest1 unshare -m sh -c "
+            mount --make-rprivate /
+            mount --bind $STATE/clients/hosts1 /etc/hosts
+            mount --bind $STATE/clients/resolv.conf /etc/resolv.conf
+            mount --bind $STATE/clients/ca-bundle.crt /etc/ssl/certs/ca-certificates.crt
+            exec $BIN status --management-url netbird.test --setup-key '$KEY' \
+                --config $dir/state.conf
+        " 2>&1
+    )"; then
+        rc=0
+    else
+        rc=$?
+    fi
+    after="$(api peers-count "$PAT")"
+    if [ "$rc" -eq 0 ]; then
+        fail "status succeeded without a running client"
+        return 1
+    fi
+    if ! grep -q 'not connected' <<<"$out"; then
+        fail "status error did not say the client is not connected"
+        return 1
+    fi
+    if [ "$before" != "$after" ]; then
+        fail "status registered a peer ($before -> $after)"
+        return 1
+    fi
+}
+
+test_down() {
+    local n=5
+    local dir="$STATE/clients/peer$n"
+    local pid
+    create_namespace "$n"
+    start_client "$n"
+    if ! wait_until client_connected "$n"; then
+        fail "peer$n did not connect"
+        show_logs "$n"
+        return 1
+    fi
+    pid="$(cat "$STATE/clients/peer$n.pid")"
+    if ! ip netns exec "tnbtest$n" "$BIN" down --config "$dir/state.conf"; then
+        fail "down failed"
+        show_logs "$n"
+        return 1
+    fi
+    wait "$pid" 2>/dev/null || true
+    if kill -0 "$pid" 2>/dev/null; then
+        fail "down returned but the client is still running"
+        show_logs "$n"
+        return 1
+    fi
+    if ip netns exec "tnbtest$n" ip link show thinwg0 >/dev/null 2>&1; then
+        fail "down left thinwg0 behind"
+        return 1
+    fi
+    if [ -f "$dir/state.conf" ]; then
+        fail "down left the state file behind"
+        return 1
+    fi
+    if ! grep -q '^stopped' "$STATE/clients/peer$n.log"; then
+        fail "the client did not shut down cleanly"
+        show_logs "$n"
+        return 1
+    fi
+    if ip netns exec "tnbtest$n" nft list table inet thinnetbird >/dev/null 2>&1; then
+        fail "down left the firewall table behind"
+        return 1
+    fi
+    rm -f "$STATE/clients/peer$n.pid"
+}
+
+test_management_port() {
+    local n=6
+    api policy "$PAT" all || { fail "could not restore the default policy"; return 1; }
+    create_namespace "$n"
+    TNB_TEST_MGMT_URL="netbird.test:$ALT_PORT" start_client "$n"
+    if ! wait_until client_connected "$n"; then
+        fail "peer$n did not connect through management port $ALT_PORT"
+        show_logs "$n"
+        return 1
+    fi
+    if ! wait_until reachable "$n" "$IP2" 8080; then
+        fail "peer$n could not reach peer2 through the tunnel"
+        show_logs "$n"
+        return 1
+    fi
+    stop_client "$n"
+}
+
+forward_reaches() {
+    ip netns exec "tnbtest$1" curl -fsS --max-time 2 -o /dev/null \
+        "http://127.0.0.1:19080/" 2>/dev/null
+}
+
+socks_reaches() {
+    ip netns exec "tnbtest$1" curl -fsS --max-time 2 --socks5 127.0.0.1:19081 \
+        -o /dev/null "http://$IP2:8080/" 2>/dev/null
+}
+
+test_proxies() {
+    local n=7
+    api policy "$PAT" all || { fail "could not restore the default policy"; return 1; }
+    create_namespace "$n"
+    TNB_PORT_FORWARD="19080:${IP2}:8080" NB_SOCKS5_LISTENER_PORT=19081 \
+        start_client "$n"
+    if ! wait_until client_connected "$n"; then
+        fail "peer$n did not connect"
+        show_logs "$n"
+        return 1
+    fi
+    if ! wait_until forward_reaches "$n"; then
+        fail "the local port forward did not reach peer2"
+        show_logs "$n"
+        return 1
+    fi
+    if ! wait_until socks_reaches "$n"; then
+        fail "the SOCKS5 proxy did not reach peer2"
+        show_logs "$n"
+        return 1
+    fi
+    stop_client "$n"
+}
+
+setup_key_attempted() {
+    local log="$STATE/clients/peer$1.log"
+    local count
+    count="$(grep -c '^connected to' "$log" 2>/dev/null || true)"
+    if [ "${count:-0}" -ge 2 ]; then return 0; fi
+    grep -q '^disconnecting' "$log" 2>/dev/null &&
+        grep -q '^up failed' "$log" 2>/dev/null
+}
+
+test_setup_key() {
+    local n=8
+    local id
+    create_namespace "$n"
+    TNB_CLIENT_DURATION=5 start_client "$n"
+    if ! wait_until client_connected "$n"; then
+        fail "peer$n did not connect"
+        show_logs "$n"
+        return 1
+    fi
+    if ! wait_until peer_registered "$n"; then
+        fail "peer$n did not appear on the server"
+        show_logs "$n"
+        return 1
+    fi
+    id="$(api peer "$PAT" "peer$n" id)"
+    if ! api del-peer "$PAT" "$id"; then
+        fail "could not delete peer$n"
+        return 1
+    fi
+    if ! wait_until setup_key_attempted "$n"; then
+        fail "the client did not finish its reconnect attempt"
+        show_logs "$n"
+        return 1
+    fi
+    if [ "$(grep -c '^connected to' "$STATE/clients/peer$n.log" 2>/dev/null || true)" -ne 1 ]; then
+        fail "the client registered again with the saved setup key"
+        show_logs "$n"
+        return 1
+    fi
+    if [ -n "$(api peer "$PAT" "peer$n" id)" ]; then
+        fail "the deleted peer came back after the reconnect"
+        return 1
+    fi
+    stop_client "$n"
+}
+
+official_bin() {
+    if [ -n "${OFFICIAL_BIN:-}" ]; then
+        [ -x "$OFFICIAL_BIN" ] || return 1
+        echo "$OFFICIAL_BIN"
+        return 0
+    fi
+    local cached="${TMPDIR:-/tmp}/thinnetbird-test-netbird-0.86.1"
+    if [ ! -x "$cached" ]; then
+        local tmp
+        tmp="$(mktemp -d)"
+        if ! curl -fsSL \
+            "https://github.com/netbirdio/netbird/releases/download/v0.86.1/netbird_0.86.1_linux_amd64.tar.gz" \
+            -o "$tmp/netbird.tar.gz" ||
+            ! tar -xzf "$tmp/netbird.tar.gz" -C "$tmp" netbird ||
+            ! install -m 755 "$tmp/netbird" "$cached"; then
+            rm -rf "$tmp"
+            return 1
+        fi
+        rm -rf "$tmp"
+    fi
+    echo "$cached"
+}
+
+block_ipv4_direct_paths() {
+    nft delete table inet tnb_test_v6_underlay 2>/dev/null || true
+    nft add table inet tnb_test_v6_underlay
+    nft 'add chain inet tnb_test_v6_underlay forward { type filter hook forward priority -300; policy accept; }'
+    nft add rule inet tnb_test_v6_underlay forward iifname vtnb11 oifname vtnb12 meta nfproto ipv4 drop
+    nft add rule inet tnb_test_v6_underlay forward iifname vtnb12 oifname vtnb11 meta nfproto ipv4 drop
+}
+
+unblock_ipv4_direct_paths() {
+    nft delete table inet tnb_test_v6_underlay 2>/dev/null || true
+}
+
+enable_ipv6_forwarding() {
+    local file=/proc/sys/net/ipv6/conf/all/forwarding
+    IPV6_FORWARD_ORIG="$(cat "$file")"
+    if [ "$IPV6_FORWARD_ORIG" != 1 ]; then
+        echo 1 > "$file"
+    fi
+}
+
+restore_ipv6_forwarding() {
+    if [ -n "${IPV6_FORWARD_ORIG:-}" ] && [ "$IPV6_FORWARD_ORIG" != 1 ]; then
+        echo "$IPV6_FORWARD_ORIG" > /proc/sys/net/ipv6/conf/all/forwarding 2>/dev/null || true
+    fi
+    IPV6_FORWARD_ORIG=""
+}
+
+official_has_ip() {
+    ip netns exec "tnbtest$1" ip -4 -o addr show 2>/dev/null | grep -q " $2/"
+}
+
+ipv6_peer_connected() {
+    local n="$1" ip="$2"
+    grep -qF " at [$ip]:" "$STATE/clients/peer$n.log" 2>/dev/null
+}
+
+ipv6_cleanup() {
+    stop_client 11
+    stop_client 12
+    unblock_ipv4_direct_paths
+    restore_ipv6_forwarding
+}
+
+test_ipv6() {
+    local n=11 m=12
+    local ipn ipm
+    api policy "$PAT" all || { fail "could not restore the default policy"; return 1; }
+    create_ipv6_namespace "$n"
+    create_ipv6_namespace "$m"
+    enable_ipv6_forwarding
+    block_ipv4_direct_paths
+    start_client "$n"
+    start_client "$m"
+    if ! wait_until client_connected "$n" || ! wait_until client_connected "$m"; then
+        fail "clients did not connect with IPv4 forwarding blocked"
+        show_logs "$n" "$m"
+        ipv6_cleanup
+        return 1
+    fi
+    if ! wait_until ipv6_peer_connected "$n" "fd11:$m::2" ||
+       ! wait_until ipv6_peer_connected "$m" "fd11:$n::2"; then
+        fail "peers did not select the direct IPv6 path"
+        show_logs "$n" "$m"
+        ipv6_cleanup
+        return 1
+    fi
+    ipn="$(peer_ip "$n")"
+    ipm="$(peer_ip "$m")"
+    start_http_servers "$n"
+    start_http_servers "$m"
+    if ! wait_until reachable "$m" "$ipn" 8080 ||
+       ! wait_until reachable "$n" "$ipm" 8080; then
+        fail "HTTP over the IPv6 direct path did not work"
+        show_logs "$n" "$m"
+        ipv6_cleanup
+        return 1
+    fi
+    ipv6_cleanup
+}
+
+test_official() {
+    local n=9
+    local dir="$STATE/clients/peer$n"
+    local official ip9
+    api policy "$PAT" all || { fail "could not restore the default policy"; return 1; }
+    official="$(official_bin)" || {
+        fail "could not find or download the official NetBird client"
+        return 1
+    }
+    create_namespace "$n"
+    mkdir -p "$dir" "$dir/var-lib"
+    HOME="$dir" \
+        ip netns exec "tnbtest$n" unshare -m sh -c "
+            mount --make-rprivate /
+            mount --bind $STATE/clients/hosts$n /etc/hosts
+            mount --bind $STATE/clients/resolv.conf /etc/resolv.conf
+            mount --bind $STATE/clients/ca-bundle.crt /etc/ssl/certs/ca-certificates.crt
+            mount -t tmpfs tmpfs /var/lib
+            mkdir -p /var/lib/netbird
+            mount --bind $dir/var-lib /var/lib/netbird
+            exec $official up --foreground-mode --config $dir/config.json \
+                --management-url https://netbird.test --setup-key '$KEY' \
+                --hostname peer$n --disable-dns --log-file console
+        " > "$STATE/clients/peer$n.log" 2>&1 &
+    echo $! > "$STATE/clients/peer$n.pid"
+    if ! wait_until peer_registered "$n"; then
+        fail "the official client did not register"
+        show_logs "$n"
+        return 1
+    fi
+    ip9="$(api peer "$PAT" "peer$n" ip)"
+    if [ -z "$ip9" ] || ! wait_until official_has_ip "$n" "$ip9"; then
+        fail "the official client did not configure its overlay address"
+        show_logs "$n"
+        return 1
+    fi
+    ip netns exec "tnbtest$n" python3 -m http.server 8080 --bind "$ip9" \
+        --directory "$STATE/www" > "$STATE/http-$n-8080.log" 2>&1 &
+    echo $! >> "$STATE/http.pids"
+    if ! wait_until reachable 1 "$ip9" 8080; then
+        fail "ThinNetBird did not reach the official peer"
+        show_logs 1 "$n"
+        return 1
+    fi
+    if ! ip netns exec "tnbtest$n" curl -fsS --max-time 2 -o /dev/null \
+        "http://$IP1:8080/" 2>/dev/null; then
+        fail "the official peer did not reach ThinNetBird"
+        show_logs 1 "$n"
+        return 1
+    fi
+    stop_client "$n"
 }
 
 failed=0
