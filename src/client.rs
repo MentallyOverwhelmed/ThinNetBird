@@ -52,6 +52,15 @@ pub fn top_reconnect_delay(failures: u32) -> Duration {
     reconnect_delay(failures, 1000.0, 15_000.0)
 }
 
+/// The pause before the relay is asked for a peer again, after so many
+/// WireGuard handshake timeouts in a row: none, then 5 s, doubling up to 60 s.
+fn relay_return_delay(timeouts: u32) -> Duration {
+    match timeouts {
+        0 | 1 => Duration::ZERO,
+        n => Duration::from_secs((5u64 << (n - 2).min(4)).min(60)),
+    }
+}
+
 /// The readiness of the control plane, shared with the reader threads of the
 /// management stream, the signal stream and the relay.
 ///
@@ -306,6 +315,8 @@ struct PeerGuard {
     wg_deadline: Option<Instant>,
     /// Consecutive WireGuard handshake timeouts.
     wg_timeouts: u32,
+    /// When the relay is asked for the peer again, after a timeout.
+    relay_return: Option<Instant>,
     /// The interval that the last schedule chose, for the diagnostics.
     last_interval: Duration,
 }
@@ -332,6 +343,7 @@ impl PeerGuard {
             wg_last: None,
             wg_deadline: None,
             wg_timeouts: 0,
+            relay_return: None,
             last_interval: first,
         }
     }
@@ -3283,6 +3295,12 @@ impl Client {
                 // No transport: the watchdog of the peer is not running.
                 g.wg_deadline = None;
                 g.wg_last = None;
+                if g.relay_return.is_some_and(|at| at <= now) {
+                    g.relay_return = None;
+                    if let Err(e) = self.ask_relay_for(peer) {
+                        eprintln!("  relay: {}", e);
+                    }
+                }
             }
 
             // A peer with a working ICE path needs no offer, but it is offered
@@ -3407,6 +3425,7 @@ impl Client {
         };
         if stale {
             guard.wg_timeouts = guard.wg_timeouts.saturating_add(1);
+            guard.relay_return = Some(now + relay_return_delay(guard.wg_timeouts));
             guard.wg_deadline = None;
             guard.reset();
             if crate::debug::on("GUARD") {
@@ -3418,6 +3437,7 @@ impl Client {
             true
         } else {
             guard.wg_last = hs;
+            guard.wg_timeouts = 0;
             // The next check is due when the handshake of this one is
             // `wgHandshakePeriod + wgHandshakeOvertime` old, counting from the
             // handshake itself and not from now, exactly like the official
@@ -4754,6 +4774,22 @@ impl Client {
         }
     }
 
+    /// Asks the relay server of a peer whether the peer is there. The server
+    /// announces it, and the peer goes through the relay when it has no
+    /// direct path.
+    fn ask_relay_for(&mut self, peer: &str) -> Result<(), String> {
+        if self.relay_urls.is_empty() {
+            return Ok(());
+        }
+        let Some(url) = self.peer_relays.get(peer).cloned() else {
+            return self.relay_subscribe(&[peer.to_string()]);
+        };
+        if let Some(relay) = self.foreign_relays.get_mut(&url) {
+            relay.online.remove(peer);
+        }
+        self.open_foreign_relay(&url, peer)
+    }
+
     /// Opens the connection with the relay server of a peer, when there is
     /// none, and asks for the peer.
     fn open_foreign_relay(&mut self, url: &str, peer: &str) -> Result<(), String> {
@@ -5118,6 +5154,13 @@ mod tests {
         let (_, groups) = parse_dns(&nm, false);
         assert_eq!(groups.len(), 1);
         assert_eq!(groups[0].servers, ["192.0.2.1:53".parse().unwrap()]);
+    }
+
+    #[test]
+    fn the_relay_is_asked_again_with_a_growing_pause() {
+        let pauses: Vec<u64> = (1..9).map(|n| relay_return_delay(n).as_secs()).collect();
+        assert_eq!(pauses, [0, 5, 10, 20, 40, 60, 60, 60]);
+        assert_eq!(relay_return_delay(u32::MAX).as_secs(), 60);
     }
 
     #[test]
