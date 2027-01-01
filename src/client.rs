@@ -885,7 +885,13 @@ fn firewall_rules(
     }
     // Block access to the local networks from the tunnel.
     if opts.block_lan_access {
-        for net in &["10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16"] {
+        for net in &[
+            "10.0.0.0/8",
+            "172.16.0.0/12",
+            "192.168.0.0/16",
+            "fc00::/7",
+            "fe80::/10",
+        ] {
             forward.push(crate::firewall::FirewallRule {
                 destination: net.to_string(),
                 ..rule("in", "any", String::new(), "drop")
@@ -5554,6 +5560,35 @@ mod tests {
         assert_eq!(port("22 accept"), None);
         // A port without TCP or UDP has no meaning.
         assert_eq!(rule_port(&acl("100.64.0.1", pb::RuleProtocol::All, "22")), None);
+    }
+
+    /// `--block-lan-access` blocks the local networks of both families.
+    #[test]
+    fn block_lan_access_blocks_ipv4_and_ipv6_local_networks() {
+        let opts = Options {
+            block_lan_access: true,
+            ..Default::default()
+        };
+        let rules = firewall_rules(&pb::NetworkMap::default(), &opts, "own", None);
+        let blocked: Vec<&str> = rules
+            .forward
+            .iter()
+            .filter(|r| r.action == "drop" && r.peers.is_empty())
+            .map(|r| r.destination.as_str())
+            .collect();
+        assert_eq!(
+            blocked,
+            [
+                "10.0.0.0/8",
+                "172.16.0.0/12",
+                "192.168.0.0/16",
+                "fc00::/7",
+                "fe80::/10",
+            ]
+        );
+        assert!(rules.forward.iter().all(|r| {
+            r.direction == "in" && r.protocol == "any" && r.port.is_empty()
+        }));
     }
 
     /// An empty list closes the host only when the server means it, and
