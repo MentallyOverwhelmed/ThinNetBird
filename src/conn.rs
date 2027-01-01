@@ -75,7 +75,7 @@ impl IceRunner {
         wg_addr: Option<std::net::Ipv4Addr>,
         creds: IceCredentials,
     ) -> io::Result<(Self, Receiver<IceEvent>)> {
-        let socket = UdpSocket::bind(std::net::SocketAddr::from(([0, 0, 0, 0], 0)))?;
+        let socket = bind_ice_socket()?;
         socket.set_read_timeout(Some(Duration::from_millis(200)))?;
         // The traffic of the client itself does not go through the exit
         // node: it carries the mark, so the rule of the exit node skips it.
@@ -102,6 +102,10 @@ impl IceRunner {
             loop {
                 match read_socket.recv_from(&mut buf) {
                     Ok((n, from)) => {
+                        // A dual-stack IPv6 socket reports IPv4 peers as
+                        // IPv4-mapped addresses: keep them IPv4 everywhere
+                        // else (endpoint, reflexive candidates, responses).
+                        let from = unmapped_addr(from);
                         if crate::debug::on("ICE") && !from.ip().is_loopback() {
                             eprintln!("  ice recv {} bytes first=0x{:02x} from {}", n, buf[0], from);
                         }
@@ -444,6 +448,65 @@ impl IceRunner {
     }
 }
 
+/// Binds the ICE socket to every local address of both families when the
+/// kernel supports IPv6, so the same port sends to IPv4 and IPv6 candidates.
+/// Without IPv6 it falls back to the IPv4 socket used before.
+fn bind_ice_socket() -> io::Result<UdpSocket> {
+    let fd = unsafe { libc::socket(libc::AF_INET6, libc::SOCK_DGRAM | libc::SOCK_CLOEXEC, 0) };
+    if fd >= 0 {
+        let result = (|| -> io::Result<()> {
+            let off: libc::c_int = 0;
+            unsafe {
+                if libc::setsockopt(
+                    fd,
+                    libc::IPPROTO_IPV6,
+                    libc::IPV6_V6ONLY,
+                    &off as *const libc::c_int as *const libc::c_void,
+                    std::mem::size_of::<libc::c_int>() as libc::socklen_t,
+                ) != 0
+                {
+                    return Err(io::Error::last_os_error());
+                }
+            }
+            let mut sa: libc::sockaddr_in6 = unsafe { std::mem::zeroed() };
+            sa.sin6_family = libc::AF_INET6 as u16;
+            if unsafe {
+                libc::bind(
+                    fd,
+                    &sa as *const libc::sockaddr_in6 as *const libc::sockaddr,
+                    std::mem::size_of::<libc::sockaddr_in6>() as libc::socklen_t,
+                )
+            } != 0
+            {
+                return Err(io::Error::last_os_error());
+            }
+            Ok(())
+        })();
+        match result {
+            Ok(()) => {
+                return Ok(unsafe {
+                    <UdpSocket as std::os::fd::FromRawFd>::from_raw_fd(fd)
+                })
+            }
+            Err(_) => unsafe {
+                libc::close(fd);
+            },
+        }
+    }
+    UdpSocket::bind(std::net::SocketAddr::from(([0, 0, 0, 0], 0)))
+}
+
+/// Turns an IPv4-mapped IPv6 address into its IPv4 form.
+fn unmapped_addr(addr: SocketAddr) -> SocketAddr {
+    match addr {
+        SocketAddr::V6(a) => match a.ip().to_ipv4_mapped() {
+            Some(ip) => SocketAddr::new(std::net::IpAddr::V4(ip), a.port()),
+            None => addr,
+        },
+        _ => addr,
+    }
+}
+
 /// Sets the mark of the traffic of a socket.
 ///
 /// The mark tells the routing rules that the traffic does not go through
@@ -575,6 +638,51 @@ mod tests {
         };
         assert_eq!(answer("a guess"), None);
         assert_eq!(answer("their password"), Some(("peer".to_string(), addr)));
+    }
+
+    #[test]
+    fn an_ipv4_peer_is_seen_as_ipv4_on_the_dual_stack_socket() {
+        let (ice, events) = IceRunner::new(0, None, creds("ours", "our password")).unwrap();
+        let peer = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let addr = peer.local_addr().unwrap();
+        peer.send_to(b"ping", ("127.0.0.1", ice.local_port)).unwrap();
+        match events.recv_timeout(Duration::from_secs(5)).unwrap() {
+            IceEvent::Datagram(data, from) => {
+                assert_eq!(data, b"ping");
+                assert_eq!(from, addr);
+            }
+        }
+    }
+
+    #[test]
+    fn a_check_reaches_an_ipv6_candidate() {
+        let peer = match UdpSocket::bind("[::1]:0") {
+            Ok(s) => s,
+            Err(_) => return,
+        };
+        let (mut ice, events) = IceRunner::new(0, None, creds("ours", "our password")).unwrap();
+        assert!(ice.socket.local_addr().unwrap().is_ipv6());
+        ice.add_session("peer", creds("theirs", "their password"));
+        peer.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        let addr = peer.local_addr().unwrap();
+        let candidate = Candidate::new(crate::ice::CandidateType::Host, addr.ip(), addr.port(), 1);
+        ice.add_candidate("peer", candidate);
+        ice.run_checks();
+
+        let mut buf = [0u8; 512];
+        let (n, src) = peer.recv_from(&mut buf).unwrap();
+        let check = stun::StunMessage::parse(&buf[..n]).unwrap();
+        assert!(check.verify_integrity(&buf[..n], "their password"));
+
+        let data = stun::binding_success(&check.tx_id, addr, "their password");
+        peer.send_to(&data, src).unwrap();
+        match events.recv_timeout(Duration::from_secs(5)).unwrap() {
+            IceEvent::Datagram(_, from) => assert_eq!(from, addr),
+        }
+        assert_eq!(
+            ice.on_stun_response(&stun::StunMessage::parse(&data).unwrap(), &data),
+            Some(("peer".to_string(), addr))
+        );
     }
 
     #[test]
