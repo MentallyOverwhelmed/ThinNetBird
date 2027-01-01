@@ -45,7 +45,7 @@ pub struct IceRunner {
     pub wg_addr: Option<std::net::Ipv4Addr>,
     /// Sockets used to forward the traffic to the kernel interface, bound to
     /// the source endpoint of each peer so the kernel keeps the real endpoint.
-    forward_socks: HashMap<SocketAddr, UdpSocket>,
+    forward_socks: HashMap<SocketAddr, ForwardSocket>,
     /// Local ICE credentials, shared by every peer.
     pub creds: IceCredentials,
     /// Transaction id -> (peer, when it was sent), to match the STUN responses.
@@ -62,6 +62,18 @@ pub struct IceRunner {
     /// intervening scans only clone the session keys and their candidates, which
     /// measured 22 kB/s of allocation churn and a fifth of the router's core.
     last_scan: Option<Instant>,
+}
+
+/// How long the address of this host is used before it is looked up again: the
+/// IPv6 address of a host can change while the one of the peer stays.
+const LOCAL_ADDRESS_AGE: Duration = Duration::from_secs(10);
+
+/// A socket that hands the datagrams of one endpoint to the kernel interface.
+struct ForwardSocket {
+    socket: UdpSocket,
+    /// The address of the kernel interface that the datagrams go to.
+    to: SocketAddr,
+    opened: Instant,
 }
 
 /// The datagrams that may wait for the main loop. Anybody can send to the
@@ -407,24 +419,33 @@ impl IceRunner {
     /// The datagram keeps the peer's real source address and port. The kernel
     /// records that source as the endpoint of the peer, so it has to be the
     /// same endpoint the rest of the tunnel uses.
+    ///
+    /// The kernel answers an IPv6 peer from the address that received the
+    /// datagram, so it goes to the address of this host on the way to the peer.
     pub fn forward_to_wg(&mut self, data: &[u8], from: SocketAddr) -> io::Result<usize> {
-        let dst = match from {
-            SocketAddr::V4(_) => match self.wg_addr {
-                Some(ip) => std::net::SocketAddr::from((ip, self.wg_port)),
-                None => std::net::SocketAddr::from(([127, 0, 0, 1], self.wg_port)),
-            },
-            SocketAddr::V6(_) => {
-                std::net::SocketAddr::from((std::net::Ipv6Addr::LOCALHOST, self.wg_port))
-            }
-        };
-        if !self.forward_socks.contains_key(&from) {
+        let usable = self
+            .forward_socks
+            .get(&from)
+            .is_some_and(|f| from.is_ipv4() || f.opened.elapsed() < LOCAL_ADDRESS_AGE);
+        if !usable {
+            self.forward_socks.remove(&from);
             if self.forward_socks.len() >= 64 {
                 self.forward_socks.clear();
             }
-            let sock = transparent_socket(from)?;
-            self.forward_socks.insert(from, sock);
+            let ip = match (from, self.wg_addr) {
+                (SocketAddr::V6(_), _) => local_address_to(from)?,
+                (_, Some(ip)) => std::net::IpAddr::V4(ip),
+                _ => std::net::IpAddr::from([127, 0, 0, 1]),
+            };
+            let socket = ForwardSocket {
+                socket: transparent_socket(from)?,
+                to: SocketAddr::new(ip, self.wg_port),
+                opened: Instant::now(),
+            };
+            self.forward_socks.insert(from, socket);
         }
-        self.forward_socks.get(&from).unwrap().send_to(data, dst)
+        let f = &self.forward_socks[&from];
+        f.socket.send_to(data, f.to)
     }
 
     /// Sends a datagram from the ICE socket.
@@ -546,6 +567,14 @@ fn last_transaction_id(msg: &[u8]) -> Option<[u8; 12]> {
     let mut id = [0u8; 12];
     id.copy_from_slice(&msg[8..20]);
     Some(id)
+}
+
+/// The address of this host that the traffic to a peer leaves from.
+fn local_address_to(peer: SocketAddr) -> io::Result<std::net::IpAddr> {
+    let socket = UdpSocket::bind("[::]:0")?;
+    set_socket_mark(&socket, crate::firewall::FW_MARK);
+    socket.connect(peer)?;
+    Ok(socket.local_addr()?.ip())
 }
 
 /// Binds a UDP socket to the remote endpoint with IP_TRANSPARENT.
