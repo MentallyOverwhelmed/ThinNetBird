@@ -69,6 +69,40 @@ where
     }
 }
 
+/// The places for the threads of a work that others can ask for, so that they
+/// can not use up the threads and the memory of the device.
+pub struct Places {
+    count: usize,
+    taken: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+}
+
+impl Places {
+    pub fn new(count: usize) -> Places {
+        Places {
+            count,
+            taken: Default::default(),
+        }
+    }
+
+    /// Starts a thread with the work, or drops the work when no place is free.
+    pub fn spawn<F>(&self, name: &'static str, f: F) -> bool
+    where
+        F: FnOnce() + Send + 'static,
+    {
+        use std::sync::atomic::Ordering::SeqCst;
+        if self.taken.fetch_add(1, SeqCst) >= self.count {
+            self.taken.fetch_sub(1, SeqCst);
+            return false;
+        }
+        let taken = self.taken.clone();
+        spawn_named(name, move || {
+            f();
+            taken.fetch_sub(1, SeqCst);
+        });
+        true
+    }
+}
+
 /// A thread the client can wait for, the way the official waits for its
 /// goroutines with a WaitGroup and a deadline (`shutdownWg`).
 ///
@@ -167,6 +201,31 @@ impl Stop {
     }
 }
 
+/// Trips a flag when it is dropped, unless it was disarmed.
+///
+/// A start that fails half way returns from the middle of its work: the
+/// readers it already started have to end with it.
+pub struct TripOnDrop(Option<std::sync::Arc<Stop>>);
+
+impl TripOnDrop {
+    pub fn new(stop: std::sync::Arc<Stop>) -> TripOnDrop {
+        TripOnDrop(Some(stop))
+    }
+
+    /// Leaves the flag alone from here on.
+    pub fn disarm(mut self) {
+        self.0 = None;
+    }
+}
+
+impl Drop for TripOnDrop {
+    fn drop(&mut self) {
+        if let Some(stop) = &self.0 {
+            stop.trip();
+        }
+    }
+}
+
 /// The function that the thread runs.
 extern "C" fn trampoline(raw: *mut c_void) -> *mut c_void {
     let task = unsafe { Box::from_raw(raw as *mut Task) };
@@ -200,5 +259,41 @@ fn set_name_directly(name: &std::ffi::CString) {
             eprintln!("thread: the name was not written: {}", std::io::Error::last_os_error());
         }
         libc::close(fd);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A start that fails trips the flag, one that works leaves it alone.
+    #[test]
+    fn a_failed_start_trips_the_flag() {
+        let stop = Stop::new();
+        TripOnDrop::new(stop.clone()).disarm();
+        assert!(!stop.tripped());
+        drop(TripOnDrop::new(stop.clone()));
+        assert!(stop.tripped());
+    }
+
+    #[test]
+    fn a_work_without_a_free_place_is_dropped() {
+        let places = Places::new(2);
+        let (end, wait) = std::sync::mpsc::channel::<()>();
+        let wait = std::sync::Arc::new(std::sync::Mutex::new(wait));
+        for _ in 0..2 {
+            let wait = wait.clone();
+            assert!(places.spawn("test", move || {
+                let _ = wait.lock().unwrap().recv();
+            }));
+        }
+        assert!(!places.spawn("test", || ()));
+
+        drop(end);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while !places.spawn("test", || ()) {
+            assert!(std::time::Instant::now() < deadline);
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
     }
 }

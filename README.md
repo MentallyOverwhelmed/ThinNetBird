@@ -25,7 +25,7 @@ ThinNetBird is a small static binary on the same platform.
 
 Usable, and exercised against a real self-hosted server: authentication, the
 signal channel, ICE/STUN connectivity checks, the relay fallback, the DNS
-resolver, exit nodes, route ACLs, port forwarding, the pre-shared key and the
+resolver, exit nodes, route ACLs, local port forwarding, the pre-shared key and the
 post-quantum Rosenpass exchange all work, in **both roles** (as a plain peer and
 as a router/exit node). See [Compatibility](#compatibility) for the honest
 edges.
@@ -105,10 +105,30 @@ the client does:
 | `--block-inbound` | Drop every inbound connection. |
 | `--allow-server-ssh` | Let the management service ask this peer to run an SSH server. |
 | `--profile` | Use a named profile (several peers from one machine). |
-| `--log-level` | `trace`, `debug`, `info`, `warn`, `error`. |
 
 > `--enable-rosenpass` and `--rosenpass-permissive` are kept for parity: the
 > official client marks them deprecated and hides them from `--help`.
+
+Flags that this client cannot honor fail with an error instead of being
+silently ignored. Only harmless display filters (`status --filter-by-*`) warn
+and continue, because they do not change behavior, privacy or security.
+
+### Local port forwarding
+
+ThinNetBird does not implement NetBird's reverse proxy or ingress API, so
+`thinnetbird expose` (including `--with-custom-domain`, `--with-name-prefix`,
+`--with-external-port` and the protection flags) is refused with an error and
+never binds a port. It cannot publish a port to other peers.
+
+To reach a remote TCP service from this host, for example a NetBird peer while
+`up` is running, use `forward`:
+
+```bash
+thinnetbird forward 8080:100.64.0.5:80
+```
+
+It listens on `127.0.0.1:8080` and forwards to `100.64.0.5:80`. The listener is
+loopback-only and is **not** exposed to NetBird peers.
 
 ### Managing routes and networks
 
@@ -131,7 +151,7 @@ Exit nodes are mutually exclusive, exactly as in the official client.
 |---|---|
 | `NB_SETUP_KEY` | Setup key, if `--setup-key` is not given. |
 | `NB_SOCKS5_LISTENER_PORT` | Start a SOCKS5 proxy on that port (official variable). |
-| `TNB_PORT_FORWARD` | `local:remote_host:remote_port`, port forwarding on `up`. |
+| `TNB_PORT_FORWARD` | `local:remote_host:remote_port`, loopback-only local port forwarding on `up`. |
 | `TNB_DEBUG_<CATEGORY>` | Per-area debug logs, e.g. `TNB_DEBUG_ROSENPASS=1`. |
 
 ## Compatibility
@@ -142,6 +162,9 @@ Exit nodes are mutually exclusive, exactly as in the official client.
   exchange: both ends negotiate and program the same pre-shared key, and the
   tunnel carries traffic in both directions.
 - Setup-key authentication and the OAuth device flow.
+- `expose` is not implemented: there is no reverse proxy/ingress API in this
+  client. The command exits with an error; `forward` is a loopback-only local
+  forward and does not publish ports to peers.
 
 ## Building
 
@@ -175,6 +198,18 @@ publishing a release — use:
 GitHub Actions only runs its copy of the workflow manually; pushes do not
 spend Actions minutes.
 
+The optional parts are Cargo features: `userspace-wg`, `rosenpass`, `ssh`,
+`socks`, `portfwd`, `oauth`, `dns` and `netmon`. The default build includes all
+of them; this builds only DNS, and `""` leaves all of them out:
+
+```bash
+./scripts/build-matrix.sh --features "dns" aarch64-unknown-linux-musl
+```
+
+It lands in `dist/<target>/thinnetbird-custom`. An option whose part is left out
+is refused with a message. Without `userspace-wg` the client needs the WireGuard
+of the kernel and ends with an error when there is none.
+
 ## Branches and releases
 
 `main` is the nightly/integration branch: features, fixes and PRs land there,
@@ -192,7 +227,7 @@ containing `-nightly.` is published with `--prerelease` by `release` too.
 - **`operation not permitted` on `up`** — the client needs `CAP_NET_ADMIN`.
   Run it as root or grant the capability to the binary.
 - **No interface after `up`** — the kernel WireGuard module is missing. Load it
-  (`modprobe wireguard`) or use the userspace fallback.
+  (`modprobe wireguard`) or use a build with the userspace fallback.
 - **A new peer on every boot** — keep the peer key file: the identity of a peer
   is its WireGuard key, stored in `/var/lib/netbird/peer.key` next to the state
   file (`--config` moves both). Point it at a persistent directory, or register

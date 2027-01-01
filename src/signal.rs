@@ -44,6 +44,10 @@ pub const HEADER_ID: &str = "x-wiretrustee-peer-id";
 /// Header the server sends back once the peer is registered.
 pub const HEADER_REGISTERED: &str = "x-wiretrustee-peer-registered";
 
+/// The secretbox keys kept of the senders. Anybody can write to us, so the
+/// cache starts again when it is full.
+const MAX_PEER_KEYS: usize = 1024;
+
 /// The sender threads, each with its own connection to the signal server.
 ///
 /// Four is what the bench with three peers needs to keep every one of them
@@ -62,6 +66,18 @@ pub static SENT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::ne
 pub static TIMEOUTS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
 /// Connections opened to the signal server: each one is a TLS handshake.
 pub static REOPENS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
+/// The generation of the sender connections, see `renew_senders`.
+static SENDER_GENERATION: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
+/// Makes every sender thread open a new connection for its next message.
+///
+/// The senders reach the server over the same path as the receive stream: when
+/// that one is lost, or the network changed, their connections are lost too,
+/// and each would only find out by losing messages.
+pub fn renew_senders() {
+    SENDER_GENERATION.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+}
 
 /// Signal exchange client.
 pub struct SignalClient {
@@ -282,6 +298,9 @@ impl SignalClient {
             Some(k) => *k,
             None => {
                 let k = own_key.secretbox_key(&sender);
+                if self.peer_keys.len() >= MAX_PEER_KEYS {
+                    self.peer_keys.clear();
+                }
                 self.peer_keys.insert(sender, k);
                 k
             }
@@ -306,21 +325,29 @@ impl SignalClient {
     /// stream that is merely idle (the read timeout) so the watchdog of the
     /// reader can send a probe and only reconnect when the probe is lost.
     pub fn recv_event(&mut self) -> SignalRecv {
-        let conn = match self.conn.as_mut() {
-            Some(c) => c,
-            None => return SignalRecv::Failed("signal client cannot receive".into()),
-        };
-        let raw = match conn.recv_message(self.stream_id) {
-            Ok(Some(m)) => m,
-            Ok(None) => return SignalRecv::Closed,
-            Err(H2Error::Io(ref e)) if e.kind() == std::io::ErrorKind::TimedOut => {
-                return SignalRecv::Inactive;
+        loop {
+            let conn = match self.conn.as_mut() {
+                Some(c) => c,
+                None => return SignalRecv::Failed("signal client cannot receive".into()),
+            };
+            let raw = match conn.recv_message(self.stream_id) {
+                Ok(Some(m)) => m,
+                Ok(None) => return SignalRecv::Closed,
+                Err(H2Error::Io(ref e)) if e.kind() == std::io::ErrorKind::TimedOut => {
+                    return SignalRecv::Inactive;
+                }
+                Err(e) => return SignalRecv::Failed(e.to_string()),
+            };
+            // A message that does not decrypt says something about its sender,
+            // not about the stream: the next one is read.
+            match self.decode_stream_message(&raw) {
+                Ok((from, body)) => return SignalRecv::Message(from, body),
+                Err(e) => {
+                    if crate::debug::on("ICE") {
+                        eprintln!("signal message ignored: {}", e);
+                    }
+                }
             }
-            Err(e) => return SignalRecv::Failed(e.to_string()),
-        };
-        match self.decode_stream_message(&raw) {
-            Ok((from, body)) => SignalRecv::Message(from, body),
-            Err(e) => SignalRecv::Failed(e),
         }
     }
 
@@ -426,6 +453,8 @@ fn spawn_send_writer(
     rx: std::sync::mpsc::Receiver<(String, sigpb::Body)>,
 ) {
     crate::thread::spawn_named("tnb-sigsend", move || {
+        let mut generation = SENDER_GENERATION.load(std::sync::atomic::Ordering::Relaxed);
+        let mut failures: u32 = 0;
         let mut conn = open_send_conn(&host, port).ok();
         REOPENS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         if conn.is_none() {
@@ -442,15 +471,22 @@ fn spawn_send_writer(
         while let Ok((remote_key, body)) = rx.recv() {
             SENT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             let started = std::time::Instant::now();
+            let current = SENDER_GENERATION.load(std::sync::atomic::Ordering::Relaxed);
+            if generation != current {
+                generation = current;
+                conn = None;
+            }
             if conn.is_none() {
                 match open_send_conn(&host, port) {
                     Ok(c) => {
                         conn = Some(c);
+                        failures = 0;
                         REOPENS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                     }
                     Err(e) => {
                         eprintln!("signal send connection failed: {}", e);
-                        std::thread::sleep(std::time::Duration::from_secs(2));
+                        std::thread::sleep(crate::client::stream_reconnect_delay(failures));
+                        failures = failures.saturating_add(1);
                         continue;
                     }
                 }
@@ -506,6 +542,8 @@ fn spawn_send_writer(
 /// Opens a TLS + HTTP/2 connection to the signal server.
 fn open_conn(host: &str, port: u16) -> Result<MgmtConn, String> {
     let stream = tls::connect(host, port, "h2").map_err(|e| format!("tls: {}", e))?;
+    crate::servers::remember(host, stream.peer_ip());
+    let _ = stream.set_dead_path_timeout();
     H2Conn::new(stream).start().map_err(|e| format!("h2: {}", e))
 }
 
@@ -516,7 +554,9 @@ fn open_conn(host: &str, port: u16) -> Result<MgmtConn, String> {
 /// message queued behind it, which is exactly what was measured on the router.
 fn open_send_conn(host: &str, port: u16) -> Result<MgmtConn, String> {
     let stream = tls::connect(host, port, "h2").map_err(|e| format!("tls: {}", e))?;
+    crate::servers::remember(host, stream.peer_ip());
     let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(5)));
+    let _ = stream.set_dead_path_timeout();
     H2Conn::new(stream).start().map_err(|e| format!("h2: {}", e))
 }
 

@@ -69,6 +69,8 @@ struct Peer {
     spkt: Vec<u8>,
     psk: Key,
     endpoint: Option<SocketAddr>,
+    /// The address of the peer inside of the tunnel, when it is known.
+    address: Option<IpAddr>,
     biscuit_used: [u8; 12],
     rekey_due: Option<Instant>,
     initialized: bool,
@@ -129,6 +131,7 @@ impl State {
         spkt: Vec<u8>,
         psk: Key,
         endpoint: Option<SocketAddr>,
+        address: Option<IpAddr>,
         now: Instant,
     ) {
         let pid = peer_id(&spkt);
@@ -139,6 +142,7 @@ impl State {
                 spkt,
                 psk,
                 endpoint,
+                address,
                 biscuit_used: [0u8; 12],
                 rekey_due: None,
                 initialized: false,
@@ -235,6 +239,12 @@ impl State {
 
     /// Handles one received datagram.
     pub fn receive(&mut self, from: SocketAddr, buf: &[u8], now: Instant) {
+        // The socket listens on every interface and a handshake is a lot of
+        // work, so only the addresses of the peers can ask for one.
+        let known = |p: &Peer| p.address.is_none_or(|a| a == from.ip());
+        if !self.peers.values().any(known) {
+            return;
+        }
         let (typ, payload) = match open_envelope(&self.spk, buf) {
             Some(v) => v,
             None => return,
@@ -364,30 +374,29 @@ impl State {
             None => return,
         };
 
-        hs.biscuit = r.biscuit.clone();
-        hs.sidr = r.sidr;
-
         // RHI3: mix both session IDs.
-        hs.ck = hs.ck.mix(&[&r.sidr[..], &r.sidi[..]]);
+        let mut ck = hs.ck.mix(&[&r.sidr[..], &r.sidi[..]]);
 
         // RHI4: decapsulate the ephemeral encapsulation.
         let shk = ky_decap(&hs.eski, &r.ecti);
-        hs.ck = hs.ck.mix(&[&hs.epki[..], &shk[..], &r.ecti[..]]);
+        ck = ck.mix(&[&hs.epki[..], &shk[..], &r.ecti[..]]);
 
         // RHI5: decapsulate the static encapsulation.
         let (shk, _) = mc_decap(&self.ssk, &r.scti);
-        hs.ck = hs.ck.mix(&[&self.spk[..], &shk[..], &r.scti[..]]);
+        ck = ck.mix(&[&self.spk[..], &shk[..], &r.scti[..]]);
 
         // RHI6: mix the biscuit.
-        hs.ck = hs.ck.mix(&[&r.biscuit[..]]);
+        ck = ck.mix(&[&r.biscuit[..]]);
 
         // RHI7: verify the transcript MAC.
-        let k = hs.ck.hash(&[&kh().hs_enc]);
+        let k = ck.hash(&[&kh().hs_enc]);
         if open(&k, &[0u8; 12], &[], &r.auth).is_none() {
             self.handshakes.insert(hs.sidi, hs);
             return;
         }
-        hs.ck = hs.ck.mix(&[&r.auth[..]]);
+        hs.ck = ck.mix(&[&r.auth[..]]);
+        hs.biscuit = r.biscuit.clone();
+        hs.sidr = r.sidr;
 
         hs.tx_due = None;
 
@@ -545,7 +554,6 @@ impl State {
             self.handshakes.insert(hs.sidi, hs);
             return;
         }
-        hs.txnt = txnt;
 
         let mut n = [0u8; 12];
         n[..8].copy_from_slice(&e.ctr);
@@ -554,6 +562,7 @@ impl State {
             return;
         }
 
+        hs.txnt = txnt;
         hs.tx_due = None;
         let wg_key = match self.peers.get(&hs.peer_pid) {
             Some(p) => p.wg_key,
@@ -682,6 +691,7 @@ enum Command {
         spkt: Vec<u8>,
         psk: Key,
         endpoint: Option<SocketAddr>,
+        address: Option<IpAddr>,
     },
     RemovePeer {
         wg_key: [u8; 32],
@@ -798,12 +808,14 @@ impl Manager {
         spkt: Vec<u8>,
         psk: Key,
         endpoint: Option<SocketAddr>,
+        address: Option<IpAddr>,
     ) {
         let _ = self.cmd_tx.send(Command::AddPeer {
             wg_key,
             spkt,
             psk,
             endpoint,
+            address,
         });
     }
 
@@ -863,7 +875,8 @@ fn run(
                     spkt,
                     psk,
                     endpoint,
-                }) => state.add_peer(wg_key, spkt, psk, endpoint, Instant::now()),
+                    address,
+                }) => state.add_peer(wg_key, spkt, psk, endpoint, address, Instant::now()),
                 Ok(Command::RemovePeer { wg_key }) => state.remove_peer(&wg_key),
                 Ok(Command::Shutdown) => {
                     running = false;
@@ -934,8 +947,8 @@ mod tests {
         let ep_b = "127.0.0.1:40002".parse().unwrap();
 
         // Register each other: A with B's endpoint, B without one.
-        a.add_peer([1u8; 32], spk_b.clone(), psk, Some(ep_b), now);
-        b.add_peer([2u8; 32], spk_a.clone(), psk, None, now);
+        a.add_peer([1u8; 32], spk_b.clone(), psk, Some(ep_b), None, now);
+        b.add_peer([2u8; 32], spk_a.clone(), psk, None, None, now);
 
         // Deliver A's initHello to B.
         let out = a.take_out();
@@ -975,6 +988,49 @@ mod tests {
         let _ = pid_of(&spk_a);
     }
 
+    /// The state of an initiator, its first message and a responder.
+    fn started(seed: u8, address: Option<IpAddr>) -> (State, Vec<u8>, State) {
+        let now = Instant::now();
+        let (pk_a, sk_a) = crate::rosenpass::crypto::mc_keypair(&[seed; 32]);
+        let (pk_b, sk_b) = crate::rosenpass::crypto::mc_keypair(&[seed + 1; 32]);
+        let mut a = State::new(pk_a.clone(), sk_a, now);
+        let mut b = State::new(pk_b.clone(), sk_b, now);
+        let endpoint = "192.0.2.2:4000".parse().unwrap();
+        a.add_peer([1; 32], pk_b, [7; 32], Some(endpoint), None, now);
+        b.add_peer([2; 32], pk_a, [7; 32], None, address, now);
+        let hello = a.take_out().remove(0).1;
+        (a, hello, b)
+    }
+
+    #[test]
+    fn a_forged_response_does_not_end_the_handshake() {
+        let now = Instant::now();
+        let (mut a, hello, mut b) = started(5, None);
+        let from = "192.0.2.1:4000".parse().unwrap();
+        b.receive(from, &hello, now);
+        let response = b.take_out().remove(0).1;
+
+        let (_, payload) = open_envelope(&a.spk, &response).unwrap();
+        let mut forged = RespHello::decode(payload).unwrap();
+        forged.auth[0] ^= 1;
+        let forged = seal_envelope(&a.spk, T_RESP_HELLO, &forged.encode());
+        a.receive(from, &forged, now);
+        assert!(a.take_out().is_empty());
+
+        a.receive(from, &response, now);
+        assert_eq!(a.take_out().len(), 1);
+    }
+
+    #[test]
+    fn only_a_peer_can_start_a_handshake() {
+        let now = Instant::now();
+        let (_, hello, mut b) = started(7, Some("192.0.2.1".parse().unwrap()));
+        b.receive("192.0.2.9:4000".parse().unwrap(), &hello, now);
+        assert!(b.take_out().is_empty());
+        b.receive("192.0.2.1:4000".parse().unwrap(), &hello, now);
+        assert_eq!(b.take_out().len(), 1);
+    }
+
     /// A tampered response is rejected: the initiator must not complete.
     #[test]
     fn a_tampered_response_is_rejected() {
@@ -992,8 +1048,8 @@ mod tests {
 
         let mut a = State::new(spk_a.clone(), ssk_a, now);
         let mut b = State::new(spk_b.clone(), ssk_b, now);
-        a.add_peer([1u8; 32], spk_b, psk, Some(ep_b), now);
-        b.add_peer([2u8; 32], spk_a, psk, None, now);
+        a.add_peer([1u8; 32], spk_b, psk, Some(ep_b), None, now);
+        b.add_peer([2u8; 32], spk_a, psk, None, None, now);
 
         let out = a.take_out();
         b.receive(ep_a, &out[0].1, now);

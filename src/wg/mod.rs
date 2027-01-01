@@ -9,12 +9,16 @@
 //! traffic of the peers leaves with the same address the connectivity
 //! checks announced, which is what the peers expect behind a NAT.
 
+#[cfg(feature = "userspace-wg")]
 pub mod device;
+#[cfg(feature = "userspace-wg")]
 pub mod noise;
+#[cfg(feature = "userspace-wg")]
 pub mod tun;
 
 use std::net::{IpAddr, SocketAddr};
 
+#[cfg(feature = "userspace-wg")]
 use device::Device;
 
 /// The addresses a peer may use as the source of its packets.
@@ -32,6 +36,7 @@ pub enum Tunnel {
         port: u16,
     },
     /// The tunnel lives in this program.
+    #[cfg(feature = "userspace-wg")]
     Userspace {
         /// The device of the tunnel.
         device: Device,
@@ -50,6 +55,7 @@ impl Tunnel {
     pub fn port(&self) -> u16 {
         match self {
             Tunnel::Kernel { port, .. } => *port,
+            #[cfg(feature = "userspace-wg")]
             Tunnel::Userspace { .. } => 0,
         }
     }
@@ -58,6 +64,7 @@ impl Tunnel {
     pub fn layout(&self) -> Option<crate::netlink::Layout> {
         match self {
             Tunnel::Kernel { layout, .. } => Some(*layout),
+            #[cfg(feature = "userspace-wg")]
             Tunnel::Userspace { .. } => None,
         }
     }
@@ -102,9 +109,13 @@ impl Tunnel {
                 )
                 .map_err(|e| format!("set_peers: {}", e))
             }
+            #[cfg(feature = "userspace-wg")]
             Tunnel::Userspace { device, .. } => {
                 let peer = device.add_peer(*public);
                 peer.allowed_ips = allowed.to_vec();
+                if peer.endpoint != endpoint {
+                    peer.retry_at_once();
+                }
                 peer.endpoint = endpoint;
                 peer.keepalive = keepalive > 0;
                 peer.preshared_key = preshared_key.unwrap_or([0u8; 32]);
@@ -120,6 +131,7 @@ impl Tunnel {
                 crate::netlink::remove_peer(*layout, iface, public)
                     .map_err(|e| format!("remove_peer: {}", e))
             }
+            #[cfg(feature = "userspace-wg")]
             Tunnel::Userspace { device, .. } => {
                 device.remove_peer(public);
                 Ok(())
@@ -143,6 +155,7 @@ impl Tunnel {
                 crate::netlink::set_preshared_key(*layout, iface, public, psk, update_only)
                     .map_err(|e| format!("set_preshared_key: {}", e))
             }
+            #[cfg(feature = "userspace-wg")]
             Tunnel::Userspace { device, .. } => match device.peers.get_mut(public) {
                 Some(peer) => {
                     peer.preshared_key = *psk;
@@ -169,6 +182,7 @@ impl Tunnel {
         match self {
             // The module of the kernel owns the socket of the tunnel.
             Tunnel::Kernel { .. } => None,
+            #[cfg(feature = "userspace-wg")]
             Tunnel::Userspace { device, tun } => {
                 if crate::debug::on("WG") {
                     eprintln!(
@@ -207,7 +221,9 @@ impl Tunnel {
                         if let Some(p) = device.peers.get_mut(&peer) {
                             p.endpoint = Some(from);
                         }
-                        None
+                        // The peer uses the session once a packet arrived
+                        // with it.
+                        device.encrypt(&peer, &[]).map(|m| (from, m))
                     }
                     b if b == noise::MESSAGE_TRANSPORT as u8 => {
                         let (peer, plain) = device.decrypt(data)?;
@@ -249,6 +265,7 @@ impl Tunnel {
         match self {
             // The module of the kernel sends the packet itself.
             Tunnel::Kernel { .. } => None,
+            #[cfg(feature = "userspace-wg")]
             Tunnel::Userspace { device, .. } => {
                 if crate::debug::on("WG") {
                     let p = device.peer(peer);
@@ -265,9 +282,24 @@ impl Tunnel {
                     return Some((endpoint, encrypted));
                 }
                 // The session is not ready: the handshake starts again.
+                let now = std::time::Instant::now();
+                if !device.peer(peer)?.may_initiate(now) {
+                    return None;
+                }
+                device.peers.get_mut(peer)?.retry_at_once();
                 let msg = device.create_initiation(peer)?;
                 Some((endpoint, msg))
             }
+        }
+    }
+
+    /// The messages of the tunnel that are due by time.
+    pub fn run_timers(&mut self) -> Vec<(SocketAddr, Vec<u8>)> {
+        match self {
+            // The module of the kernel has its own timers.
+            Tunnel::Kernel { .. } => Vec::new(),
+            #[cfg(feature = "userspace-wg")]
+            Tunnel::Userspace { device, .. } => device.run_timers(std::time::Instant::now()),
         }
     }
 
@@ -275,6 +307,7 @@ impl Tunnel {
     pub fn peer_of_address(&self, addr: &IpAddr) -> Option<[u8; 32]> {
         match self {
             Tunnel::Kernel { .. } => None,
+            #[cfg(feature = "userspace-wg")]
             Tunnel::Userspace { device, .. } => device.peer_by_address(addr).map(|p| p.public),
         }
     }
@@ -286,6 +319,7 @@ impl Tunnel {
     pub fn read_packet(&mut self, buf: &mut [u8]) -> std::io::Result<Option<(Vec<u8>, IpAddr)>> {
         match self {
             Tunnel::Kernel { .. } => Ok(None),
+            #[cfg(feature = "userspace-wg")]
             Tunnel::Userspace { tun, .. } => {
                 let n = match tun.read(buf) {
                     Ok(n) => n,
@@ -319,6 +353,7 @@ impl Tunnel {
     pub fn peers(&self) -> Vec<([u8; 32], Option<SocketAddr>, bool)> {
         match self {
             Tunnel::Kernel { .. } => Vec::new(),
+            #[cfg(feature = "userspace-wg")]
             Tunnel::Userspace { device, .. } => device
                 .peers
                 .values()
@@ -333,29 +368,27 @@ impl Tunnel {
     /// `None` means the peer never handshaked. It is the input of the
     /// watchdog: a peer whose handshake does not advance has a dead tunnel,
     /// whatever the state of the ICE negotiation is (`wg_watcher.go`).
-    pub fn handshake_epochs(&self) -> Vec<([u8; 32], Option<i64>)> {
+    pub fn handshake_epochs(&self) -> std::io::Result<Vec<([u8; 32], Option<i64>)>> {
         let now = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map(|d| d.as_secs() as i64)
             .unwrap_or(0);
-        match self {
+        Ok(match self {
             Tunnel::Kernel { layout, iface, .. } => {
-                match crate::netlink::peer_handshakes(*layout, iface) {
-                    Ok(peers) => peers
-                        .into_iter()
-                        .map(|(k, secs)| {
-                            // Zero means "never": the kernel never reports a
-                            // handshake at the epoch.
-                            if secs <= 0 || secs > now {
-                                (k, None)
-                            } else {
-                                (k, Some(secs))
-                            }
-                        })
-                        .collect(),
-                    Err(_) => Vec::new(),
-                }
+                crate::netlink::peer_handshakes(*layout, iface)?
+                    .into_iter()
+                    .map(|(k, secs)| {
+                        // Zero means "never": the kernel never reports a
+                        // handshake at the epoch.
+                        if secs <= 0 || secs > now {
+                            (k, None)
+                        } else {
+                            (k, Some(secs))
+                        }
+                    })
+                    .collect()
             }
+            #[cfg(feature = "userspace-wg")]
             Tunnel::Userspace { device, .. } => device
                 .peers
                 .values()
@@ -366,7 +399,7 @@ impl Tunnel {
                     (p.public, epoch.filter(|s| *s > 0))
                 })
                 .collect(),
-        }
+        })
     }
 }
 
@@ -442,6 +475,7 @@ mod tests {
 
     /// A removed peer has no session any more: neither its packets nor a new
     /// handshake with its key are accepted.
+    #[cfg(feature = "userspace-wg")]
     #[test]
     fn a_removed_peer_can_not_use_the_userspace_tunnel() {
         let null = std::fs::File::options().read(true).write(true).open("/dev/null").unwrap();

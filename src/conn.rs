@@ -62,8 +62,11 @@ pub struct IceRunner {
     /// intervening scans only clone the session keys and their candidates, which
     /// measured 22 kB/s of allocation churn and a fifth of the router's core.
     last_scan: Option<Instant>,
-    next_tx: u32,
 }
+
+/// The datagrams that may wait for the main loop. Anybody can send to the
+/// socket, so the queue has a limit.
+const QUEUED_DATAGRAMS: usize = 1024;
 
 impl IceRunner {
     /// Creates the ICE socket and starts the reader thread.
@@ -72,7 +75,7 @@ impl IceRunner {
         wg_addr: Option<std::net::Ipv4Addr>,
         creds: IceCredentials,
     ) -> io::Result<(Self, Receiver<IceEvent>)> {
-        let socket = UdpSocket::bind(std::net::SocketAddr::from(([0, 0, 0, 0], 0)))?;
+        let socket = bind_ice_socket()?;
         socket.set_read_timeout(Some(Duration::from_millis(200)))?;
         // The traffic of the client itself does not go through the exit
         // node: it carries the mark, so the rule of the exit node skips it.
@@ -90,7 +93,7 @@ impl IceRunner {
             std::net::IpAddr::V6(v6) if v6.is_unspecified() => None,
             ip => Some(ip),
         };
-        let (tx, rx) = mpsc::channel();
+        let (tx, rx) = mpsc::sync_channel(QUEUED_DATAGRAMS);
 
         let read_socket = socket.try_clone()?;
         let events = tx.clone();
@@ -99,6 +102,10 @@ impl IceRunner {
             loop {
                 match read_socket.recv_from(&mut buf) {
                     Ok((n, from)) => {
+                        // A dual-stack IPv6 socket reports IPv4 peers as
+                        // IPv4-mapped addresses: keep them IPv4 everywhere
+                        // else (endpoint, reflexive candidates, responses).
+                        let from = unmapped_addr(from);
                         if crate::debug::on("ICE") && !from.ip().is_loopback() {
                             eprintln!("  ice recv {} bytes first=0x{:02x} from {}", n, buf[0], from);
                         }
@@ -111,9 +118,10 @@ impl IceRunner {
                         {
                             eprintln!("  ice recv WG {} bytes (type {}) from {}", n, buf[0], from);
                         }
-                        if events
-                            .send(IceEvent::Datagram(buf[..n].to_vec(), from))
-                            .is_err()
+                        // A full queue drops the datagram, like a full
+                        // socket does.
+                        if let Err(mpsc::TrySendError::Disconnected(_)) =
+                            events.try_send(IceEvent::Datagram(buf[..n].to_vec(), from))
                         {
                             break;
                         }
@@ -136,35 +144,23 @@ impl IceRunner {
             pending: HashMap::new(),
             last_check: HashMap::new(),
             last_scan: None,
-            next_tx: 0,
         };
         Ok((runner, rx))
     }
 
     /// Registers a peer session (after the offer/answer exchange).
-    pub fn add_session(
-        &mut self,
-        peer: &str,
-        remote: IceCredentials,
-        session_id: Option<Vec<u8>>,
-    ) {
-        // Only create a new session if we don't have one, or if the remote
-        // credentials changed (the peer rotated its keys).
-        let session = self.sessions.entry(peer.to_string()).or_insert_with(|| {
-            let mut s = IceSession::new(self.creds.clone(), self.local_port);
-            s.remote_creds = Some(remote.clone());
-            s.session_id = session_id.clone();
-            s
-        });
+    pub fn add_session(&mut self, peer: &str, remote: IceCredentials) {
+        let session = self
+            .sessions
+            .entry(peer.to_string())
+            .or_insert_with(|| IceSession::new(self.creds.clone(), self.local_port));
         session.remote_creds = Some(remote);
-        if session_id.is_some() {
-            session.session_id = session_id;
-        }
     }
 
-    /// The session id of a peer, if it is known.
-    pub fn session_id(&self, peer: &str) -> Option<Vec<u8>> {
-        self.sessions.get(peer).and_then(|s| s.session_id.clone())
+    /// Forgets the sessions of the peers that left the network.
+    pub fn retain_sessions(&mut self, peers: &[String]) {
+        self.sessions.retain(|k, _| peers.contains(k));
+        self.last_check.retain(|k, _| peers.contains(k));
     }
 
     /// Records the ICE role of a peer: we have to use the opposite one.
@@ -334,11 +330,25 @@ impl IceRunner {
         Vec::new()
     }
 
+    /// Whether a check comes from a peer that has our password.
+    pub fn is_authentic_check(&self, msg: &stun::StunMessage, data: &[u8]) -> bool {
+        msg.verify_integrity(data, &self.creds.pwd)
+    }
+
     /// Handles a STUN response: returns the selected address of the peer.
+    ///
+    /// The peer signs it with its password; another one is ignored, and the
+    /// check goes on waiting for the answer of the peer.
     pub fn on_stun_response(
         &mut self,
         msg: &stun::StunMessage,
+        data: &[u8],
     ) -> Option<(String, SocketAddr)> {
+        let (peer, _) = self.pending.get(&msg.tx_id)?;
+        let remote = self.sessions.get(peer)?.remote_creds.as_ref()?;
+        if !msg.verify_integrity(data, &remote.pwd) {
+            return None;
+        }
         let peer = self.pending.remove(&msg.tx_id)?.0;
         let session = self.sessions.get_mut(&peer)?;
         let addr = session.on_response(msg)?;
@@ -436,18 +446,64 @@ impl IceRunner {
             }
         }
     }
+}
 
-    /// Generates a new transaction id.
-    pub fn next_transaction_id(&mut self) -> [u8; 12] {
-        self.next_tx = self.next_tx.wrapping_add(1);
-        let mut id = [0u8; 12];
-        id[..4].copy_from_slice(&self.next_tx.to_be_bytes());
-        let ts = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_nanos() as u64)
-            .unwrap_or(0);
-        id[4..12].copy_from_slice(&ts.to_be_bytes());
-        id
+/// Binds the ICE socket to every local address of both families when the
+/// kernel supports IPv6, so the same port sends to IPv4 and IPv6 candidates.
+/// Without IPv6 it falls back to the IPv4 socket used before.
+fn bind_ice_socket() -> io::Result<UdpSocket> {
+    let fd = unsafe { libc::socket(libc::AF_INET6, libc::SOCK_DGRAM | libc::SOCK_CLOEXEC, 0) };
+    if fd >= 0 {
+        let result = (|| -> io::Result<()> {
+            let off: libc::c_int = 0;
+            unsafe {
+                if libc::setsockopt(
+                    fd,
+                    libc::IPPROTO_IPV6,
+                    libc::IPV6_V6ONLY,
+                    &off as *const libc::c_int as *const libc::c_void,
+                    std::mem::size_of::<libc::c_int>() as libc::socklen_t,
+                ) != 0
+                {
+                    return Err(io::Error::last_os_error());
+                }
+            }
+            let mut sa: libc::sockaddr_in6 = unsafe { std::mem::zeroed() };
+            sa.sin6_family = libc::AF_INET6 as u16;
+            if unsafe {
+                libc::bind(
+                    fd,
+                    &sa as *const libc::sockaddr_in6 as *const libc::sockaddr,
+                    std::mem::size_of::<libc::sockaddr_in6>() as libc::socklen_t,
+                )
+            } != 0
+            {
+                return Err(io::Error::last_os_error());
+            }
+            Ok(())
+        })();
+        match result {
+            Ok(()) => {
+                return Ok(unsafe {
+                    <UdpSocket as std::os::fd::FromRawFd>::from_raw_fd(fd)
+                })
+            }
+            Err(_) => unsafe {
+                libc::close(fd);
+            },
+        }
+    }
+    UdpSocket::bind(std::net::SocketAddr::from(([0, 0, 0, 0], 0)))
+}
+
+/// Turns an IPv4-mapped IPv6 address into its IPv4 form.
+fn unmapped_addr(addr: SocketAddr) -> SocketAddr {
+    match addr {
+        SocketAddr::V6(a) => match a.ip().to_ipv4_mapped() {
+            Some(ip) => SocketAddr::new(std::net::IpAddr::V4(ip), a.port()),
+            None => addr,
+        },
+        _ => addr,
     }
 }
 
@@ -547,5 +603,97 @@ fn transparent_socket(addr: SocketAddr) -> io::Result<UdpSocket> {
             }
             Err(e)
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn creds(ufrag: &str, pwd: &str) -> IceCredentials {
+        IceCredentials {
+            ufrag: ufrag.to_string(),
+            pwd: pwd.to_string(),
+        }
+    }
+
+    #[test]
+    fn only_the_peer_can_answer_a_check() {
+        let (mut ice, _events) = IceRunner::new(0, None, creds("ours", "our password")).unwrap();
+        ice.add_session("peer", creds("theirs", "their password"));
+        let peer = UdpSocket::bind("127.0.0.1:0").unwrap();
+        peer.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        let addr = peer.local_addr().unwrap();
+        let candidate = Candidate::new(crate::ice::CandidateType::Host, addr.ip(), addr.port(), 1);
+        ice.add_candidate("peer", candidate);
+        ice.run_checks();
+        let mut buf = [0u8; 512];
+        let n = peer.recv(&mut buf).unwrap();
+        let check = stun::StunMessage::parse(&buf[..n]).unwrap();
+        assert!(check.verify_integrity(&buf[..n], "their password"));
+
+        let mut answer = |password: &str| {
+            let data = stun::binding_success(&check.tx_id, addr, password);
+            ice.on_stun_response(&stun::StunMessage::parse(&data).unwrap(), &data)
+        };
+        assert_eq!(answer("a guess"), None);
+        assert_eq!(answer("their password"), Some(("peer".to_string(), addr)));
+    }
+
+    #[test]
+    fn an_ipv4_peer_is_seen_as_ipv4_on_the_dual_stack_socket() {
+        let (ice, events) = IceRunner::new(0, None, creds("ours", "our password")).unwrap();
+        let peer = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let addr = peer.local_addr().unwrap();
+        peer.send_to(b"ping", ("127.0.0.1", ice.local_port)).unwrap();
+        match events.recv_timeout(Duration::from_secs(5)).unwrap() {
+            IceEvent::Datagram(data, from) => {
+                assert_eq!(data, b"ping");
+                assert_eq!(from, addr);
+            }
+        }
+    }
+
+    #[test]
+    fn a_check_reaches_an_ipv6_candidate() {
+        let peer = match UdpSocket::bind("[::1]:0") {
+            Ok(s) => s,
+            Err(_) => return,
+        };
+        let (mut ice, events) = IceRunner::new(0, None, creds("ours", "our password")).unwrap();
+        assert!(ice.socket.local_addr().unwrap().is_ipv6());
+        ice.add_session("peer", creds("theirs", "their password"));
+        peer.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        let addr = peer.local_addr().unwrap();
+        let candidate = Candidate::new(crate::ice::CandidateType::Host, addr.ip(), addr.port(), 1);
+        ice.add_candidate("peer", candidate);
+        ice.run_checks();
+
+        let mut buf = [0u8; 512];
+        let (n, src) = peer.recv_from(&mut buf).unwrap();
+        let check = stun::StunMessage::parse(&buf[..n]).unwrap();
+        assert!(check.verify_integrity(&buf[..n], "their password"));
+
+        let data = stun::binding_success(&check.tx_id, addr, "their password");
+        peer.send_to(&data, src).unwrap();
+        match events.recv_timeout(Duration::from_secs(5)).unwrap() {
+            IceEvent::Datagram(_, from) => assert_eq!(from, addr),
+        }
+        assert_eq!(
+            ice.on_stun_response(&stun::StunMessage::parse(&data).unwrap(), &data),
+            Some(("peer".to_string(), addr))
+        );
+    }
+
+    #[test]
+    fn a_check_needs_our_password() {
+        let (ice, _events) = IceRunner::new(0, None, creds("ours", "our password")).unwrap();
+        let authentic = |password: &str| {
+            let theirs = creds("theirs", "their password");
+            let data = stun::binding_request(&theirs, "ours", password, &[1; 12], 1, true);
+            ice.is_authentic_check(&stun::StunMessage::parse(&data).unwrap(), &data)
+        };
+        assert!(authentic("our password"));
+        assert!(!authentic("a guess"));
     }
 }

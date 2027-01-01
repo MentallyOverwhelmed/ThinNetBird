@@ -144,6 +144,11 @@ impl TlsStream {
         })
     }
 
+    /// The address of the server.
+    pub fn peer_ip(&self) -> Option<std::net::IpAddr> {
+        self.socket.peer_addr().ok().map(|a| a.ip())
+    }
+
     /// Sets the time the reads wait for the server.
     pub fn set_read_timeout(&self, timeout: Option<std::time::Duration>) -> io::Result<()> {
         self.socket.set_read_timeout(timeout)
@@ -157,6 +162,12 @@ impl TlsStream {
     /// Keeps the TCP connection alive through NAT and notices a dead peer.
     pub fn set_keepalive(&self, idle_secs: u32, interval_secs: u32, count: u32) -> io::Result<()> {
         set_tcp_keepalive(self.socket.as_raw_fd(), idle_secs, interval_secs, count)
+    }
+
+    /// Notices within seconds that the path to the server is gone, see
+    /// `set_dead_path_timeout`.
+    pub fn set_dead_path_timeout(&self) -> io::Result<()> {
+        set_dead_path_timeout(self.socket.as_raw_fd())
     }
 
     /// The last error of the connection.
@@ -258,6 +269,33 @@ pub(crate) fn set_tcp_keepalive(
     Ok(())
 }
 
+/// How long the server may leave data or probes unacknowledged.
+const DEAD_PATH_TIMEOUT_MS: libc::c_int = 15_000;
+
+/// Ends a connection whose path is gone: the address of the host changed, or
+/// a NAT forgot the mapping.
+///
+/// The kernel acknowledges on its own, so a server that is only slow to answer
+/// keeps its connection. Without this limit the unacknowledged data is sent
+/// again for a quarter of an hour before the socket reports an error. An idle
+/// connection is probed after 10 s and ends when two probes are lost.
+pub(crate) fn set_dead_path_timeout(fd: std::os::fd::RawFd) -> io::Result<()> {
+    set_tcp_keepalive(fd, 10, 3, 3)?;
+    let rc = unsafe {
+        libc::setsockopt(
+            fd,
+            libc::IPPROTO_TCP,
+            libc::TCP_USER_TIMEOUT,
+            &DEAD_PATH_TIMEOUT_MS as *const _ as *const libc::c_void,
+            std::mem::size_of_val(&DEAD_PATH_TIMEOUT_MS) as libc::socklen_t,
+        )
+    };
+    if rc != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
+}
+
 impl Drop for TlsStream {
     fn drop(&mut self) {
         unsafe {
@@ -269,6 +307,22 @@ impl Drop for TlsStream {
 /// Connects to a server and does the handshake of TLS.
 pub fn connect(host: &str, port: u16, alpn: &str) -> io::Result<TlsStream> {
     TlsStream::connect(host, port, alpn)
+}
+
+/// Largest answer that is accepted from a web server.
+const MAX_ANSWER: u64 = 1024 * 1024;
+
+/// Reads the answer of a web server until it closes the connection.
+pub fn read_answer(stream: impl Read) -> io::Result<Vec<u8>> {
+    let mut buf = Vec::new();
+    stream.take(MAX_ANSWER + 1).read_to_end(&mut buf)?;
+    if buf.len() as u64 > MAX_ANSWER {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "the answer of the server is too large",
+        ));
+    }
+    Ok(buf)
 }
 
 /// Number of roots available in the system trust store.
@@ -327,9 +381,116 @@ impl AsRawFd for TlsStream {
     }
 }
 
+/// Splits an HTTPS URL into host, port, path and Host header.
+pub fn parse_https_url(url: &str) -> Result<(String, u16, String, String), String> {
+    let rest = url
+        .strip_prefix("https://")
+        .ok_or_else(|| format!("URL is not https: {}", url))?;
+    let end = rest
+        .find(|c| c == '/' || c == '?' || c == '#')
+        .unwrap_or(rest.len());
+    let authority = &rest[..end];
+    let suffix = &rest[end..];
+    let (host, port) = if let Some(after) = authority.strip_prefix('[') {
+        let close = after
+            .find(']')
+            .ok_or_else(|| format!("malformed IPv6 URL {}", url))?;
+        let host = &after[..close];
+        let tail = &after[close + 1..];
+        let port = if tail.is_empty() {
+            443
+        } else if let Some(p) = tail.strip_prefix(':') {
+            p.parse::<u16>()
+                .map_err(|_| format!("bad port in {}", url))?
+        } else {
+            return Err(format!("malformed IPv6 URL {}", url));
+        };
+        (host.to_string(), port)
+    } else if let Some((h, p)) = authority.rsplit_once(':') {
+        if h.contains(':') {
+            return Err(format!("malformed IPv6 URL {}", url));
+        }
+        let port = p
+            .parse::<u16>()
+            .map_err(|_| format!("bad port in {}", url))?;
+        (h.to_string(), port)
+    } else {
+        (authority.to_string(), 443)
+    };
+    if host.is_empty() {
+        return Err(format!("the URL {} has no host", url));
+    }
+    let path = if suffix.is_empty() || suffix.starts_with('#') {
+        "/".to_string()
+    } else if suffix.starts_with('/') {
+        let path = suffix.split('#').next().unwrap_or(suffix);
+        path.to_string()
+    } else if suffix.starts_with('?') {
+        let path = suffix.split('#').next().unwrap_or(suffix);
+        format!("/{}", path)
+    } else {
+        "/".to_string()
+    };
+    let host_header = if host.contains(':') {
+        if port == 443 {
+            format!("[{}]", host)
+        } else {
+            format!("[{}]:{}", host, port)
+        }
+    } else if port == 443 {
+        host.clone()
+    } else {
+        format!("{}:{}", host, port)
+    };
+    Ok((host, port, path, host_header))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn dead_path_timeout_is_set() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let stream = std::net::TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        set_dead_path_timeout(stream.as_raw_fd()).unwrap();
+        let mut value: libc::c_int = 0;
+        let mut len = std::mem::size_of_val(&value) as libc::socklen_t;
+        let rc = unsafe {
+            libc::getsockopt(
+                stream.as_raw_fd(),
+                libc::IPPROTO_TCP,
+                libc::TCP_USER_TIMEOUT,
+                &mut value as *mut _ as *mut libc::c_void,
+                &mut len,
+            )
+        };
+        assert_eq!(rc, 0);
+        assert_eq!(value, DEAD_PATH_TIMEOUT_MS);
+    }
+
+    #[test]
+    fn a_silent_server_ends_the_handshake() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let stream = std::net::TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let _server = listener.accept().unwrap();
+        stream.set_read_timeout(Some(std::time::Duration::from_millis(50))).unwrap();
+        let (done, result) = std::sync::mpsc::channel();
+        std::thread::spawn(move || unsafe {
+            let tls = ffi::tnb_tls_new();
+            let rc = ffi::tnb_tls_handshake(tls, stream.as_raw_fd(), c"test".as_ptr(), c"h2".as_ptr(), 0);
+            ffi::tnb_tls_free(tls);
+            let _ = done.send(rc);
+        });
+        let rc = result.recv_timeout(std::time::Duration::from_secs(10)).expect("the handshake ends");
+        assert_ne!(rc, 0);
+    }
+
+    #[test]
+    fn an_answer_without_an_end_is_refused() {
+        assert_eq!(read_answer(io::Cursor::new(b"abc")).unwrap(), b"abc");
+        assert!(read_answer(io::repeat(b'x').take(2 * MAX_ANSWER)).is_err());
+    }
 
     #[test]
     fn tcp_keepalive_is_set() {

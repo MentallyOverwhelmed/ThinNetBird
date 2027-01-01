@@ -21,7 +21,10 @@
 
 use std::io::{Read, Write};
 use std::net::{TcpStream, UdpSocket};
+use std::ops::Deref;
+use std::os::fd::AsRawFd;
 use std::sync::mpsc::Sender;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use crate::nacl::PeerKey;
@@ -104,11 +107,18 @@ pub fn auth_message(peer_id: &[u8; PEER_ID_SIZE], token: &[u8]) -> Vec<u8> {
 /// Builds a transport message for a destination peer.
 pub fn transport_message(dst: &[u8; PEER_ID_SIZE], payload: &[u8]) -> Vec<u8> {
     let mut msg = Vec::with_capacity(2 + PEER_ID_SIZE + payload.len());
+    transport_message_into(&mut msg, dst, payload);
+    msg
+}
+
+/// Builds a transport message in an existing buffer.
+pub fn transport_message_into(msg: &mut Vec<u8>, dst: &[u8; PEER_ID_SIZE], payload: &[u8]) {
+    msg.clear();
+    msg.reserve(2 + PEER_ID_SIZE + payload.len());
     msg.push(PROTOCOL_VERSION);
     msg.push(msg::TRANSPORT);
     msg.extend_from_slice(dst);
     msg.extend_from_slice(payload);
-    msg
 }
 
 /// The answer to a health check of the server.
@@ -140,6 +150,14 @@ pub enum Socket {
 }
 
 impl Socket {
+    /// The address of the server.
+    fn peer_ip(&self) -> Option<std::net::IpAddr> {
+        match self {
+            Socket::Plain(s) => s.peer_addr().ok().map(|a| a.ip()),
+            Socket::Tls(s) => s.peer_ip(),
+        }
+    }
+
     /// Sets the time the reads wait for the server.
     fn set_read_timeout(&mut self, timeout: Option<Duration>) -> std::io::Result<()> {
         match self {
@@ -196,7 +214,14 @@ pub struct Relay {
     pub instance_url: String,
     /// The bytes that came from the server and are not parsed yet.
     buf: Vec<u8>,
+    /// Where the unparsed bytes start in `buf`.
+    buf_pos: usize,
+    /// Reusable buffer of the outgoing WebSocket frame.
+    write_buf: Vec<u8>,
 }
+
+/// How long the relay server may take for each answer of the handshake.
+const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(15);
 
 impl Relay {
     /// Connects to the relay server and authenticates.
@@ -224,21 +249,40 @@ impl Relay {
             // Plain WebSocket, without TLS.
             let sock = crate::resolve::connect_marked(host, port, crate::firewall::FW_MARK)
                 .map_err(|e| format!("relay connect {}: {}", url, e))?;
+            let _ = crate::tls::set_dead_path_timeout(sock.as_raw_fd());
             Socket::Plain(sock)
         } else {
             // TLS: the "rels://" scheme.
             let tls = crate::tls::connect(host, port, "http/1.1")
                 .map_err(|e| format!("relay tls {}: {}", url, e))?;
+            let _ = tls.set_dead_path_timeout();
             Socket::Tls(Box::new(tls))
         };
+        Relay::login(socket, url, key, token)
+    }
+
+    /// Authenticates on a connection that is open already.
+    pub fn login(
+        socket: Socket,
+        url: &str,
+        key: &PeerKey,
+        token: &[u8],
+    ) -> Result<Relay, String> {
         let mut relay = Relay {
             socket,
             address: url.to_string(),
             instance_url: String::new(),
             buf: Vec::new(),
+            buf_pos: 0,
+            write_buf: Vec::new(),
         };
         relay.handshake(key, token)?;
         Ok(relay)
+    }
+
+    /// The address of the server, for the peers that can not resolve its name.
+    pub fn server_ip(&self) -> Option<std::net::IpAddr> {
+        self.socket.peer_ip()
     }
 
     /// Does the WebSocket upgrade and the authentication.
@@ -270,6 +314,9 @@ impl Relay {
              \r\n",
             host_header
         );
+        self.socket
+            .set_read_timeout(Some(HANDSHAKE_TIMEOUT))
+            .map_err(|e| format!("relay timeout: {}", e))?;
         self.socket
             .write_all(request.as_bytes())
             .map_err(|e| format!("relay handshake: {}", e))?;
@@ -304,13 +351,16 @@ impl Relay {
         self.write_frame(&auth)?;
 
         // The server answers with the instance URL.
-        let answer = self
-            .read_message()?
-            .ok_or("relay: the server did not answer the authentication")?;
-        if answer.kind != msg::AUTH_RESPONSE {
-            return Err(format!("relay: unexpected message type {}", answer.kind));
-        }
-        self.instance_url = String::from_utf8_lossy(&answer.payload).to_string();
+        let instance_url = {
+            let (kind, payload) = self
+                .read_message_view()?
+                .ok_or("relay: the server did not answer the authentication")?;
+            if kind != msg::AUTH_RESPONSE {
+                return Err(format!("relay: unexpected message type {}", kind));
+            }
+            String::from_utf8_lossy(payload).to_string()
+        };
+        self.instance_url = instance_url;
 
         // The reads have a timeout from now on: the reader thread goes back
         // to the messages that the client sends every few milliseconds.
@@ -346,44 +396,74 @@ impl Relay {
         }
     }
 
-    /// Reads the next message of the protocol.
+    /// Drops the bytes that were already parsed from `buf`.
+    fn compact_buf(&mut self) {
+        if self.buf_pos == self.buf.len() {
+            self.buf.clear();
+            self.buf_pos = 0;
+        } else if self.buf_pos >= 4096 {
+            self.buf.drain(..self.buf_pos);
+            self.buf_pos = 0;
+        }
+    }
+
+    /// Reads the next message of the protocol, borrowing its payload from
+    /// the receive buffer.
     ///
     /// It returns `Ok(None)` when the server did not send anything yet: the
     /// socket has a timeout, so the reader thread can go back to the
     /// messages that the client sends. An error means that the connection
     /// with the server is gone.
-    pub fn read_message(&mut self) -> Result<Option<Message>, String> {
+    pub(crate) fn read_message_view(&mut self) -> Result<Option<(u8, &[u8])>, String> {
         loop {
+            self.compact_buf();
             // The frames that are already in the buffer go first.
-            if let Some(frame) = parse_frame(&mut self.buf)? {
-                match frame {
-                    Frame::Binary(payload) => {
-                        if payload.len() < 2 {
+            if let Some(frame) = parse_frame_in_place(&mut self.buf[self.buf_pos..])? {
+                let end = self.buf_pos + frame.end;
+                let payload_start = self.buf_pos + frame.payload.start;
+                let payload_end = self.buf_pos + frame.payload.end;
+                match frame.opcode {
+                    0x2 => {
+                        if payload_end - payload_start < 2 {
+                            self.buf_pos = end;
                             continue;
                         }
+                        let kind = self.buf[payload_start + 1];
                         // The server probes the connection with a health check
                         // and closes it when there is no answer, so the probe
                         // is answered at once and never reaches the client.
-                        if payload[1] == msg::HEALTH_CHECK {
-                            let reply = healthcheck_message();
-                            if let Err(e) = self.write_frame(&reply) {
+                        if kind == msg::HEALTH_CHECK {
+                            self.buf_pos = end;
+                            if let Err(e) = write_frame_parts(
+                                &mut self.socket,
+                                &mut self.write_buf,
+                                0x2,
+                                &[PROTOCOL_VERSION, msg::HEALTH_CHECK],
+                            ) {
                                 return Err(format!("relay healthcheck: {}", e));
                             }
                             continue;
                         }
-                        return Ok(Some(Message {
-                            kind: payload[1],
-                            payload: payload[2..].to_vec(),
-                        }));
+                        self.buf_pos = end;
+                        return Ok(Some((kind, &self.buf[payload_start + 2..payload_end])));
                     }
-                    Frame::Ping(payload) => {
-                        let _ = self.write_frame_opcode(0xa, &payload);
+                    0x9 => {
+                        let _ = write_frame_parts(
+                            &mut self.socket,
+                            &mut self.write_buf,
+                            0xa,
+                            &self.buf[payload_start..payload_end],
+                        );
+                        self.buf_pos = end;
                         continue;
                     }
-                    Frame::Close => {
+                    0x8 => {
                         return Err("relay: the server closed the connection".into())
                     }
-                    Frame::Other => continue,
+                    _ => {
+                        self.buf_pos = end;
+                        continue;
+                    }
                 }
             }
             // More bytes are needed: the read has a timeout.
@@ -394,13 +474,27 @@ impl Relay {
                 }
                 Ok(n) => {
                     self.buf.extend_from_slice(&chunk[..n]);
-                    if self.buf.len() > MAX_BUFFER {
+                    if self.buf.len() - self.buf_pos > MAX_BUFFER {
                         return Err("relay: the frame exceeds the size limit".into());
                     }
                 }
                 Err(e) if Socket::is_timeout(&e) => return Ok(None),
                 Err(e) => return Err(format!("relay read: {}", e)),
             }
+        }
+    }
+
+    /// Reads the next message of the protocol.
+    ///
+    /// This is the owning form of `read_message_view`, for callers that
+    /// need the payload to outlive the connection buffer.
+    pub fn read_message(&mut self) -> Result<Option<Message>, String> {
+        match self.read_message_view()? {
+            Some((kind, payload)) => Ok(Some(Message {
+                kind,
+                payload: payload.to_vec(),
+            })),
+            None => Ok(None),
         }
     }
 
@@ -416,36 +510,75 @@ impl Relay {
 
     /// Writes a WebSocket frame with the given opcode.
     fn write_frame_opcode(&mut self, opcode: u8, data: &[u8]) -> Result<(), String> {
-        // The client always masks the frames.
-        let mut frame = Vec::with_capacity(data.len() + 14);
-        frame.push(0x80 | opcode);
-        let len = data.len();
-        if len < 126 {
-            frame.push(0x80 | len as u8);
-        } else if len <= u16::MAX as usize {
-            frame.push(0x80 | 126);
-            frame.extend_from_slice(&(len as u16).to_be_bytes());
-        } else {
-            frame.push(0x80 | 127);
-            frame.extend_from_slice(&(len as u64).to_be_bytes());
-        }
-        let mut mask = [0u8; 4];
-        unsafe {
-            libc::getrandom(mask.as_mut_ptr() as *mut libc::c_void, 4, 0);
-        }
-        frame.extend_from_slice(&mask);
-        for (i, b) in data.iter().enumerate() {
-            frame.push(b ^ mask[i % 4]);
-        }
-        self.socket
-            .write_all(&frame)
-            .map_err(|e| format!("relay write: {}", e))
+        write_frame_parts(&mut self.socket, &mut self.write_buf, opcode, data)
     }
+}
 
+/// Encodes a client WebSocket frame into `out`, reusing its allocation.
+fn encode_frame(out: &mut Vec<u8>, opcode: u8, data: &[u8], mask: [u8; 4]) {
+    // The client always masks the frames.
+    out.clear();
+    out.reserve(data.len() + 14);
+    out.push(0x80 | opcode);
+    let len = data.len();
+    if len < 126 {
+        out.push(0x80 | len as u8);
+    } else if len <= u16::MAX as usize {
+        out.push(0x80 | 126);
+        out.extend_from_slice(&(len as u16).to_be_bytes());
+    } else {
+        out.push(0x80 | 127);
+        out.extend_from_slice(&(len as u64).to_be_bytes());
+    }
+    out.extend_from_slice(&mask);
+    let start = out.len();
+    out.extend_from_slice(data);
+    xor_mask(&mut out[start..], mask);
+}
+
+/// Masks `data` in place. XOR is its own inverse, so this unmasks too.
+fn xor_mask(data: &mut [u8], mask: [u8; 4]) {
+    let key = u32::from_ne_bytes(mask);
+    let mut chunks = data.chunks_exact_mut(4);
+    for chunk in &mut chunks {
+        let word = u32::from_ne_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
+        chunk.copy_from_slice(&(word ^ key).to_ne_bytes());
+    }
+    for (i, b) in chunks.into_remainder().iter_mut().enumerate() {
+        *b ^= mask[i];
+    }
+}
+
+/// Writes a masked WebSocket frame using `out` as scratch space.
+fn write_frame_parts(
+    socket: &mut Socket,
+    out: &mut Vec<u8>,
+    opcode: u8,
+    data: &[u8],
+) -> Result<(), String> {
+    let mut mask = [0u8; 4];
+    crate::random::fill(&mut mask);
+    encode_frame(out, opcode, data, mask);
+    socket
+        .write_all(out)
+        .map_err(|e| format!("relay write: {}", e))
+}
+
+/// A frame found in the receive buffer.
+struct ParsedFrame {
+    /// The opcode of the frame.
+    opcode: u8,
+    /// Range of the unmasked payload in the buffer.
+    payload: std::ops::Range<usize>,
+    /// Total length of the frame in the buffer.
+    end: usize,
 }
 
 /// Takes a frame from the buffer, when there is a complete one.
-fn parse_frame(data: &mut Vec<u8>) -> Result<Option<Frame>, String> {
+///
+/// The payload is unmasked in place: the caller advances its buffer position
+/// by `end` after it is done with the payload.
+fn parse_frame_in_place(data: &mut [u8]) -> Result<Option<ParsedFrame>, String> {
     if data.len() < 2 {
         return Ok(None);
     }
@@ -496,31 +629,78 @@ fn parse_frame(data: &mut Vec<u8>) -> Result<Option<Frame>, String> {
     if data.len() < head + len {
         return Ok(None);
     }
-    let mut payload = data[head..head + len].to_vec();
+    let payload_end = head + len;
     if masked {
-        for (i, b) in payload.iter_mut().enumerate() {
-            *b ^= mask[i % 4];
-        }
+        xor_mask(&mut data[head..payload_end], mask);
     }
-    data.drain(..head + len);
-    Ok(Some(match opcode {
-        0x2 => Frame::Binary(payload),
-        0x8 => Frame::Close,
-        0x9 => Frame::Ping(payload),
-        _ => Frame::Other,
+    Ok(Some(ParsedFrame {
+        opcode,
+        payload: head..payload_end,
+        end: payload_end,
     }))
 }
 
-/// A frame of the WebSocket protocol.
-enum Frame {
-    /// A binary frame: the messages of the protocol.
-    Binary(Vec<u8>),
-    /// A ping: the answer is a pong.
-    Ping(Vec<u8>),
-    /// The close of the connection.
-    Close,
-    /// A frame of a type the protocol does not use.
-    Other,
+/// A small pool of message buffers shared by a relay connection.
+///
+/// The messages cross a channel between the client and the reader thread.
+/// Reusing their buffers avoids allocating in one thread and freeing in
+/// another, which makes the allocator keep the memory.
+#[derive(Clone, Default)]
+pub struct BufferPool {
+    free: Arc<Mutex<Vec<Vec<u8>>>>,
+}
+
+/// Buffers kept per relay connection.
+const POOL_SIZE: usize = 64;
+/// Largest buffer kept in the pool.
+const POOL_BUFFER_MAX: usize = 4096;
+
+impl BufferPool {
+    pub(crate) fn take(&self) -> Vec<u8> {
+        self.free
+            .lock()
+            .ok()
+            .and_then(|mut free| free.pop())
+            .unwrap_or_default()
+    }
+
+    pub(crate) fn put(&self, mut buf: Vec<u8>) {
+        buf.clear();
+        if buf.capacity() > POOL_BUFFER_MAX {
+            return;
+        }
+        if let Ok(mut free) = self.free.lock() {
+            if free.len() < POOL_SIZE {
+                free.push(buf);
+            }
+        }
+    }
+}
+
+/// A datagram buffer that goes back to its connection's pool when dropped.
+pub struct PooledBuf {
+    buf: Vec<u8>,
+    pool: BufferPool,
+}
+
+impl PooledBuf {
+    pub(crate) fn new(buf: Vec<u8>, pool: BufferPool) -> PooledBuf {
+        PooledBuf { buf, pool }
+    }
+}
+
+impl Deref for PooledBuf {
+    type Target = [u8];
+
+    fn deref(&self) -> &[u8] {
+        &self.buf
+    }
+}
+
+impl Drop for PooledBuf {
+    fn drop(&mut self) {
+        self.pool.put(std::mem::take(&mut self.buf));
+    }
 }
 
 /// The handle of the relay connection.
@@ -530,8 +710,26 @@ enum Frame {
 pub struct Handle {
     /// The channel of the outgoing messages.
     pub tx: Sender<Vec<u8>>,
-    /// The address of the relay server.
-    pub address: String,
+    pool: BufferPool,
+}
+
+impl Handle {
+    pub(crate) fn new(tx: Sender<Vec<u8>>, pool: BufferPool) -> Handle {
+        Handle { tx, pool }
+    }
+
+    /// Sends a transport message using a buffer of the connection.
+    pub(crate) fn send_transport(&self, dst: &[u8; PEER_ID_SIZE], payload: &[u8]) -> bool {
+        let mut msg = self.pool.take();
+        transport_message_into(&mut msg, dst, payload);
+        match self.tx.send(msg) {
+            Ok(()) => true,
+            Err(e) => {
+                self.pool.put(e.0);
+                false
+            }
+        }
+    }
 }
 
 /// A local proxy that carries the traffic of a relayed peer.
@@ -661,27 +859,97 @@ mod tests {
     }
 
     #[test]
-    fn valid_binary_frame_is_parsed() {
+    fn valid_binary_frame_is_parsed_in_place() {
         let mut buf = vec![0x82, 0x03, 1, 2, 3];
-        match parse_frame(&mut buf).unwrap().unwrap() {
-            Frame::Binary(payload) => assert_eq!(payload, vec![1, 2, 3]),
-            _ => panic!("expected binary frame"),
+        let frame = parse_frame_in_place(&mut buf).unwrap().unwrap();
+        assert_eq!(frame.opcode, 0x2);
+        assert_eq!(&buf[frame.payload.clone()], &[1, 2, 3]);
+        assert_eq!(frame.end, buf.len());
+    }
+
+    #[test]
+    fn masked_frames_roundtrip_through_the_reused_buffer() {
+        let mask = [0x12, 0x34, 0x56, 0x78];
+        let mut encoded = Vec::new();
+        for len in [0usize, 1, 3, 4, 125, 126, 127, 1024, 65535, 65536] {
+            let payload: Vec<u8> = (0..len).map(|i| (i * 7 % 251) as u8).collect();
+            encode_frame(&mut encoded, 0x2, &payload, mask);
+            let capacity = encoded.capacity();
+            for _ in 0..4 {
+                encode_frame(&mut encoded, 0x2, &payload, mask);
+            }
+            assert_eq!(encoded.capacity(), capacity);
+            let frame = parse_frame_in_place(&mut encoded).unwrap().unwrap();
+            assert_eq!(frame.opcode, 0x2);
+            assert_eq!(&encoded[frame.payload.clone()], &payload[..]);
+            assert_eq!(frame.end, encoded.len());
         }
+    }
+
+    #[test]
+    fn extended_length_headers_are_encoded() {
+        for (len, header_len) in [(125, 2), (126, 4), (65535, 4), (65536, 10)] {
+            let mut out = Vec::new();
+            encode_frame(&mut out, 0x2, &vec![0u8; len], [0; 4]);
+            assert_eq!(out[0], 0x82);
+            let marker = match header_len {
+                2 => 125,
+                4 => 126,
+                _ => 127,
+            };
+            assert_eq!(out[1], 0x80 | marker);
+            assert_eq!(out.len(), header_len + 4 + len);
+        }
+    }
+
+    #[test]
+    fn transport_message_into_reuses_the_buffer() {
+        let dst = [7u8; PEER_ID_SIZE];
+        let payload = [1u8; 1440];
+        let mut buf = Vec::new();
+        transport_message_into(&mut buf, &dst, &payload);
+        assert_eq!(buf, transport_message(&dst, &payload));
+        let capacity = buf.capacity();
+        let ptr = buf.as_ptr();
+        transport_message_into(&mut buf, &dst, &payload);
+        assert_eq!(buf.capacity(), capacity);
+        assert_eq!(buf.as_ptr(), ptr);
+    }
+
+    #[test]
+    fn pooled_buffers_are_reused() {
+        let pool = BufferPool::default();
+        let mut buf = pool.take();
+        buf.extend_from_slice(b"payload");
+        let capacity = buf.capacity();
+        let ptr = buf.as_ptr();
+        pool.put(buf);
+        let buf = pool.take();
         assert!(buf.is_empty());
+        assert_eq!(buf.capacity(), capacity);
+        assert_eq!(buf.as_ptr(), ptr);
+        drop(PooledBuf::new(buf, pool.clone()));
+        let buf = pool.take();
+        assert_eq!(buf.as_ptr(), ptr);
+
+        let mut large = Vec::with_capacity(POOL_BUFFER_MAX + 1);
+        large.push(1);
+        pool.put(large);
+        assert!(pool.take().is_empty());
     }
 
     #[test]
     fn oversized_frame_is_rejected_immediately() {
         let mut buf = vec![0x82, 127, 0, 0, 0, 0, 0, 0x10, 0, 1];
-        assert!(parse_frame(&mut buf).is_err());
+        assert!(parse_frame_in_place(&mut buf).is_err());
     }
 
     #[test]
     fn fragmented_frame_is_rejected() {
         let mut fin_false = vec![0x02, 0x01, b'x'];
-        assert!(parse_frame(&mut fin_false).is_err());
+        assert!(parse_frame_in_place(&mut fin_false).is_err());
         let mut continuation = vec![0x80, 0x00];
-        assert!(parse_frame(&mut continuation).is_err());
+        assert!(parse_frame_in_place(&mut continuation).is_err());
     }
 }
 

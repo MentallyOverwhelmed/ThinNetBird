@@ -1,7 +1,7 @@
 name: build
 
 # Builds run on pushes to the long-lived branches, on pull requests and daily
-# for the nightly prerelease. Tags are still released locally with
+# for the nightly prerelease. Verified releases are still made locally with
 # scripts/run-workflow.sh.
 on:
   push:
@@ -56,12 +56,39 @@ jobs:
         if: matrix.target == 'x86_64-unknown-linux-musl'
         run: ./dist/x86_64-unknown-linux-musl/thinnetbird selftest
 
+      - name: Build without the optional parts
+        run: ./scripts/build-matrix.sh --features "" ${{ matrix.target }}
+
+      - name: Smoke test without the optional parts
+        if: matrix.target == 'x86_64-unknown-linux-musl'
+        run: ./dist/x86_64-unknown-linux-musl/thinnetbird-custom selftest
+
       - name: Upload binary
         uses: actions/upload-artifact@v4
         with:
           name: thinnetbird-${{ matrix.target }}
           path: dist/${{ matrix.target }}/thinnetbird
           retention-days: 1
+
+  features:
+    name: optional parts
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install toolchain
+        run: |
+          rustup toolchain install nightly --profile minimal --component rust-src
+          rustup +nightly target add x86_64-unknown-linux-musl
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq protobuf-compiler
+          mkdir -p /opt/zig
+          curl -sL https://ziglang.org/download/0.16.0/zig-x86_64-linux-0.16.0.tar.xz \
+            | tar xJ -C /opt/zig --strip-components=1
+          echo "/opt/zig" >> "$GITHUB_PATH"
+
+      - name: Check and test the features
+        run: ./scripts/check-features.sh
 
   release:
     name: nightly release

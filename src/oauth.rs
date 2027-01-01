@@ -4,7 +4,7 @@
 //! a URL and enters a code, and the client receives a JWT that it sends
 //! to the management server instead of a setup key.
 
-use std::io::{Read, Write};
+use std::io::Write;
 use std::time::Duration;
 
 const HTTP_TIMEOUT: Duration = Duration::from_secs(15);
@@ -39,70 +39,6 @@ struct HttpResponse {
     body: String,
 }
 
-/// Splits an HTTPS URL into host, port, path and Host header.
-fn parse_https_url(url: &str) -> Result<(String, u16, String, String), String> {
-    let rest = url
-        .strip_prefix("https://")
-        .ok_or_else(|| format!("oauth: URL is not https: {}", url))?;
-    let end = rest
-        .find(|c| c == '/' || c == '?' || c == '#')
-        .unwrap_or(rest.len());
-    let authority = &rest[..end];
-    let suffix = &rest[end..];
-    let (host, port) = if let Some(after) = authority.strip_prefix('[') {
-        let close = after
-            .find(']')
-            .ok_or_else(|| format!("oauth: malformed IPv6 URL {}", url))?;
-        let host = &after[..close];
-        let tail = &after[close + 1..];
-        let port = if tail.is_empty() {
-            443
-        } else if let Some(p) = tail.strip_prefix(':') {
-            p.parse::<u16>()
-                .map_err(|_| format!("oauth: bad port in {}", url))?
-        } else {
-            return Err(format!("oauth: malformed IPv6 URL {}", url));
-        };
-        (host.to_string(), port)
-    } else if let Some((h, p)) = authority.rsplit_once(':') {
-        if h.contains(':') {
-            return Err(format!("oauth: malformed IPv6 URL {}", url));
-        }
-        let port = p
-            .parse::<u16>()
-            .map_err(|_| format!("oauth: bad port in {}", url))?;
-        (h.to_string(), port)
-    } else {
-        (authority.to_string(), 443)
-    };
-    if host.is_empty() {
-        return Err(format!("oauth: the URL {} has no host", url));
-    }
-    let path = if suffix.is_empty() || suffix.starts_with('#') {
-        "/".to_string()
-    } else if suffix.starts_with('/') {
-        let path = suffix.split('#').next().unwrap_or(suffix);
-        path.to_string()
-    } else if suffix.starts_with('?') {
-        let path = suffix.split('#').next().unwrap_or(suffix);
-        format!("/{}", path)
-    } else {
-        "/".to_string()
-    };
-    let host_header = if host.contains(':') {
-        if port == 443 {
-            format!("[{}]", host)
-        } else {
-            format!("[{}]:{}", host, port)
-        }
-    } else if port == 443 {
-        host.clone()
-    } else {
-        format!("{}:{}", host, port)
-    };
-    Ok((host, port, path, host_header))
-}
-
 fn decode_chunked(mut body: &[u8]) -> Result<Vec<u8>, String> {
     let mut out = Vec::new();
     loop {
@@ -118,7 +54,7 @@ fn decode_chunked(mut body: &[u8]) -> Result<Vec<u8>, String> {
         if size == 0 {
             break;
         }
-        if body.len() < size + 2 || &body[size..size + 2] != b"\r\n" {
+        if body.get(size..size.saturating_add(2)) != Some(b"\r\n".as_slice()) {
             return Err("oauth: truncated chunked response".into());
         }
         out.extend_from_slice(&body[..size]);
@@ -181,7 +117,7 @@ fn error_detail(resp: &HttpResponse) -> String {
 
 /// POSTs a form-encoded body to an HTTPS URL and reads the response.
 fn http_post(url: &str, body: &str) -> Result<HttpResponse, String> {
-    let (host, port, path, host_header) = parse_https_url(url)?;
+    let (host, port, path, host_header) = crate::tls::parse_https_url(url)?;
     let mut stream = crate::tls::TlsStream::connect(&host, port, "")
         .map_err(|e| format!("tls connect: {}", e))?;
     stream
@@ -195,8 +131,7 @@ fn http_post(url: &str, body: &str) -> Result<HttpResponse, String> {
         path, host_header, body.len(), body
     );
     stream.write_all(req.as_bytes()).map_err(|e| e.to_string())?;
-    let mut buf = Vec::new();
-    stream.read_to_end(&mut buf).map_err(|e| e.to_string())?;
+    let buf = crate::tls::read_answer(stream).map_err(|e| e.to_string())?;
     parse_http_response(&buf)
 }
 
@@ -290,27 +225,31 @@ mod tests {
 
     #[test]
     fn https_url_parses_host_port_and_path() {
-        let (host, port, path, header) = parse_https_url("https://idp.example/oauth/device?x=1").unwrap();
+        let (host, port, path, header) = crate::tls::parse_https_url("https://idp.example/oauth/device?x=1").unwrap();
         assert_eq!(host, "idp.example");
         assert_eq!(port, 443);
         assert_eq!(path, "/oauth/device?x=1");
         assert_eq!(header, "idp.example");
 
-        let (_, port, path, header) = parse_https_url("https://idp.example:8443").unwrap();
+        let (_, port, path, header) = crate::tls::parse_https_url("https://idp.example:8443").unwrap();
         assert_eq!(port, 8443);
         assert_eq!(path, "/");
         assert_eq!(header, "idp.example:8443");
+
+        let (host, port, _, header) = crate::tls::parse_https_url("https://[2001:db8::1]:33073/").unwrap();
+        assert_eq!((host.as_str(), port), ("2001:db8::1", 33073));
+        assert_eq!(header, "[2001:db8::1]:33073");
     }
 
     #[test]
     fn https_url_parses_ipv6() {
-        let (host, port, path, header) = parse_https_url("https://[2001:db8::1]/token").unwrap();
+        let (host, port, path, header) = crate::tls::parse_https_url("https://[2001:db8::1]/token").unwrap();
         assert_eq!(host, "2001:db8::1");
         assert_eq!(port, 443);
         assert_eq!(path, "/token");
         assert_eq!(header, "[2001:db8::1]");
-        assert!(parse_https_url("http://idp.example").is_err());
-        assert!(parse_https_url("https://2001:db8::1").is_err());
+        assert!(crate::tls::parse_https_url("http://idp.example").is_err());
+        assert!(crate::tls::parse_https_url("https://2001:db8::1").is_err());
     }
 
     #[test]
@@ -339,5 +278,6 @@ mod tests {
     fn http_error_helpers_validate_input() {
         assert!(parse_http_response(b"not http").is_err());
         assert!(decode_chunked(b"5\r\nhello").is_err());
+        assert!(decode_chunked(b"ffffffffffffffff\r\nhello").is_err());
     }
 }

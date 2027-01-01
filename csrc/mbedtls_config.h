@@ -3,11 +3,10 @@
  *
  * \brief The configuration of the TLS stack of the client.
  *
- * The client only needs TLS 1.2 and 1.3 as a client, with the
- * verification of the certificates of the servers, which present a
- * certificate with RSA. Everything else is left out, so the library is
- * as small as possible: the algorithms of ECDSA, the curves that are not
- * used and the parts of the protocol that the client does not speak.
+ * The client only needs TLS 1.2 as a client, with the verification of the
+ * certificates of the servers, which have a key of RSA or ECDSA. Everything
+ * else is left out, so the library is as small as possible: the curves that
+ * are not used and the parts of the protocol that the client does not speak.
  */
 #ifndef MBEDTLS_CONFIG_H
 #define MBEDTLS_CONFIG_H
@@ -34,6 +33,8 @@ int tnb_platform_printf(const char *format, ...);
 /* Hashes and digests */
 #define MBEDTLS_MD_C
 #define MBEDTLS_SHA256_C
+/* The public authorities sign with SHA-384 and a key of 384 bits. */
+#define MBEDTLS_SHA384_C
 
 /* Ciphers */
 #define MBEDTLS_AES_C
@@ -55,8 +56,10 @@ int tnb_platform_printf(const char *format, ...);
 #define MBEDTLS_ECP_C
 #define MBEDTLS_ECP_DP_CURVE25519_ENABLED
 #define MBEDTLS_ECP_DP_SECP256R1_ENABLED
+#define MBEDTLS_ECP_DP_SECP384R1_ENABLED
 #define MBEDTLS_ECDSA_C
 #define MBEDTLS_KEY_EXCHANGE_ECDHE_RSA_ENABLED
+#define MBEDTLS_KEY_EXCHANGE_ECDHE_ECDSA_ENABLED
 
 /* X.509 */
 #define MBEDTLS_BASE64_C

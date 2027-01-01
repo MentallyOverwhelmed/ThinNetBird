@@ -126,7 +126,7 @@ fn interop(rust_initiates: bool) -> Key {
     } else {
         None
     };
-    manager.add_peer(wg_key, go.spk.clone(), psk, endpoint);
+    manager.add_peer(wg_key, go.spk.clone(), psk, endpoint, None);
 
     // Tell the Go peer our key and endpoint; it registers the peer and, when
     // it is the initiator, starts the handshake.

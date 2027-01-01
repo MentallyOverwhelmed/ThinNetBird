@@ -5,11 +5,11 @@
 //! interface and establishes peer to peer connections through the signal
 //! server.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use crate::conn::{IceEvent, IceRunner};
@@ -42,7 +42,7 @@ fn reconnect_delay(failures: u32, initial_ms: f64, max_ms: f64) -> Duration {
 
 /// The delay before the next reconnection of the management or signal stream:
 /// 800 ms ×1.7 up to 10 s.
-fn stream_reconnect_delay(failures: u32) -> Duration {
+pub fn stream_reconnect_delay(failures: u32) -> Duration {
     reconnect_delay(failures, 800.0, 10_000.0)
 }
 
@@ -63,6 +63,8 @@ pub struct ControlPlane {
     mgmt: AtomicBool,
     signal: AtomicBool,
     relay: AtomicBool,
+    /// The relay instance this client is connected to, and its address.
+    relay_home: Mutex<Option<(String, Option<std::net::IpAddr>)>>,
 }
 
 impl ControlPlane {
@@ -79,6 +81,19 @@ impl ControlPlane {
     /// Records that the relay is up (or went down).
     pub fn relay_up(&self, up: bool) {
         self.relay.store(up, Ordering::Relaxed);
+    }
+
+    /// Records the relay instance the client is connected to.
+    fn set_relay_home(&self, home: Option<(String, Option<std::net::IpAddr>)>) {
+        if let Ok(mut h) = self.relay_home.lock() {
+            *h = home;
+        }
+    }
+
+    /// The relay instance the client is connected to. The peers are told about
+    /// it: they find us there and nowhere else.
+    fn relay_home(&self) -> Option<(String, Option<std::net::IpAddr>)> {
+        self.relay_home.lock().ok().and_then(|h| h.clone())
     }
 
     /// Whether every control connection is up. The relay counts only when the
@@ -241,9 +256,7 @@ fn wg_stale_secs() -> i64 {
 /// A random `u32`, for the jitter of the backoff and the timeout of a peer.
 fn random_u32() -> u32 {
     let mut b = [0u8; 4];
-    unsafe {
-        libc::getrandom(b.as_mut_ptr() as *mut libc::c_void, b.len(), 0);
-    }
+    crate::random::fill(&mut b);
     u32::from_le_bytes(b)
 }
 
@@ -423,11 +436,15 @@ pub struct Client {
     pub dns_servers: Vec<String>,
     pub relay_urls: Vec<String>,
     /// The token that authenticates this peer with the relay server.
-    pub relay_token: Vec<u8>,
+    pub relay_token: RelayToken,
     /// The handle of the relay server, when it is connected.
     pub relay: Option<crate::relay::Handle>,
     /// The events that come from the relay server.
     pub relay_events: Option<Receiver<RelayEvent>>,
+    /// The connections with the relay servers of other peers, by URL.
+    foreign_relays: HashMap<String, ForeignRelay>,
+    /// The peers that are reached through the relay server of their own.
+    peer_relays: HashMap<String, String>,
     /// The local proxy of the peers that go through the relay.
     pub relay_proxies: HashMap<String, crate::relay::Proxy>,
     pub stun_servers: Vec<String>,
@@ -459,13 +476,14 @@ pub struct Client {
     last_wg_scan: Instant,
     /// Our public address and mapped port, discovered with STUN.
     public_addr: Option<SocketAddr>,
-    /// The session id of the handshake. The recent versions of NetBird only
-    /// start the ICE negotiation when the offer carries one.
-    session_id: Vec<u8>,
+    /// Our session id for every peer. The recent versions of NetBird only
+    /// start the ICE negotiation when the offer carries one, and they start it
+    /// again when it changes.
+    session_ids: HashMap<String, Vec<u8>>,
     /// Events coming from the ICE socket reader thread.
     ice_events: Receiver<IceEvent>,
     /// Pending STUN transaction used to discover the reflexive address.
-    pending_stun: Option<([u8; 12], SocketAddr)>,
+    pending_stun: Option<StunRequest>,
     /// Fingerprint of the candidate list already queued for every peer, so the
     /// trickle does not become a flood.
     sent_candidates: HashMap<String, u64>,
@@ -867,7 +885,13 @@ fn firewall_rules(
     }
     // Block access to the local networks from the tunnel.
     if opts.block_lan_access {
-        for net in &["10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16"] {
+        for net in &[
+            "10.0.0.0/8",
+            "172.16.0.0/12",
+            "192.168.0.0/16",
+            "fc00::/7",
+            "fe80::/10",
+        ] {
             forward.push(crate::firewall::FirewallRule {
                 destination: net.to_string(),
                 ..rule("in", "any", String::new(), "drop")
@@ -923,8 +947,7 @@ pub struct Options {
     pub preshared_key: Option<[u8; 32]>,
     /// `--enable-rosenpass`: derive the rendezvous key of every peer from
     /// the pair of WireGuard public keys (`presharedKey` of the official
-    /// client). The post-quantum exchange of Rosenpass itself is not
-    /// implemented; only the seed it leaves in WireGuard is.
+    /// client) and replace it with the ones of the post-quantum exchange.
     pub enable_rosenpass: bool,
     /// `--rosenpass-permissive`: a peer without Rosenpass keeps the account
     /// key instead of the seed.
@@ -1043,6 +1066,27 @@ fn peer_key_bytes(key: &str) -> Option<[u8; 32]> {
     Some(out)
 }
 
+/// The type of a UDP name server in the network map; 0 is an invalid one.
+const UDP_NAME_SERVER: i64 = 1;
+
+/// The error of a kernel without WireGuard in a build that needs it.
+pub const NO_KERNEL_WIREGUARD: &str =
+    "the kernel has no usable WireGuard and this build has no userspace-wg";
+
+/// Says why the WireGuard of the kernel is not used. It is an error in a build
+/// without the tunnel in userspace.
+fn fall_back_to_userspace(reason: &str) -> Result<(), String> {
+    if !cfg!(feature = "userspace-wg") {
+        eprintln!("  the kernel module is not usable ({})", reason);
+        return Err(NO_KERNEL_WIREGUARD.to_string());
+    }
+    eprintln!(
+        "WARNING: the kernel module is not usable ({}): the tunnel runs in userspace, which is slower",
+        reason
+    );
+    Ok(())
+}
+
 /// Reads the DNS of the network map.
 ///
 /// Returns the flat list of the addresses (for the state file and the
@@ -1072,7 +1116,7 @@ fn parse_dns(
         let mut servers: Vec<std::net::SocketAddr> = Vec::new();
         for ns in &g.name_servers {
             // Only the UDP servers are used, as the official client does.
-            if ns.ns_type != 0 {
+            if ns.ns_type != UDP_NAME_SERVER {
                 continue;
             }
             let ip: std::net::IpAddr = match ns.ip.parse() {
@@ -1279,7 +1323,7 @@ pub fn up(
 ) -> Result<(Client, Vec<crate::thread::Joined>), String> {
     let iface = opts.interface.as_str();
     let mut opts = opts.clone();
-    let mut mgmt = MgmtClient::connect(host, 443, key)?;
+    let mut mgmt = MgmtClient::connect(host, key)?;
     // The capabilities of the peer are announced in the login, the way the
     // official client does: `SourcePrefixes` always, `IPv6Overlay` only when
     // the overlay IPv6 is not disabled (`--disable-ipv6`).
@@ -1300,7 +1344,7 @@ pub fn up(
     } else {
         String::new()
     };
-    let login = mgmt.login(setup_key, &jwt, meta)?;
+    let login = mgmt.login(setup_key, &jwt, meta.clone())?;
     let peer_config = login.peer_config.clone().unwrap_or_default();
     let netbird_config = login.netbird_config.clone().unwrap_or_default();
 
@@ -1332,20 +1376,10 @@ pub fn up(
         .collect();
     let relay_cfg = netbird_config.relay.clone().unwrap_or_default();
     let relay_urls: Vec<String> = relay_cfg.urls.clone();
-    // The token authenticates the peer with the relay server: the payload
-    // is the expiration timestamp and the signature the management server
-    // computed with the secret both share.
-    let relay_token: Vec<u8> = if relay_cfg.token_signature.is_empty() {
-        Vec::new()
-    } else {
-        let sig = crate::mgmt::base64_decode(&relay_cfg.token_signature).unwrap_or_default();
-        let mut algo = vec![1u8]; // HMAC-SHA256
-        algo.extend_from_slice(&sig);
-        algo.extend_from_slice(relay_cfg.token_payload.as_bytes());
-        algo
-    };
+    let relay_token = RelayToken::default();
+    relay_token.update(&relay_cfg);
 
-    let (sync, sync_stream) = mgmt.sync_stream()?;
+    let (sync, sync_stream) = mgmt.sync_stream(&meta)?;
     let nm = sync.network_map.clone().unwrap_or_default();
 
     // The stream of the management server stays open: it sends the
@@ -1370,79 +1404,11 @@ pub fn up(
     control.mgmt_up(true);
     // The cancellation flag of the readers of this session.
     let stop = crate::thread::Stop::new();
+    let stop_on_error = crate::thread::TripOnDrop::new(stop.clone());
     let (sync_tx, sync_rx) = std::sync::mpsc::channel::<pb::SyncResponse>();
     let mgmt_host = host.to_string();
     let mgmt_control = control.clone();
     let mgmt_stop = stop.clone();
-    let mgmt_joined = crate::thread::spawn_named_tracked("tnb-mgmt", move || {
-        let mut mgmt = Some(mgmt);
-        let mut stream = Some(sync_stream);
-        let mut failures: u32 = 0;
-        loop {
-            let resp = match (mgmt.as_mut(), stream) {
-                (Some(m), Some(id)) => match m.sync_next(id) {
-                    Ok(Some(resp)) => {
-                        failures = 0;
-                        resp
-                    }
-                    Ok(None) => {
-                        eprintln!("the stream of the management server was closed by the server");
-                        mgmt_control.mgmt_up(false);
-                        mgmt = None;
-                        stream = None;
-                        continue;
-                    }
-                    Err(e) => {
-                        eprintln!("the stream of the management server ended: {}", e);
-                        mgmt_control.mgmt_up(false);
-                        mgmt = None;
-                        stream = None;
-                        continue;
-                    }
-                },
-                _ => {
-                    let wait = stream_reconnect_delay(failures);
-                    failures = failures.saturating_add(1);
-                    eprintln!(
-                        "reconnecting the management stream in {} ms",
-                        wait.as_millis()
-                    );
-                    mgmt_stop.sleep(wait);
-                    if mgmt_stop.tripped() {
-                        return;
-                    }
-                    match MgmtClient::connect(&mgmt_host, 443, thread_key.clone()).and_then(|mut m| {
-                        let (first, id) = m.sync_stream()?;
-                        Ok((m, first, id))
-                    }) {
-                        Ok((m, first, id)) => {
-                            eprintln!("the management stream is back");
-                            failures = 0;
-                            mgmt_control.mgmt_up(true);
-                            mgmt = Some(m);
-                            stream = Some(id);
-                            first
-                        }
-                        Err(e) => {
-                            eprintln!("  the management stream could not be reopened: {}", e);
-                            continue;
-                        }
-                    }
-                }
-            };
-            if crate::debug::on("SYNC") {
-                let n = resp
-                    .network_map
-                    .as_ref()
-                    .map(|m| m.remote_peers.len())
-                    .unwrap_or(0);
-                eprintln!("the map of the network was updated: {} peers", n);
-            }
-            if sync_tx.send(resp).is_err() {
-                break;
-            }
-        }
-    });
 
     let peers: Vec<PeerInfo> = nm
         .remote_peers
@@ -1531,18 +1497,22 @@ pub fn up(
                     Some(l)
                 }
                 Err(e) => {
-                    eprintln!("  the kernel module is not usable ({}), the tunnel goes to userspace", e);
+                    if let Err(ed) = netlink::delete_interface(iface) {
+                        eprintln!("  delete_interface({}) after layout failure: {}", iface, ed);
+                    }
+                    fall_back_to_userspace(&e.to_string())?;
                     None
                 }
             },
             Err(e) => {
-                eprintln!("  the kernel module is not usable ({}), the tunnel goes to userspace", e);
+                fall_back_to_userspace(&e.to_string())?;
                 None
             }
         }
     };
     // In userspace the interface is a TUN device of this program: it has
     // to exist before the address and the routes are set.
+    #[cfg(feature = "userspace-wg")]
     let tun = if layout.is_none() {
         eprintln!("wireguard: the tunnel runs in userspace");
         #[cfg(target_os = "android")]
@@ -1742,6 +1712,9 @@ pub fn up(
             iface: iface.to_string(),
             port: wg_port,
         },
+        #[cfg(not(feature = "userspace-wg"))]
+        None => return Err(NO_KERNEL_WIREGUARD.to_string()),
+        #[cfg(feature = "userspace-wg")]
         None => {
             let tun = tun.ok_or("the TUN device of the tunnel is not open")?;
             let mut device = crate::wg::device::Device::new(priv_key);
@@ -1851,6 +1824,89 @@ pub fn up(
         resolver.set_observer(domain_tx);
     }
 
+    // The management reader starts only after all fallible setup, so a failed
+    // start does not leave a reader behind.
+    let mgmt_joined = crate::thread::spawn_named_tracked("tnb-mgmt", move || {
+        let mut mgmt = Some(mgmt);
+        let mut stream = Some(sync_stream);
+        let mut failures: u32 = 0;
+        loop {
+            if mgmt_stop.tripped() {
+                return;
+            }
+            let resp = match (mgmt.as_mut(), stream) {
+                (Some(m), Some(id)) => match m.sync_next(id, &mgmt_stop) {
+                    Ok(Some(resp)) => {
+                        failures = 0;
+                        resp
+                    }
+                    Ok(None) => {
+                        if mgmt_stop.tripped() {
+                            return;
+                        }
+                        eprintln!("the stream of the management server was closed by the server");
+                        mgmt_control.mgmt_up(false);
+                        mgmt = None;
+                        stream = None;
+                        continue;
+                    }
+                    Err(e) => {
+                        if mgmt_stop.tripped() {
+                            return;
+                        }
+                        eprintln!("the stream of the management server ended: {}", e);
+                        mgmt_control.mgmt_up(false);
+                        mgmt = None;
+                        stream = None;
+                        continue;
+                    }
+                },
+                _ => {
+                    let wait = stream_reconnect_delay(failures);
+                    failures = failures.saturating_add(1);
+                    eprintln!(
+                        "reconnecting the management stream in {} ms",
+                        wait.as_millis()
+                    );
+                    mgmt_stop.sleep(wait);
+                    if mgmt_stop.tripped() {
+                        return;
+                    }
+                    match MgmtClient::connect(&mgmt_host, thread_key.clone()).and_then(|mut m| {
+                        let (first, id) = m.sync_stream(&meta)?;
+                        Ok((m, first, id))
+                    }) {
+                        Ok((m, first, id)) => {
+                            eprintln!("the management stream is back");
+                            failures = 0;
+                            mgmt_control.mgmt_up(true);
+                            mgmt = Some(m);
+                            stream = Some(id);
+                            first
+                        }
+                        Err(e) => {
+                            eprintln!("  the management stream could not be reopened: {}", e);
+                            continue;
+                        }
+                    }
+                }
+            };
+            if crate::debug::on("SYNC") {
+                let n = resp
+                    .network_map
+                    .as_ref()
+                    .map(|m| m.remote_peers.len())
+                    .unwrap_or(0);
+                eprintln!("the map of the network was updated: {} peers", n);
+            }
+            if sync_tx.send(resp).is_err() {
+                break;
+            }
+        }
+    });
+
+    // From here on the client itself trips the flag when it goes away.
+    stop_on_error.disarm();
     let mut client = Client {
         mgmt_key,
         sync_events: sync_rx,
@@ -1873,6 +1929,8 @@ pub fn up(
         relay_token,
         relay,
         relay_events,
+        foreign_relays: HashMap::new(),
+        peer_relays: HashMap::new(),
         relay_proxies: HashMap::new(),
         stun_servers,
         signal_host: signal_host.clone(),
@@ -1901,7 +1959,7 @@ pub fn up(
         route_domains,
         dynamic_routed: HashMap::new(),
         dynamic_owner: HashMap::new(),
-        session_id: random_session_id(),
+        session_ids: HashMap::new(),
         public_addr: None,
         ice_events: events,
         pending_stun: None,
@@ -1944,6 +2002,47 @@ pub fn up(
     Ok((client, vec![mgmt_joined]))
 }
 
+/// An address the way the signal messages carry it.
+fn ip_bytes(ip: Option<std::net::IpAddr>) -> Option<Vec<u8>> {
+    ip.map(|ip| match ip {
+        std::net::IpAddr::V4(v4) => v4.octets().to_vec(),
+        std::net::IpAddr::V6(v6) => v6.octets().to_vec(),
+    })
+}
+
+/// The token that authenticates the peer with the relay server.
+///
+/// The management server sends a new one before the old one expires, so the
+/// client and the reader thread of the relay share it: a connection that is
+/// reopened uses the last one that came.
+#[derive(Clone, Default)]
+pub struct RelayToken(Arc<Mutex<Vec<u8>>>);
+
+impl RelayToken {
+    /// Takes the token of a configuration of the management server. One
+    /// without a token leaves the current one in place.
+    ///
+    /// The payload is the expiration timestamp and the signature the
+    /// management server computed with the secret both servers share.
+    fn update(&self, cfg: &pb::RelayConfig) {
+        let sig = match crate::mgmt::base64_decode(&cfg.token_signature) {
+            Some(sig) if !sig.is_empty() => sig,
+            _ => return,
+        };
+        let mut token = vec![1u8]; // HMAC-SHA256
+        token.extend_from_slice(&sig);
+        token.extend_from_slice(cfg.token_payload.as_bytes());
+        if let Ok(mut current) = self.0.lock() {
+            *current = token;
+        }
+    }
+
+    /// The token to authenticate with, empty when the network has none.
+    fn current(&self) -> Vec<u8> {
+        self.0.lock().map(|t| t.clone()).unwrap_or_default()
+    }
+}
+
 /// Opens the connection with the relay server.
 ///
 /// The connection is owned by the reader thread: the client sends the
@@ -1951,31 +2050,147 @@ pub fn up(
 /// two threads at the same time.
 fn connect_relay_to(
     urls: &[String],
-    token: &[u8],
+    token: &RelayToken,
     key: &crate::nacl::PeerKey,
     control: Arc<ControlPlane>,
     stop: Arc<crate::thread::Stop>,
 ) -> Result<(crate::relay::Handle, Receiver<RelayEvent>), String> {
-    let url = match urls.first() {
-        Some(u) => u.clone(),
-        None => return Err("the network has no relay server".into()),
-    };
-    if token.is_empty() {
+    if urls.is_empty() {
+        return Err("the network has no relay server".into());
+    }
+    if token.current().is_empty() {
         return Err("the network has no relay token".into());
     }
     // The address of the relay can be overridden, to test the client
     // against a local server.
-    let url = match std::env::var("NB_RELAY_URL") {
-        Ok(u) if !u.is_empty() => u,
-        _ => url,
+    let urls = match std::env::var("NB_RELAY_URL") {
+        Ok(u) if !u.is_empty() => vec![u],
+        _ => urls.to_vec(),
     };
-    let relay = crate::relay::Relay::connect(&url, key, token)?;
-    eprintln!("  relay connected: {} ({})", url, relay.instance_url);
+    // A relay that does not answer is not an error of the start: the reader
+    // thread keeps trying, as the relay manager of the official client does.
+    let relay = match connect_first_relay(&urls, key, &token.current()) {
+        Ok(relay) => Some(relay),
+        Err(e) => {
+            eprintln!("  relay: {}", e);
+            None
+        }
+    };
     let (tx, rx) = mpsc::channel::<Vec<u8>>();
+    let pool = crate::relay::BufferPool::default();
     // The reader thread owns the connection and writes the messages that
     // the client sends through the channel.
-    let events = spawn_relay_reader(url.clone(), key.clone(), token.to_vec(), control, stop, relay, rx);
-    Ok((crate::relay::Handle { tx, address: url }, events))
+    let events = spawn_relay_reader(
+        urls,
+        key.clone(),
+        token.clone(),
+        control,
+        stop,
+        relay,
+        rx,
+        pool.clone(),
+    );
+    Ok((crate::relay::Handle::new(tx, pool), events))
+}
+
+/// The relay servers that are tried at the same time (`maxConcurrentServers`).
+const MAX_RELAY_DIALS: usize = 7;
+
+/// Connects to the relay server that answers first (`ServerPicker.Pick`).
+fn connect_first_relay(
+    urls: &[String],
+    key: &crate::nacl::PeerKey,
+    token: &[u8],
+) -> Result<crate::relay::Relay, String> {
+    let (key, token) = (key.clone(), token.to_vec());
+    first_relay(urls, move |url| crate::relay::Relay::connect(url, &key, &token))
+}
+
+/// The first relay server that `dial` reaches.
+fn first_relay<F>(urls: &[String], dial: F) -> Result<crate::relay::Relay, String>
+where
+    F: Fn(&str) -> Result<crate::relay::Relay, String> + Clone + Send + 'static,
+{
+    let (tx, rx) = mpsc::channel();
+    for url in urls.iter().take(MAX_RELAY_DIALS) {
+        let (url, dial, tx) = (url.clone(), dial.clone(), tx.clone());
+        crate::thread::spawn_named("tnb-relay-dial", move || {
+            // A connection that nobody waits for any more is closed here.
+            let _ = tx.send(dial(&url));
+        });
+    }
+    drop(tx);
+    let mut errors = Vec::new();
+    for opened in rx {
+        match opened {
+            Ok(relay) => {
+                eprintln!("  relay connected: {} ({})", relay.address, relay.instance_url);
+                if let Ok((host, _)) = crate::relay::split_relay_url(&relay.address) {
+                    crate::servers::remember(&host, relay.server_ip());
+                }
+                return Ok(relay);
+            }
+            Err(e) => errors.push(e),
+        }
+    }
+    Err(errors.join("; "))
+}
+
+/// The relay servers of other peers that may be connected at the same time.
+/// The peers choose their addresses, so the number has a limit.
+const MAX_FOREIGN_RELAYS: usize = 8;
+/// How long a connection with the relay server of other peers stays open
+/// without one of them.
+const FOREIGN_RELAY_IDLE: Duration = Duration::from_secs(60);
+
+/// A connection with the relay server of other peers.
+///
+/// Two peers on different servers meet on one of them. This connection is not
+/// reopened by itself: the next offer of a peer does it. Its thread ends when
+/// this value is dropped.
+struct ForeignRelay {
+    /// The messages for the server. They wait here until it is connected.
+    tx: crate::relay::Handle,
+    events: Receiver<RelayEvent>,
+    /// The peers that are online there.
+    online: HashSet<String>,
+    /// When a peer needed it last.
+    used: Instant,
+}
+
+impl ForeignRelay {
+    fn open<F>(dial: F) -> ForeignRelay
+    where
+        F: FnOnce() -> Result<crate::relay::Relay, String> + Send + 'static,
+    {
+        let (tx, outgoing) = mpsc::channel();
+        let (events_tx, events) = mpsc::channel();
+        let pool = crate::relay::BufferPool::default();
+        let thread_pool = pool.clone();
+        crate::thread::spawn_named("tnb-relay-peer", move || {
+            match dial() {
+                Ok(mut relay) => {
+                    eprintln!("  relay of a peer connected: {}", relay.address);
+                    serve_relay(&mut relay, &outgoing, &events_tx, &thread_pool);
+                }
+                Err(e) => eprintln!("  relay of a peer: {}", e),
+            }
+        });
+        ForeignRelay {
+            tx: crate::relay::Handle::new(tx, pool),
+            events,
+            online: HashSet::new(),
+            used: Instant::now(),
+        }
+    }
+}
+
+/// Where a peer is reached: on its own relay server, or on ours (`None`).
+///
+/// The peer with the greater key decides, and the other one comes to its
+/// server (`preferredRelayServer`).
+fn relay_of_peer(home: &str, theirs: &str, peer_decides: bool) -> Option<String> {
+    (peer_decides && !theirs.is_empty() && theirs != home).then(|| theirs.to_string())
 }
 
 /// Decodes the list of peer ids of a message of the relay server.
@@ -2001,7 +2216,7 @@ pub enum RelayEvent {
         /// The id of the peer that sent it.
         id: [u8; crate::relay::PEER_ID_SIZE],
         /// The payload of the datagram.
-        data: Vec<u8>,
+        data: crate::relay::PooledBuf,
     },
     /// The peers that are online in the relay server.
     PeersOnline(Vec<[u8; crate::relay::PEER_ID_SIZE]>),
@@ -2025,109 +2240,146 @@ pub enum RelayEvent {
 ///
 /// When the connection drops the thread reopens it in place, with the backoff
 /// of the official streams, and tells the client with `Reconnected` so it
-/// subscribes to the peers again. The thread ends when the client is gone
+/// subscribes to the peers again. Without a connection to start with
+/// (`relay` is `None`) the thread begins with that same step, so a relay that
+/// comes up after the client is found. The thread ends when the client is gone
 /// (the channel of the outgoing messages is dropped), so a session that is
 /// rebuilt does not leave it behind.
 pub fn spawn_relay_reader(
-    url: String,
+    urls: Vec<String>,
     key: crate::nacl::PeerKey,
-    token: Vec<u8>,
+    token: RelayToken,
     control: Arc<ControlPlane>,
     stop: Arc<crate::thread::Stop>,
-    relay: crate::relay::Relay,
+    relay: Option<crate::relay::Relay>,
     outgoing: Receiver<Vec<u8>>,
+    pool: crate::relay::BufferPool,
 ) -> Receiver<RelayEvent> {
     let (tx, rx) = mpsc::channel();
     crate::thread::spawn_named("tnb-relay", move || {
-        let mut relay = relay;
         let mut failures: u32 = 0;
-        // Whether the relay was already up once: a relay that comes back after
-        // dropping is the one that tells the client to subscribe again.
-        let mut first = true;
-        'connected: loop {
-            control.relay_up(true);
-            if !first {
-                if tx.send(RelayEvent::Reconnected).is_err() {
-                    return;
-                }
-            }
-            first = false;
-
-            // Serve the connection until it fails or the client goes down.
-            let lost = loop {
-                // The messages that the client sends go first, so the peers do
-                // not wait for the server to say something.
-                loop {
-                    match outgoing.try_recv() {
-                        Ok(msg) => {
-                            if let Err(e) = relay.send(&msg) {
-                                eprintln!("  relay write: {}", e);
-                                break;
-                            }
-                        }
-                        Err(std::sync::mpsc::TryRecvError::Empty) => break,
-                        // The client is gone: the thread ends with it.
-                        Err(std::sync::mpsc::TryRecvError::Disconnected) => return,
+        // The client subscribes to the peers itself when the relay is up from
+        // the start; every connection opened here has to announce itself.
+        let mut announce = relay.is_none();
+        let mut current = relay;
+        loop {
+            let mut relay = match current.take() {
+                Some(relay) => relay,
+                None => {
+                    // Reopen with the backoff of the official streams: the
+                    // connection is a control connection of the client.
+                    let wait = stream_reconnect_delay(failures);
+                    failures = failures.saturating_add(1);
+                    eprintln!("reconnecting the relay in {} ms", wait.as_millis());
+                    stop.sleep(wait);
+                    if stop.tripped() {
+                        return;
                     }
-                }
-                match relay.read_message() {
-                    Ok(Some(m)) => match m.kind {
-                        crate::relay::msg::TRANSPORT => {
-                            if m.payload.len() >= crate::relay::PEER_ID_SIZE {
-                                let mut id = [0u8; crate::relay::PEER_ID_SIZE];
-                                id.copy_from_slice(&m.payload[..crate::relay::PEER_ID_SIZE]);
-                                let data = m.payload[crate::relay::PEER_ID_SIZE..].to_vec();
-                                let _ = tx.send(RelayEvent::Datagram { id, data });
-                            }
+                    let opened = connect_first_relay(&urls, &key, &token.current());
+                    // What the client queued meanwhile is of no use to the new
+                    // connection, and would pile up while the relay is away.
+                    if !discard_queued(&outgoing) {
+                        return;
+                    }
+                    match opened {
+                        Ok(relay) => {
+                            failures = 0;
+                            relay
                         }
-                        crate::relay::msg::PEERS_ONLINE
-                        | crate::relay::msg::PEERS_WENT_OFFLINE => {
-                            let ids = peer_ids_of(&m.payload);
-                            let event = if m.kind == crate::relay::msg::PEERS_ONLINE {
-                                RelayEvent::PeersOnline(ids)
-                            } else {
-                                RelayEvent::PeersWentOffline(ids)
-                            };
-                            let _ = tx.send(event);
+                        Err(e) => {
+                            eprintln!("  the relay could not be reopened: {}", e);
+                            continue;
                         }
-                        _ => {}
-                    },
-                    Ok(None) => continue,
-                    Err(e) => {
-                        eprintln!("  relay: {}", e);
-                        break;
                     }
                 }
             };
-            let _ = lost;
+            control.set_relay_home(Some((relay.instance_url.clone(), relay.server_ip())));
+            control.relay_up(true);
+            if announce && tx.send(RelayEvent::Reconnected).is_err() {
+                return;
+            }
+            announce = true;
+
+            if !serve_relay(&mut relay, &outgoing, &tx, &pool) {
+                return;
+            }
+            control.set_relay_home(None);
             control.relay_up(false);
             if tx.send(RelayEvent::Disconnected).is_err() {
                 return;
             }
-
-            // Reopen with the backoff of the official streams: the connection
-            // is a control connection of the client.
-            loop {
-                let wait = stream_reconnect_delay(failures);
-                failures = failures.saturating_add(1);
-                eprintln!("reconnecting the relay in {} ms", wait.as_millis());
-                stop.sleep(wait);
-                if stop.tripped() {
-                    return;
-                }
-                match crate::relay::Relay::connect(&url, &key, &token) {
-                    Ok(r) => {
-                        relay = r;
-                        failures = 0;
-                        eprintln!("  relay connected: {} ({})", url, relay.instance_url);
-                        continue 'connected;
-                    }
-                    Err(e) => eprintln!("  the relay could not be reopened: {}", e),
-                }
-            }
         }
     });
     rx
+}
+
+/// Serves a connection with a relay server until it fails.
+///
+/// Returns `false` when the client is gone.
+fn serve_relay(
+    relay: &mut crate::relay::Relay,
+    outgoing: &Receiver<Vec<u8>>,
+    tx: &mpsc::Sender<RelayEvent>,
+    pool: &crate::relay::BufferPool,
+) -> bool {
+    loop {
+        // The messages that the client sends go first, so the peers do
+        // not wait for the server to say something.
+        loop {
+            match outgoing.try_recv() {
+                Ok(msg) => {
+                    let result = relay.send(&msg);
+                    pool.put(msg);
+                    if let Err(e) = result {
+                        eprintln!("  relay write: {}", e);
+                        break;
+                    }
+                }
+                Err(mpsc::TryRecvError::Empty) => break,
+                // The client is gone: the thread ends with it.
+                Err(mpsc::TryRecvError::Disconnected) => return false,
+            }
+        }
+        match relay.read_message_view() {
+            Ok(Some((kind, payload))) => match kind {
+                crate::relay::msg::TRANSPORT => {
+                    if payload.len() >= crate::relay::PEER_ID_SIZE {
+                        let mut id = [0u8; crate::relay::PEER_ID_SIZE];
+                        id.copy_from_slice(&payload[..crate::relay::PEER_ID_SIZE]);
+                        let mut data = pool.take();
+                        data.extend_from_slice(&payload[crate::relay::PEER_ID_SIZE..]);
+                        let data = crate::relay::PooledBuf::new(data, pool.clone());
+                        let _ = tx.send(RelayEvent::Datagram { id, data });
+                    }
+                }
+                crate::relay::msg::PEERS_ONLINE => {
+                    let _ = tx.send(RelayEvent::PeersOnline(peer_ids_of(payload)));
+                }
+                crate::relay::msg::PEERS_WENT_OFFLINE => {
+                    let _ = tx.send(RelayEvent::PeersWentOffline(peer_ids_of(payload)));
+                }
+                _ => {}
+            },
+            Ok(None) => continue,
+            Err(e) => {
+                eprintln!("  relay: {}", e);
+                return true;
+            }
+        }
+    }
+}
+
+/// Empties the channel of the outgoing messages of the relay.
+///
+/// Returns `false` when the client is gone and nobody sends any more.
+fn discard_queued(outgoing: &Receiver<Vec<u8>>) -> bool {
+    loop {
+        match outgoing.try_recv() {
+            Ok(_) => {}
+            Err(mpsc::TryRecvError::Empty) => return true,
+            Err(mpsc::TryRecvError::Disconnected) => return false,
+        }
+    }
 }
 
 /// Events coming from the signal reader thread.
@@ -2248,6 +2500,7 @@ pub fn spawn_signal_reader(
                     }
                 }
             }
+            crate::signal::renew_senders();
             let wait = stream_reconnect_delay(failures);
             failures = failures.saturating_add(1);
             control.signal_up(false);
@@ -2267,7 +2520,6 @@ pub fn spawn_signal_reader(
 pub fn run(
     client: &mut Client,
     events: Receiver<SignalEvent>,
-    relay_events: Receiver<RelayEvent>,
     netmon_events: Option<Receiver<crate::netmon::Change>>,
     duration: Option<Duration>,
     mut on_change: Option<Box<dyn FnMut(&Client)>>,
@@ -2298,6 +2550,9 @@ pub fn run(
                     // The addresses of the peers may have changed while the
                     // stream was down: every guard tries again from scratch.
                     eprintln!("signal reconnected: the peers are offered again");
+                    // So may our own public address.
+                    client.public_addr = None;
+                    client.pending_stun = None;
                     client.reset_guards();
                 }
             }
@@ -2354,8 +2609,8 @@ pub fn run(
                         if let Some(msg) = crate::stun::StunMessage::parse(&data) {
                             match msg.msg_type {
                                 crate::stun::BINDING_SUCCESS => {
-                                    if let Some((tx_id, _)) = &client.pending_stun {
-                                        if *tx_id == msg.tx_id {
+                                    if let Some(request) = &client.pending_stun {
+                                        if request.tx_id == msg.tx_id {
                                             if let Some(addr) = msg.xor_mapped_address {
                                                 if crate::debug::on("ICE") {
                                                     eprintln!(
@@ -2377,7 +2632,7 @@ pub fn run(
                                     // The answer to one of our checks: the
                                     // candidate we checked works, so the peer
                                     // is reachable at that address.
-                                    if let Some((peer, addr)) = client.ice.on_stun_response(&msg)
+                                    if let Some((peer, addr)) = client.ice.on_stun_response(&msg, &data)
                                     {
                                         if crate::debug::on("ICE") {
                                             eprintln!(
@@ -2388,7 +2643,9 @@ pub fn run(
                                         client.mark_connected(&peer, addr, true);
                                     }
                                 }
-                                crate::stun::BINDING_REQUEST => {
+                                crate::stun::BINDING_REQUEST
+                                    if client.ice.is_authentic_check(&msg, &data) =>
+                                {
                                     // The peer is checking us: answer it and
                                     // learn its endpoint from the source
                                     // address (peer reflexive candidate).
@@ -2500,7 +2757,7 @@ pub fn run(
         }
 
         // The traffic of the peers that go through the relay.
-        while let Ok(ev) = relay_events.try_recv() {
+        while let Some((from, ev)) = client.next_relay_event() {
             match ev {
                 RelayEvent::Datagram { id, data } => {
                     if let Some(peer) = client.peer_of_id(&id) {
@@ -2549,6 +2806,9 @@ pub fn run(
                     for id in ids {
                         if let Some(peer) = client.peer_of_id(&id) {
                             eprintln!("  relay: {} is online", peer);
+                            if !client.peer_seen_on_relay(&peer, from.as_deref(), true) {
+                                continue;
+                            }
                             // The relay is the fallback of the peer-to-peer
                             // path: a peer with an active ICE path keeps it and
                             // the relay is only remembered (`onRelayConnection
@@ -2568,7 +2828,9 @@ pub fn run(
                     for id in ids {
                         if let Some(peer) = client.peer_of_id(&id) {
                             eprintln!("  relay: {} went offline", peer);
-                            client.leave_relay(&peer);
+                            if client.peer_seen_on_relay(&peer, from.as_deref(), false) {
+                                client.leave_relay(&peer);
+                            }
                         }
                     }
                 }
@@ -2585,6 +2847,10 @@ pub fn run(
                     if let Err(e) = client.relay_subscribe(&peers) {
                         eprintln!("  relay subscribe: {}", e);
                     }
+                    // It may be another server: every peer is told where we
+                    // are, the connected ones as well.
+                    client.last_offer_to.clear();
+                    client.reset_guards();
                 }
             }
         }
@@ -2621,6 +2887,12 @@ pub fn run(
                         break;
                     }
                 }
+            }
+        }
+
+        for (to, datagram) in client.tunnel.run_timers() {
+            if let Err(e) = client.ice.send(&datagram, to) {
+                eprintln!("  wireguard: {}", e);
             }
         }
 
@@ -2662,6 +2934,7 @@ pub fn run(
         // handshake of the ones that do, so a peer that comes up later and a
         // tunnel that died silently are both handled.
         client.run_guards();
+        client.repeat_stun(Instant::now());
 
         // The safety net of a redial: when the control plane is not back within
         // `RECOVERY_TIMEOUT` after a network change, the client is restarted
@@ -2724,6 +2997,25 @@ pub fn run(
     }
 }
 
+/// A question for our public address that waits for its answer.
+struct StunRequest {
+    tx_id: [u8; 12],
+    server: SocketAddr,
+    /// When it was last sent.
+    asked: Instant,
+    /// How many times it was sent again.
+    repeats: u32,
+}
+
+impl StunRequest {
+    /// Whether the answer is overdue: 1 s after the first question, twice as
+    /// long after each repetition, a minute at most.
+    fn overdue(&self, now: Instant) -> bool {
+        let wait = Duration::from_secs((1u64 << self.repeats.min(6)).min(60));
+        now.saturating_duration_since(self.asked) >= wait
+    }
+}
+
 impl Drop for Client {
     /// Cancels the reader threads of this session.
     ///
@@ -2752,14 +3044,6 @@ fn srflx_candidate(
 }
 
 impl Client {
-    /// Our public address, if it is already known.
-    pub fn public_ip(&self) -> Option<Vec<u8>> {
-        self.public_addr.map(|addr| match addr.ip() {
-            std::net::IpAddr::V4(v4) => v4.octets().to_vec(),
-            std::net::IpAddr::V6(v6) => v6.octets().to_vec(),
-        })
-    }
-
     /// Sends the offer to the peers that need it, once.
     ///
     /// It is used when the map arrives (every peer is offered a fresh
@@ -2862,10 +3146,12 @@ impl Client {
         let creds = self.ice.creds.clone();
         let payload = format!("{}:{}", creds.ufrag, creds.pwd);
         let rosenpass_config = self.rosenpass_config();
+        let relay_home = self.control.relay_home();
+        let session_id = session_id_for(&mut self.session_ids, peer);
         let body = sigpb::Body {
             r#type: sigpb::body::Type::Offer as i32,
             payload,
-            session_id: Some(self.session_id.clone()),
+            session_id: Some(session_id),
             // The peers send their WireGuard traffic to this port: it is
             // the port the kernel listens on, or the ICE socket in userspace,
             // so the packets reach the tunnel without any forwarding.
@@ -2874,8 +3160,8 @@ impl Client {
             mode: Some(sigpb::Mode { direct: Some(true) }),
             features_supported: vec![],
             rosenpass_config,
-            relay_server_address: self.relay_urls.first().cloned(),
-            relay_server_ip: self.public_ip(),
+            relay_server_address: relay_home.as_ref().map(|h| h.0.clone()),
+            relay_server_ip: relay_home.and_then(|h| ip_bytes(h.1)),
         };
         match self.signal.send_queued(peer, &body) {
             Ok(true) => {
@@ -2929,6 +3215,13 @@ impl Client {
             "network monitor: underlay {} change, renegotiating without restart",
             change.kind.as_str()
         );
+        crate::signal::renew_senders();
+        // The connections with the relay servers of other peers belong to the
+        // old network. They are opened again when a peer needs them.
+        let foreign: Vec<String> = self.foreign_relays.keys().cloned().collect();
+        for url in foreign {
+            self.close_foreign_relay(&url);
+        }
         // The cached STUN answer belongs to the old network: the next offer must
         // advertise the new one.
         self.public_addr = None;
@@ -3074,8 +3367,10 @@ impl Client {
             p.connected = false;
         }
         // The pair is dropped, so a peer that answers again nominates from a
-        // clean state (`closeAgent` renews the session of the official).
+        // clean state, and the next offer starts it on the other side too
+        // (`closeAgent` renews the session of the official).
         self.ice.reset_selected(peer);
+        self.session_ids.remove(peer);
         // The relay takes over while P2P renegotiates (`isReadyToUpgrade`,
         // which resumes `wgProxyRelay`). Without a relay the endpoint of the
         // peer is removed (`RemoveEndpointAddress`).
@@ -3116,7 +3411,10 @@ impl Client {
         let active = self.connected.len() + self.relay_proxies.len();
         if active > 0 && now.saturating_duration_since(self.last_wg_scan) >= WG_SCAN_INTERVAL {
             self.last_wg_scan = now;
-            self.wg_ages = self.tunnel.handshake_epochs();
+            // The last list stays valid when the kernel cannot give a whole one.
+            if let Ok(ages) = self.tunnel.handshake_epochs() {
+                self.wg_ages = ages;
+            }
         }
 
         let peers: Vec<String> = self.peers.iter().map(|p| p.wg_pubkey.clone()).collect();
@@ -3196,6 +3494,18 @@ impl Client {
 
         // The peers that left the map leave their guard.
         self.guards.retain(|k, _| peers.contains(k));
+        self.ice.retain_sessions(&peers);
+        self.peer_relays.retain(|k, _| peers.contains(k));
+        self.close_idle_relays(now);
+        // A peer that comes back starts anew: its answer and its candidates
+        // are sent again.
+        self.local_endpoints.retain(|k, _| peers.contains(k));
+        self.sent_candidates.retain(|k, _| peers.contains(k));
+        self.last_offer_to.retain(|k, _| peers.contains(k));
+        self.answered.retain(|k, _| peers.contains(k));
+        self.session_ids.retain(|k, _| peers.contains(k));
+        self.last_refresh.retain(|k, _| peers.contains(k));
+        self.remote_rosenpass.retain(|k, _| peers.contains(k));
         if offered {
             self.send_candidates();
         }
@@ -3356,13 +3666,13 @@ impl Client {
                 }
                 continue;
             }
-            let session_id = self.ice.session_id(&peer);
+            let session_id = session_id_for(&mut self.session_ids, &peer);
             let mut queued = true;
             for c in &candidates {
                 let body = sigpb::Body {
                     r#type: sigpb::body::Type::Candidate as i32,
                     payload: c.to_ice_string(),
-                    session_id: session_id.clone(),
+                    session_id: Some(session_id.clone()),
                     wg_listen_port: self.wg_listen_port(),
                     net_bird_version: "0.81.2".to_string(),
                     mode: Some(sigpb::Mode { direct: Some(true) }),
@@ -3438,20 +3748,40 @@ impl Client {
         };
         match ice::resolve_stun(stun, 3478) {
             Ok(server) => {
-                let tx_id = self.ice.next_transaction_id();
+                let tx_id = crate::random::bytes();
                 let req = ice::srflx_request(&tx_id);
                 match self.ice.send(&req, server) {
                     Ok(_) => {
                         if crate::debug::on("ICE") {
                             eprintln!("  stun request sent to {}", server);
                         }
-                        self.pending_stun = Some((tx_id, server));
+                        self.pending_stun = Some(StunRequest {
+                            tx_id,
+                            server,
+                            asked: Instant::now(),
+                            repeats: 0,
+                        });
                     }
                     Err(e) => eprintln!("  stun error: {}", e),
                 }
             }
             Err(e) => eprintln!("  stun error: {}", e),
         }
+    }
+
+    /// Repeats the question for our public address when its answer is overdue:
+    /// UDP loses datagrams, and without the address a peer behind another NAT
+    /// has no candidate that works.
+    fn repeat_stun(&mut self, now: Instant) {
+        let Some(request) = self.pending_stun.as_mut() else { return };
+        if !request.overdue(now) {
+            return;
+        }
+        request.asked = now;
+        request.repeats = request.repeats.saturating_add(1);
+        let _ = self
+            .ice
+            .send(&ice::srflx_request(&request.tx_id), request.server);
     }
 
     /// Marks a peer as connected and configures its endpoint.
@@ -3518,6 +3848,11 @@ impl Client {
     /// tunnel, their addresses go through it, and the ones that go are
     /// removed.
     pub fn apply_map_update(&mut self, resp: pb::SyncResponse) {
+        // The server renews the token of the relay with an update that brings
+        // the configuration alone, without a map (`handleRelayUpdate`).
+        if let Some(relay) = resp.netbird_config.as_ref().and_then(|c| c.relay.as_ref()) {
+            self.relay_token.update(relay);
+        }
         let nm = match resp.network_map {
             Some(nm) => nm,
             None => return,
@@ -4009,7 +4344,7 @@ impl Client {
                 }
                 continue;
             }
-            if r.network.is_empty() {
+            if netlink::AllowedIp::parse(&r.network).is_none() {
                 continue;
             }
             pairs.push(crate::firewall::RouterPair {
@@ -4226,7 +4561,7 @@ impl Client {
                         crate::firewall::default_prefix(&rule.source_ranges[0]).to_string(),
                     )
                 }
-            } else if rule.destination.is_empty() {
+            } else if netlink::AllowedIp::parse(&rule.destination).is_none() {
                 continue;
             } else {
                 (Vec::new(), rule.destination.clone())
@@ -4473,18 +4808,16 @@ impl Client {
         if self.relay.is_some() {
             return Ok(());
         }
-        let url = match self.relay_urls.first() {
-            Some(u) => u.clone(),
-            None => return Err("no relay server in the network".into()),
-        };
-        if self.relay_token.is_empty() {
+        if self.relay_urls.is_empty() {
+            return Err("no relay server in the network".into());
+        }
+        if self.relay_token.current().is_empty() {
             return Err("no relay token in the network".into());
         }
         let control = self.control.clone();
         let stop = self.stop.clone();
         let (handle, events) =
             connect_relay_to(&self.relay_urls, &self.relay_token, &self.mgmt_key, control, stop)?;
-        eprintln!("relay connected: {} ({})", url, handle.address);
         self.relay = Some(handle);
         self.relay_events = Some(events);
         // The state of the peers is watched, so the server tells us which
@@ -4502,12 +4835,21 @@ impl Client {
     /// owns the connection with the server.
     pub fn relay_send(&mut self, peer: &str, payload: &[u8]) -> Result<(), String> {
         let dst = crate::relay::hash_peer_id(peer);
-        let msg = crate::relay::transport_message(&dst, payload);
+        if let Some(url) = self.peer_relays.get(peer) {
+            let relay = self
+                .foreign_relays
+                .get(url)
+                .ok_or("the relay of the peer is not connected")?;
+            if relay.tx.send_transport(&dst, payload) {
+                return Ok(());
+            }
+            return Err("the connection with the relay of the peer is gone".to_string());
+        }
         let relay = self.relay.as_ref().ok_or("the relay is not connected")?;
-        relay
-            .tx
-            .send(msg)
-            .map_err(|_| "the relay connection is gone".to_string())
+        if relay.send_transport(&dst, payload) {
+            return Ok(());
+        }
+        Err("the relay connection is gone".to_string())
     }
 
     /// The public key of the peer with the given relay id.
@@ -4537,6 +4879,126 @@ impl Client {
             .map_err(|_| "the relay connection is gone".to_string())
     }
 
+    /// The next event of a relay server, with the URL of the server when it is
+    /// the one of a peer.
+    fn next_relay_event(&mut self) -> Option<(Option<String>, RelayEvent)> {
+        if let Some(ev) = self.relay_events.as_ref().and_then(|rx| rx.try_recv().ok()) {
+            return Some((None, ev));
+        }
+        let mut ended = Vec::new();
+        let mut next = None;
+        for (url, relay) in &self.foreign_relays {
+            match relay.events.try_recv() {
+                Ok(ev) => {
+                    next = Some((Some(url.clone()), ev));
+                    break;
+                }
+                Err(mpsc::TryRecvError::Empty) => {}
+                Err(mpsc::TryRecvError::Disconnected) => ended.push(url.clone()),
+            }
+        }
+        for url in ended {
+            self.close_foreign_relay(&url);
+        }
+        next
+    }
+
+    /// Records that a relay server announced a peer or its end.
+    ///
+    /// Returns whether it is the server the peer is reached through.
+    fn peer_seen_on_relay(&mut self, peer: &str, server: Option<&str>, online: bool) -> bool {
+        if let Some(relay) = server.and_then(|url| self.foreign_relays.get_mut(url)) {
+            if online {
+                relay.online.insert(peer.to_string());
+            } else {
+                relay.online.remove(peer);
+            }
+        }
+        self.peer_relays.get(peer).map(|u| u.as_str()) == server
+    }
+
+    /// Takes the relay server that a peer announced (`WorkerRelay.OnNewOffer`).
+    fn choose_relay_of(&mut self, peer: &str, theirs: Option<&str>) {
+        let Some((home, _)) = self.control.relay_home() else { return };
+        let decides = self.peer_controlling_for(peer);
+        let chosen = relay_of_peer(&home, theirs.unwrap_or(""), decides);
+        let before = self.peer_relays.get(peer).cloned();
+        match &chosen {
+            Some(url) => {
+                self.peer_relays.insert(peer.to_string(), url.clone());
+                if let Err(e) = self.open_foreign_relay(url, peer) {
+                    eprintln!("  relay: {}", e);
+                }
+            }
+            None => {
+                self.peer_relays.remove(peer);
+                // The server answers with the peers that are online already.
+                if before.is_some() {
+                    if let Err(e) = self.relay_subscribe(&[peer.to_string()]) {
+                        eprintln!("  relay subscribe: {}", e);
+                    }
+                }
+            }
+        }
+    }
+
+    /// Opens the connection with the relay server of a peer, when there is
+    /// none, and asks for the peer.
+    fn open_foreign_relay(&mut self, url: &str, peer: &str) -> Result<(), String> {
+        if !self.foreign_relays.contains_key(url) {
+            if self.foreign_relays.len() >= MAX_FOREIGN_RELAYS {
+                return Err(format!("too many relay servers, {} is not used", url));
+            }
+            let (key, token) = (self.mgmt_key.clone(), self.relay_token.current());
+            let to = url.to_string();
+            let relay = ForeignRelay::open(move || {
+                crate::relay::Relay::connect(&to, &key, &token)
+            });
+            self.foreign_relays.insert(url.to_string(), relay);
+        }
+        let Some(relay) = self.foreign_relays.get_mut(url) else { return Ok(()) };
+        relay.used = Instant::now();
+        if !relay.online.contains(peer) {
+            let id = crate::relay::hash_peer_id(peer);
+            let msg = crate::relay::peer_ids_message(crate::relay::msg::SUBSCRIBE_PEER_STATE, &[id]);
+            let _ = relay.tx.tx.send(msg);
+        }
+        Ok(())
+    }
+
+    /// Closes the connection with the relay server of other peers. The guards
+    /// of the peers that used it negotiate again.
+    fn close_foreign_relay(&mut self, url: &str) {
+        self.foreign_relays.remove(url);
+        let peers: Vec<String> = self
+            .peer_relays
+            .iter()
+            .filter(|(_, u)| u.as_str() == url)
+            .map(|(p, _)| p.clone())
+            .collect();
+        for peer in peers {
+            self.leave_relay(&peer);
+        }
+    }
+
+    /// Closes the relay servers where no peer was online for a while
+    /// (`cleanUpUnusedRelays`).
+    fn close_idle_relays(&mut self, now: Instant) {
+        let mut idle = Vec::new();
+        for (url, relay) in self.foreign_relays.iter_mut() {
+            let needed = relay.online.iter().any(|p| self.peer_relays.get(p) == Some(url));
+            if needed {
+                relay.used = now;
+            } else if now.saturating_duration_since(relay.used) >= FOREIGN_RELAY_IDLE {
+                idle.push(url.clone());
+            }
+        }
+        for url in idle {
+            eprintln!("  relay of a peer closed, nobody uses it: {}", url);
+            self.close_foreign_relay(&url);
+        }
+    }
+
     /// Leaves the relay: the peer goes back to the direct connection.
     pub fn leave_relay(&mut self, peer: &str) {
         self.relay_proxies.remove(peer);
@@ -4548,6 +5010,10 @@ impl Client {
     /// peer, so pointing it at a local proxy is enough to divert the
     /// traffic to the relay server.
     pub fn use_relay_for(&mut self, peer: &str) -> Result<(), String> {
+        let foreign = self.peer_relays.get(peer).cloned();
+        if let Some(url) = &foreign {
+            self.open_foreign_relay(url, peer)?;
+        }
         if self.relay_proxies.contains_key(peer) {
             // The proxy may be paused because a direct path took over
             // (`wgProxyRelay.Pause()`): pointing the endpoint of the peer at
@@ -4557,7 +5023,9 @@ impl Client {
             self.configure_peer(peer);
             return Ok(());
         }
-        self.connect_relay()?;
+        if foreign.is_none() {
+            self.connect_relay()?;
+        }
         let proxy = crate::relay::Proxy::bind()?;
         // The proxy is installed before the peer is configured, so the endpoint
         // of the peer becomes the proxy while **all** its allowed IPs (its own
@@ -4609,12 +5077,17 @@ impl Client {
     }
 }
 
+/// Our session id for a peer: the same one until it is removed.
+fn session_id_for(ids: &mut HashMap<String, Vec<u8>>, peer: &str) -> Vec<u8> {
+    ids.entry(peer.to_string())
+        .or_insert_with(random_session_id)
+        .clone()
+}
+
 /// Generates a random session id (5 bytes, like the upstream client).
 fn random_session_id() -> Vec<u8> {
     let mut id = vec![0u8; 5];
-    unsafe {
-        libc::getrandom(id.as_mut_ptr() as *mut libc::c_void, id.len(), 0);
-    }
+    crate::random::fill(&mut id);
     id
 }
 
@@ -4622,9 +5095,7 @@ fn random_session_id() -> Vec<u8> {
 fn free_udp_port() -> Result<u16, String> {
     for _ in 0..32 {
         let mut b = [0u8; 2];
-        unsafe {
-            libc::getrandom(b.as_mut_ptr() as *mut libc::c_void, 2, 0);
-        }
+        crate::random::fill(&mut b);
         let port = 49152u16 + (u16::from_le_bytes(b) % 16384);
         // Check that the port is free.
         let sock = unsafe {
@@ -4736,7 +5207,18 @@ fn remember_rosenpass(client: &mut Client, from: &str, body: &sigpb::Body) {
     }
 }
 
+/// Handles a message of the signal server.
+///
+/// Anybody who knows our public key can send one, so only the peers of the
+/// network map are heard. A peer whose message arrives before the map that
+/// brings it repeats its offer.
 fn handle_signal_message(client: &mut Client, from: &str, body: &sigpb::Body) {
+    if !client.peers.iter().any(|p| p.wg_pubkey == from) {
+        if crate::debug::on("ICE") {
+            eprintln!("signal message from {}: not a peer of the network", from);
+        }
+        return;
+    }
     let r#type = body.r#type;
     // One line per message used to be printed here; with a chatty peer that is
     // thousands of lines an hour and a measurable amount of the core.
@@ -4755,15 +5237,13 @@ fn handle_signal_message(client: &mut Client, from: &str, body: &sigpb::Body) {
                         from, creds.ufrag, body.wg_listen_port, body.net_bird_version
                     );
                 }
-                if let Some(sid) = &body.session_id {
-                    client.session_id = sid.clone();
-                }
                 client
                     .ice
-                    .add_session(from, creds.clone(), body.session_id.clone());
+                    .add_session(from, creds.clone());
                 let peer_ctrl = client.peer_controlling_for(from);
                 client.ice.set_peer_role(from, peer_ctrl);
                 remember_rosenpass(client, from, body);
+                client.choose_relay_of(from, body.relay_server_address.as_deref());
                 // Answer with our credentials, once per offer.  The peer
                 // repeats the offer while it waits for the answer, and every
                 // repetition used to produce a new answer *and* the whole
@@ -4782,17 +5262,18 @@ fn handle_signal_message(client: &mut Client, from: &str, body: &sigpb::Body) {
                 } else {
                     let payload = format!("{}:{}", client.ice.creds.ufrag, client.ice.creds.pwd);
                     let rosenpass_config = client.rosenpass_config();
+                    let relay_home = client.control.relay_home();
                     let answer = sigpb::Body {
                         r#type: sigpb::body::Type::Answer as i32,
                         payload,
-                        session_id: body.session_id.clone(),
+                        session_id: Some(session_id_for(&mut client.session_ids, from)),
                         wg_listen_port: client.wg_listen_port(),
                         net_bird_version: "0.81.2".to_string(),
                         mode: Some(sigpb::Mode { direct: Some(true) }),
                         features_supported: vec![],
                         rosenpass_config,
-                        relay_server_address: client.relay_urls.first().cloned(),
-                        relay_server_ip: client.public_ip(),
+                        relay_server_address: relay_home.as_ref().map(|h| h.0.clone()),
+                        relay_server_ip: relay_home.and_then(|h| ip_bytes(h.1)),
                     };
                     match client.signal.send_queued(from, &answer) {
                         Ok(true) => {
@@ -4819,15 +5300,13 @@ fn handle_signal_message(client: &mut Client, from: &str, body: &sigpb::Body) {
                         from, creds.ufrag, body.wg_listen_port
                     );
                 }
-                if let Some(sid) = &body.session_id {
-                    client.session_id = sid.clone();
-                }
                 client
                     .ice
-                    .add_session(from, creds, body.session_id.clone());
+                    .add_session(from, creds);
                 let peer_ctrl = client.peer_controlling_for(from);
                 client.ice.set_peer_role(from, peer_ctrl);
                 remember_rosenpass(client, from, body);
+                client.choose_relay_of(from, body.relay_server_address.as_deref());
                 client.send_candidates();
             }
         }
@@ -4859,6 +5338,46 @@ fn handle_signal_message(client: &mut Client, from: &str, body: &sigpb::Body) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_the_udp_name_servers_are_used() {
+        let server = |ip: &str, ns_type| pb::NameServer {
+            ip: ip.to_string(),
+            ns_type,
+            port: 53,
+        };
+        let nm = pb::NetworkMap {
+            dns_config: Some(pb::DnsConfig {
+                service_enable: true,
+                name_server_groups: vec![pb::NameServerGroup {
+                    name_servers: vec![server("192.0.2.1", 1), server("192.0.2.2", 0)],
+                    primary: true,
+                    ..Default::default()
+                }],
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let (_, groups) = parse_dns(&nm, false);
+        assert_eq!(groups.len(), 1);
+        assert_eq!(groups[0].servers, ["192.0.2.1:53".parse().unwrap()]);
+    }
+
+    #[test]
+    fn every_peer_has_its_own_session_id() {
+        let mut ids = HashMap::new();
+        let a = session_id_for(&mut ids, "a");
+        assert_ne!(session_id_for(&mut ids, "b"), a);
+        assert_eq!(session_id_for(&mut ids, "a"), a);
+        ids.remove("a");
+        assert_ne!(session_id_for(&mut ids, "a"), a);
+    }
+
+    #[test]
+    fn the_tunnel_only_goes_to_userspace_when_it_is_built_in() {
+        let result = fall_back_to_userspace("no module");
+        assert_eq!(result.is_ok(), cfg!(feature = "userspace-wg"));
+    }
 
     /// The Rosenpass seed key is the same on both ends and matches the one
     /// the official client derives: the first 16 characters of the two keys,
@@ -5041,6 +5560,35 @@ mod tests {
         assert_eq!(port("22 accept"), None);
         // A port without TCP or UDP has no meaning.
         assert_eq!(rule_port(&acl("100.64.0.1", pb::RuleProtocol::All, "22")), None);
+    }
+
+    /// `--block-lan-access` blocks the local networks of both families.
+    #[test]
+    fn block_lan_access_blocks_ipv4_and_ipv6_local_networks() {
+        let opts = Options {
+            block_lan_access: true,
+            ..Default::default()
+        };
+        let rules = firewall_rules(&pb::NetworkMap::default(), &opts, "own", None);
+        let blocked: Vec<&str> = rules
+            .forward
+            .iter()
+            .filter(|r| r.action == "drop" && r.peers.is_empty())
+            .map(|r| r.destination.as_str())
+            .collect();
+        assert_eq!(
+            blocked,
+            [
+                "10.0.0.0/8",
+                "172.16.0.0/12",
+                "192.168.0.0/16",
+                "fc00::/7",
+                "fe80::/10",
+            ]
+        );
+        assert!(rules.forward.iter().all(|r| {
+            r.direction == "in" && r.protocol == "any" && r.port.is_empty()
+        }));
     }
 
     /// An empty list closes the host only when the server means it, and
@@ -5232,6 +5780,150 @@ mod tests {
             MarkVerdict::Drop
         );
     }
+    /// A relay that is away does not collect the messages of the client, and
+    /// the reader learns that the client is gone.
+    #[test]
+    fn the_queue_of_an_absent_relay_is_discarded() {
+        let (tx, rx) = mpsc::channel();
+        tx.send(vec![1]).unwrap();
+        tx.send(vec![2]).unwrap();
+        assert!(discard_queued(&rx));
+        assert!(matches!(rx.try_recv(), Err(mpsc::TryRecvError::Empty)));
+        drop(tx);
+        assert!(!discard_queued(&rx));
+    }
+
+    /// Two peers on different servers choose the same one.
+    #[test]
+    fn two_peers_meet_on_one_relay() {
+        let (a, b) = ("rels://a.example:443", "rels://b.example:443");
+        assert_eq!(relay_of_peer(a, b, true), Some(b.to_string()));
+        assert_eq!(relay_of_peer(b, a, false), None);
+        assert_eq!(relay_of_peer(a, a, true), None);
+        assert_eq!(relay_of_peer(a, "", true), None);
+    }
+
+    /// A relay server for one client: it takes the login, gives its address
+    /// and waits until the client closes the connection.
+    fn small_relay(instance: &'static str) -> (String, std::thread::JoinHandle<()>) {
+        use std::io::{Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("rel://{}", listener.local_addr().unwrap());
+        let server = std::thread::spawn(move || {
+            let (mut s, _) = listener.accept().unwrap();
+            s.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+            let mut buf = [0u8; 4096];
+            let _ = s.read(&mut buf).unwrap();
+            s.write_all(b"HTTP/1.1 101 Switching Protocols\r\n\r\n").unwrap();
+            let _ = s.read(&mut buf).unwrap();
+            let kind = crate::relay::msg::AUTH_RESPONSE;
+            let mut frame = vec![0x82, instance.len() as u8 + 2, 1, kind];
+            frame.extend_from_slice(instance.as_bytes());
+            s.write_all(&frame).unwrap();
+            while !matches!(s.read(&mut buf), Ok(0) | Err(_)) {}
+        });
+        (url, server)
+    }
+
+    /// Connects like the client, without the mark on the socket: only root may
+    /// set it.
+    fn small_dial(
+        url: &str,
+        key: &crate::nacl::PeerKey,
+    ) -> Result<crate::relay::Relay, String> {
+        let (host, port) = crate::relay::split_relay_url(url)?;
+        let socket = std::net::TcpStream::connect((host, port)).map_err(|e| e.to_string())?;
+        crate::relay::Relay::login(crate::relay::Socket::Plain(socket), url, key, &[1])
+    }
+
+    /// A relay that is away does not keep the client from the next one, and
+    /// the address the server gives itself is the one the peers get.
+    #[test]
+    fn the_relay_that_answers_is_taken() {
+        let (url, server) = small_relay("rel://instance:80");
+        let urls = ["rel://127.0.0.1:1".to_string(), url];
+        let key = crate::nacl::PeerKey::generate();
+        let dial = move |url: &str| small_dial(url, &key);
+        let relay = first_relay(&urls, dial.clone()).unwrap();
+        assert_eq!(relay.instance_url, "rel://instance:80");
+        assert_eq!(relay.server_ip(), Some("127.0.0.1".parse().unwrap()));
+        drop(relay);
+        server.join().unwrap();
+        assert!(first_relay(&urls[..1], dial).is_err());
+    }
+
+    /// The connection with the relay of a peer ends with its value.
+    #[test]
+    fn a_dropped_relay_of_a_peer_is_closed() {
+        let key = crate::nacl::PeerKey::generate();
+        let (url, server) = small_relay("rel://instance:80");
+        let relay = ForeignRelay::open(move || small_dial(&url, &key));
+        drop(relay);
+        server.join().unwrap();
+    }
+
+    /// The reader starts without a connection and ends when it is told to.
+    #[test]
+    fn the_relay_reader_starts_without_a_relay() {
+        let stop = crate::thread::Stop::new();
+        let control = Arc::new(ControlPlane::default());
+        let (_tx, outgoing) = mpsc::channel();
+        stop.trip();
+        let events = spawn_relay_reader(
+            vec!["rel://127.0.0.1:1".to_string()],
+            crate::nacl::PeerKey::generate(),
+            RelayToken::default(),
+            control.clone(),
+            stop,
+            None,
+            outgoing,
+            crate::relay::BufferPool::default(),
+        );
+        assert!(events.recv_timeout(Duration::from_secs(5)).is_err());
+        assert!(!control.relay_is_up());
+    }
+
+    /// A new token reaches every holder, and a configuration without one
+    /// keeps the last.
+    #[test]
+    fn the_relay_token_is_renewed() {
+        let config = |payload: &str, signature: &str| pb::RelayConfig {
+            token_payload: payload.to_string(),
+            token_signature: signature.to_string(),
+            ..Default::default()
+        };
+        let token = RelayToken::default();
+        let of_the_reader = token.clone();
+        assert!(token.current().is_empty());
+        token.update(&config("100", "AQI="));
+        assert_eq!(of_the_reader.current(), [&[1u8, 1, 2][..], b"100"].concat());
+        token.update(&config("200", "AwQ="));
+        assert_eq!(of_the_reader.current(), [&[1u8, 3, 4][..], b"200"].concat());
+        token.update(&config("", ""));
+        assert_eq!(of_the_reader.current(), [&[1u8, 3, 4][..], b"200"].concat());
+    }
+
+    /// The question for the public address is repeated, less often each time.
+    #[test]
+    fn an_unanswered_stun_request_is_repeated() {
+        let asked = Instant::now();
+        let overdue = |repeats: u32, secs: u64| {
+            StunRequest {
+                tx_id: [0; 12],
+                server: "192.0.2.1:3478".parse().unwrap(),
+                asked,
+                repeats,
+            }
+            .overdue(asked + Duration::from_secs(secs))
+        };
+        assert!(!overdue(0, 0));
+        assert!(overdue(0, 1));
+        assert!(!overdue(2, 3));
+        assert!(overdue(2, 4));
+        assert!(!overdue(40, 59));
+        assert!(overdue(40, 60));
+    }
+
     #[test]
     fn a_reflexive_candidate_advertises_the_mapped_port() {
         let mapped: SocketAddr = "203.0.113.5:45123".parse().unwrap();

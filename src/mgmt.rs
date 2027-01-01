@@ -26,6 +26,13 @@ pub struct MgmtClient {
     token: Option<String>,
 }
 
+/// How long the management server may take to answer a call.
+const REPLY_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
+
+/// The read timeout of the open stream: a quiet server is asked for a sign of
+/// life after 30 s and has 10 s to answer, like in the official client.
+const STREAM_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+
 impl MgmtClient {
     /// Connects to the management server and fetches its public key.
     ///
@@ -33,20 +40,30 @@ impl MgmtClient {
     /// a client that logs in again as a peer that is already registered
     /// needs its original key, because the setup key is single use and the
     /// management server refuses to add the same key twice.
-    pub fn connect(host: &str, port: u16, key: PeerKey) -> Result<Self, String> {
-        let stream = tls::connect(host, port, "h2").map_err(|e| format!("tls: {}", e))?;
+    ///
+    /// The address is a host with an optional port, 443 by default.
+    pub fn connect(address: &str, key: PeerKey) -> Result<Self, String> {
+        let (host, port, _, authority) =
+            crate::tls::parse_https_url(&format!("https://{}", address))?;
+        let stream = tls::connect(&host, port, "h2").map_err(|e| format!("tls: {}", e))?;
+        crate::servers::remember(&host, stream.peer_ip());
         // The management stream is idle when no map updates arrive; keepalive
         // probes keep the NAT mapping open and wake a dead read to reconnect.
         stream
             .set_keepalive(30, 10, 3)
             .map_err(|e| format!("keepalive: {}", e))?;
+        // A server that accepts the connection and stays silent keeps the
+        // keepalive happy: only a limit on the reads ends the wait.
+        stream
+            .set_read_timeout(Some(REPLY_TIMEOUT))
+            .map_err(|e| format!("read timeout: {}", e))?;
         let conn = H2Conn::new(stream).start().map_err(|e| format!("h2: {}", e))?;
 
         let mut me = Self {
             conn,
             key,
             server_key: [0u8; 32],
-            authority: host.to_string(),
+            authority,
             token: None,
         };
         me.server_key = me.get_server_key()?;
@@ -214,8 +231,14 @@ impl MgmtClient {
     ///
     /// The stream stays open: the server sends in it the updates of the
     /// map, that is, the peers that come and the peers that go.
-    pub fn sync_stream(&mut self) -> Result<(pb::SyncResponse, u32), String> {
-        let req = pb::SyncRequest { meta: None };
+    ///
+    /// The server only updates what it knows about a registered peer, such as
+    /// the version, from the `meta` of this request.
+    pub fn sync_stream(
+        &mut self,
+        meta: &pb::PeerSystemMeta,
+    ) -> Result<(pb::SyncResponse, u32), String> {
+        let req = pb::SyncRequest { meta: Some(meta.clone()) };
         let body = prost::Message::encode_to_vec(&req);
         let sealed = self.key.seal(&self.server_key, &body);
         let env = pb::EncryptedMessage {
@@ -236,14 +259,26 @@ impl MgmtClient {
             .map_err(|e| e.to_string())?;
 
         let first = self.read_sync(stream_id)?;
+        // The updates come when the network changes, which may take days.
+        self.conn
+            .set_read_timeout(Some(STREAM_TIMEOUT))
+            .map_err(|e| format!("read timeout: {}", e))?;
         Ok((first, stream_id))
     }
 
     /// The next update of the network map.
     ///
     /// It is `None` when the server closed the stream.
-    pub fn sync_next(&mut self, stream_id: u32) -> Result<Option<pb::SyncResponse>, String> {
-        let msg = match self.conn.recv_message(stream_id).map_err(|e| e.to_string())? {
+    pub fn sync_next(
+        &mut self,
+        stream_id: u32,
+        stop: &crate::thread::Stop,
+    ) -> Result<Option<pb::SyncResponse>, String> {
+        let msg = match self
+            .conn
+            .recv_message_alive_until(stream_id, || stop.tripped())
+            .map_err(|e| e.to_string())?
+        {
             Some(m) => m,
             None => return Ok(None),
         };

@@ -291,9 +291,6 @@ pub struct PendingCheck {
 pub struct IceSession {
     pub creds: IceCredentials,
     pub remote_creds: Option<IceCredentials>,
-    /// The session id of the peer: the recent versions of NetBird reject
-    /// the messages that do not carry the same one.
-    pub session_id: Option<Vec<u8>>,
     /// The ICE role of the peer: we must use the opposite one, otherwise
     /// the peer rejects our checks with a role conflict.
     pub peer_controlling: Option<bool>,
@@ -312,12 +309,16 @@ pub struct IceSession {
     pub reflexive: Vec<Candidate>,
 }
 
+/// The candidates a session keeps of the ones the peer sent.
+const MAX_REMOTE: usize = 64;
+/// The candidates a session keeps of the ones learned from incoming checks.
+const MAX_REFLEXIVE: usize = 8;
+
 impl IceSession {
     pub fn new(creds: IceCredentials, local_port: u16) -> Self {
         Self {
             creds,
             remote_creds: None,
-            session_id: None,
             peer_controlling: None,
             local_port,
             remote_candidates: Vec::new(),
@@ -337,6 +338,14 @@ impl IceSession {
         {
             return false;
         }
+        // The oldest ones are at the front, after the reflexive ones.
+        while self.count(false) >= MAX_REMOTE {
+            let Some(i) = self.remote_candidates.iter().position(|x| self.may_drop(x, false))
+            else {
+                return false;
+            };
+            self.remote_candidates.remove(i);
+        }
         self.remote_candidates.push(c);
         true
     }
@@ -355,6 +364,15 @@ impl IceSession {
         {
             return false;
         }
+        // The newest ones are at the front.
+        while self.count(true) >= MAX_REFLEXIVE {
+            let Some(i) = self.remote_candidates.iter().rposition(|x| self.may_drop(x, true))
+            else {
+                return false;
+            };
+            let old = self.remote_candidates.remove(i).socket_addr();
+            self.reflexive.retain(|x| x.socket_addr() != old);
+        }
         let mut c = Candidate::new(CandidateType::Prflx, addr.ip(), addr.port(), 1);
         c.foundation = "reflexive".to_string();
         self.reflexive.push(c.clone());
@@ -364,6 +382,27 @@ impl IceSession {
         true
     }
 
+    /// Whether a candidate was learned from an incoming check. The peer writes
+    /// the fields of its own candidates, so the list decides, not a name.
+    fn is_reflexive(&self, c: &Candidate) -> bool {
+        c.kind == CandidateType::Prflx
+            && self.reflexive.iter().any(|x| x.socket_addr() == c.socket_addr())
+    }
+
+    /// How many candidates came from incoming checks, or from the peer.
+    fn count(&self, reflexive: bool) -> usize {
+        self.remote_candidates
+            .iter()
+            .filter(|x| self.is_reflexive(x) == reflexive)
+            .count()
+    }
+
+    /// Whether a candidate can make room for a new one of its kind. The
+    /// selected address stays: it carries the traffic.
+    fn may_drop(&self, c: &Candidate, reflexive: bool) -> bool {
+        self.is_reflexive(c) == reflexive && self.selected != Some(c.socket_addr())
+    }
+
     /// Builds the connectivity check for a remote candidate.
     pub fn build_check(&mut self, c: &Candidate) -> Option<Vec<u8>> {
         let remote = self.remote_creds.as_ref()?;
@@ -371,9 +410,7 @@ impl IceSession {
             eprintln!("  ice check dest={}:{}", c.address, c.port);
         }
         let mut tx_id = [0u8; 12];
-        unsafe {
-            libc::getrandom(tx_id.as_mut_ptr() as *mut libc::c_void, 12, 0);
-        }
+        crate::random::fill(&mut tx_id);
         // NetBird assigns the controlling role to the peer with the greater
         // base64 public key; the signal handler sets peer_controlling from it.
         let controlling = !self.peer_controlling.unwrap_or(true);
@@ -491,6 +528,36 @@ mod tests {
         out
     }
 
+    /// A session keeps a limited number of candidates: the newest ones and
+    /// the selected address.
+    #[test]
+    fn the_candidates_of_a_session_are_limited() {
+        let creds = IceCredentials {
+            ufrag: "u".to_string(),
+            pwd: "p".to_string(),
+        };
+        let mut s = IceSession::new(creds, 1);
+        let host = |port: u16| {
+            Candidate::new(CandidateType::Host, "192.0.2.1".parse().unwrap(), port, 1)
+        };
+        let from = |port: u16| SocketAddr::new("192.0.2.2".parse().unwrap(), port);
+        s.selected = Some(host(1).socket_addr());
+        for port in 1..=500 {
+            let mut c = host(port);
+            c.foundation = "reflexive".to_string();
+            assert!(s.add_remote_candidate(c));
+            assert!(s.add_reflexive(from(port)));
+        }
+        assert_eq!(s.remote_candidates.len(), MAX_REMOTE + MAX_REFLEXIVE);
+        assert_eq!(s.reflexive.len(), MAX_REFLEXIVE);
+        let has = |a: SocketAddr| s.remote_candidates.iter().any(|c| c.socket_addr() == a);
+        assert!(has(host(1).socket_addr()));
+        assert!(!has(host(2).socket_addr()));
+        assert!(has(host(500).socket_addr()));
+        assert!(!has(from(1)));
+        assert!(has(from(500)));
+    }
+
     #[test]
     fn check_targets_candidate_port_and_uses_controlling_role() {
         let local = IceCredentials {
@@ -522,7 +589,7 @@ mod tests {
             username: None,
             is_controlling: None,
             xor_mapped_address: None,
-            has_integrity: true,
+            integrity: None,
         }), Some("203.0.113.7:51820".parse().unwrap()));
 
         // Peer is controlling: we must not send USE-CANDIDATE.

@@ -11,9 +11,11 @@ set -uo pipefail
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 CACHE="${TNB_MBEDTLS_CACHE:-$ROOT/.cache/mbedtls}"
-VERSION="mbedtls-3.6.0"
-TARBALL="mbedtls-3.6.0.tar.bz2"
-URL="https://github.com/Mbed-TLS/mbedtls/releases/download/v3.6.0/${TARBALL}"
+VERSION="mbedtls-3.6.8"
+TARBALL="$VERSION.tar.bz2"
+URL="https://github.com/Mbed-TLS/mbedtls/releases/download/$VERSION/$TARBALL"
+# From the notes of the release.
+SHA256="bc54b818e87f49c0b3281dd85d24adaede0e63b4e822e3fbd49c005a38b9595b"
 
 TARGET="${1:?the rust target is needed}"
 case "$TARGET" in
@@ -39,10 +41,14 @@ if [ ! -d "$CACHE/$VERSION" ]; then
     mkdir -p "$CACHE"
     if [ ! -f "$CACHE/$TARBALL" ]; then
         echo "  downloading the TLS stack"
-        curl -sSL "$URL" -o "$CACHE/$TARBALL" || {
+        curl -fsSL "$URL" -o "$CACHE/$TARBALL" || {
             echo "  the download of the TLS stack failed" >&2
             exit 1
         }
+    fi
+    if ! echo "$SHA256  $CACHE/$TARBALL" | sha256sum -c - > /dev/null 2>&1; then
+        echo "  the checksum of $CACHE/$TARBALL is wrong" >&2
+        exit 1
     fi
     tar -xjf "$CACHE/$TARBALL" -C "$CACHE" || exit 1
     # The client only verifies the certificate signature: it neither signs nor

@@ -591,17 +591,27 @@ pub fn apply_firewall(rules: &FirewallRules, iface: &str) -> Result<(), String> 
 /// `-j forward`) and, because its policy is DROP, that leaves the whole LAN
 /// without internet while the router itself keeps working.
 fn apply_iptables(tool: &str, rules: &FirewallRules, iface: &str, v6: bool) -> Result<(), String> {
-    let restore = format!("{}-restore", tool);
-    let script = iptables_script(rules, iface, v6);
-    // The old versions do not know `-w`.
-    run_script(&restore, &["-w", "-n"], &script)
-        .or_else(|_| run_script(&restore, &["-n"], &script))?;
+    restore_iptables(tool, &iptables_script(rules, iface, v6))?;
     for (hook, chain) in HOOKS {
-        if !run_quiet(tool, &["-w", "-C", hook, "-j", chain])
-            && !run_quiet(tool, &["-w", "-I", hook, "1", "-j", chain])
-        {
-            return Err(format!("{}: could not hook {} into {}", tool, chain, hook));
-        }
+        hook_iptables(tool, "filter", hook, chain)?;
+    }
+    Ok(())
+}
+
+/// Fills the chains that a script of `iptables-restore` names, in one step for
+/// each table.
+fn restore_iptables(tool: &str, script: &str) -> Result<(), String> {
+    let restore = format!("{}-restore", tool);
+    // The old versions do not know `-w`.
+    run_script(&restore, &["-w", "-n"], script).or_else(|_| run_script(&restore, &["-n"], script))
+}
+
+/// Makes a chain of the host jump to one of the client, before its own rules.
+fn hook_iptables(tool: &str, table: &str, hook: &str, chain: &str) -> Result<(), String> {
+    if !run_quiet(tool, &["-w", "-t", table, "-C", hook, "-j", chain])
+        && !run_quiet(tool, &["-w", "-t", table, "-I", hook, "1", "-j", chain])
+    {
+        return Err(format!("{}: could not hook {} into {}", tool, chain, hook));
     }
     Ok(())
 }
@@ -831,10 +841,30 @@ pub const FW_MARK_MASQUERADE_RETURN: u32 = 0x1bd22;
 /// The nftables table of the routing peer (NAT and route ACLs).
 pub const ROUTER_TABLE: &str = "thinnetbird_router";
 
+/// The iptables chain of the ACLs of the routed networks.
+const ROUTER_CHAIN: &str = "TNB_ROUTER";
+
+/// The iptables chain that marks the connections to masquerade.
+const ROUTER_MARK_CHAIN: &str = "TNB_ROUTER_MARK";
+
 /// The iptables chain of the masquerade of the routed traffic.
 const ROUTER_NAT_CHAIN: &str = "TNB_ROUTER_NAT";
 
+/// The iptables chain of the redirect to the forwarder of the DNS.
+const ROUTER_DNS_CHAIN: &str = "TNB_ROUTER_DNS";
+
+/// The tables and the chains of the host that jump to the NAT of the routes.
+const ROUTER_NAT_HOOKS: [(&str, &str, &str); 3] = [
+    ("mangle", "PREROUTING", ROUTER_MARK_CHAIN),
+    ("nat", "POSTROUTING", ROUTER_NAT_CHAIN),
+    ("nat", "PREROUTING", ROUTER_DNS_CHAIN),
+];
+
+/// The routing that is applied with iptables, if any.
+static IPTABLES_ROUTER: std::sync::Mutex<Option<IptablesRouter>> = std::sync::Mutex::new(None);
+
 /// A network that this peer routes for the tunnel.
+#[derive(Clone)]
 pub struct RouterPair {
     /// The overlay side: `0.0.0.0/0` or `::/0`.
     pub source: String,
@@ -852,6 +882,7 @@ pub struct RouterPair {
 }
 
 /// A rule of the firewall of a routed network.
+#[derive(Clone)]
 pub struct RouteAcl {
     /// The source ranges of the routing peers.
     pub sources: Vec<String>,
@@ -1072,26 +1103,222 @@ fn route_acl_rule(acl: &RouteAcl) -> String {
     }
     // The protocol and the ports: an empty protocol means "any", and the ports
     // only exist for TCP and UDP (the official converts them to a set). The
-    // ICMP match goes through `meta l4proto`, which is the protocol the kernel
-    // finds after the IPv6 extension headers.
-    let (proto, port_token) = match acl.protocol.as_str() {
-        "tcp" => ("tcp", "dport"),
-        "udp" => ("udp", "dport"),
-        "icmp" => (if family == "ip6" { "meta l4proto ipv6-icmp" } else { "meta l4proto icmp" }, ""),
-        _ => ("", ""),
-    };
-    if !proto.is_empty() {
-        rule.push_str(&format!(" {}", proto));
-        if !port_token.is_empty() && !acl.ports.is_empty() {
-            if acl.ports.len() == 1 {
-                rule.push_str(&format!(" {} {}", port_token, acl.ports[0]));
-            } else {
-                rule.push_str(&format!(" {} {{ {} }}", port_token, acl.ports.join(", ")));
-            }
+    // protocols go by number, as in `nft_rule`.
+    match (acl.protocol.as_str(), acl.ports.as_slice()) {
+        ("tcp", []) => rule.push_str(" meta l4proto 6"),
+        ("udp", []) => rule.push_str(" meta l4proto 17"),
+        ("tcp" | "udp", [port]) => rule.push_str(&format!(" {} dport {}", acl.protocol, port)),
+        ("tcp" | "udp", ports) => {
+            rule.push_str(&format!(" {} dport {{ {} }}", acl.protocol, ports.join(", ")))
         }
+        ("icmp", _) if family == "ip6" => rule.push_str(" meta l4proto 58"),
+        ("icmp", _) => rule.push_str(" meta l4proto 1"),
+        _ => {}
     }
     let action = if acl.action == "drop" { "drop" } else { "accept" };
     format!("    {} {}\n", rule.trim_start(), action)
+}
+
+/// The routing of the networks that this peer serves, for iptables.
+///
+/// iptables has no sets of its own, so the addresses of the domains are kept
+/// here and written into the rules.
+struct IptablesRouter {
+    pairs: Vec<RouterPair>,
+    acls: Vec<RouteAcl>,
+    iface: String,
+    /// The address of the forwarder of the DNS, when it runs.
+    forwarder: Option<String>,
+    /// The addresses of the domains, by the name of their set.
+    resolved: std::collections::HashMap<String, Vec<std::net::IpAddr>>,
+}
+
+impl IptablesRouter {
+    /// Records the addresses of a set and tells whether they changed.
+    fn set_resolved(&mut self, name: &str, addrs: &[std::net::IpAddr]) -> bool {
+        if self.resolved.get(name).map(Vec::as_slice) == Some(addrs) {
+            return false;
+        }
+        self.resolved.insert(name.to_string(), addrs.to_vec());
+        true
+    }
+
+    /// The destinations of one family, or `None` when there are none.
+    fn destinations(&self, network: &str, domains: &[String], v6: bool) -> Option<String> {
+        if domains.is_empty() {
+            return (network.contains(':') == v6).then(|| network.to_string());
+        }
+        let addrs: Vec<String> = self
+            .resolved
+            .get(&domain_set_name(domains))?
+            .iter()
+            .filter(|a| a.is_ipv6() == v6)
+            .map(|a| a.to_string())
+            .collect();
+        (!addrs.is_empty()).then(|| addrs.join(","))
+    }
+
+    /// The rules of one route ACL.
+    fn acl_rules(&self, acl: &RouteAcl, v6: bool) -> String {
+        let sources: Vec<&str> = acl
+            .sources
+            .iter()
+            .map(String::as_str)
+            .filter(|s| s.contains(':') == v6)
+            .collect();
+        let destination = self.destinations(&acl.destination, &acl.domains, v6);
+        let (false, Some(destination)) = (sources.is_empty(), destination) else {
+            return String::new();
+        };
+        let protocol = match acl.protocol.as_str() {
+            "tcp" => " -p tcp",
+            "udp" => " -p udp",
+            "icmp" if v6 => " -p ipv6-icmp",
+            "icmp" => " -p icmp",
+            _ => "",
+        };
+        let mut ports = vec![String::new()];
+        if matches!(acl.protocol.as_str(), "tcp" | "udp") && !acl.ports.is_empty() {
+            ports = acl
+                .ports
+                .iter()
+                .map(|p| format!(" --dport {}", p.replace('-', ":")))
+                .collect();
+        }
+        let verdict = if acl.action == "drop" { "DROP" } else { "ACCEPT" };
+        ports
+            .iter()
+            .map(|port| {
+                format!(
+                    "-A {} -s {} -d {}{}{} -j {}\n",
+                    ROUTER_CHAIN,
+                    sources.join(","),
+                    destination,
+                    protocol,
+                    port,
+                    verdict
+                )
+            })
+            .collect()
+    }
+
+    /// The script of the chain that decides what the tunnel may reach.
+    ///
+    /// The order is the one of the nftables chain: the established flows, the
+    /// hairpin, the ACLs that drop, the ACLs that accept, and the rest is
+    /// dropped. The answers to the tunnel are accepted too, as the FORWARD of a
+    /// router often drops by default.
+    fn filter_script(&self, v6: bool) -> String {
+        let (chain, iface) = (ROUTER_CHAIN, &self.iface);
+        let established = "-m conntrack --ctstate ESTABLISHED,RELATED";
+        let mut script = format!(
+            "*filter\n:{chain} - [0:0]\n\
+             -A {chain} ! -i {iface} -o {iface} {established} -j ACCEPT\n\
+             -A {chain} ! -i {iface} -j RETURN\n\
+             -A {chain} {established} -j ACCEPT\n\
+             -A {chain} -o {iface} -j DROP\n"
+        );
+        for acl in self.acls.iter().filter(|a| a.action == "drop") {
+            script.push_str(&self.acl_rules(acl, v6));
+        }
+        for acl in self.acls.iter().filter(|a| a.action != "drop") {
+            script.push_str(&self.acl_rules(acl, v6));
+        }
+        script.push_str(&format!("-A {chain} -j DROP\nCOMMIT\n"));
+        script
+    }
+
+    /// The script of the chains of the masquerade and of the forwarder.
+    fn nat_script(&self, v6: bool) -> String {
+        let iface = &self.iface;
+        let mut script = format!("*mangle\n:{} - [0:0]\n", ROUTER_MARK_CHAIN);
+        let new = "-m conntrack --ctstate NEW";
+        for pair in self.pairs.iter().filter(|p| p.masquerade) {
+            let Some(network) = self.destinations(&pair.destination, &pair.domains, v6) else {
+                continue;
+            };
+            let overlay = if v6 { "::/0" } else { "0.0.0.0/0" };
+            script.push_str(&format!(
+                "-A {} -i {} {} -s {} -d {} -j MARK --set-mark {:#x}\n",
+                ROUTER_MARK_CHAIN, iface, new, overlay, network, FW_MARK_MASQUERADE
+            ));
+            script.push_str(&format!(
+                "-A {} ! -i {} {} -s {} -d {} -j MARK --set-mark {:#x}\n",
+                ROUTER_MARK_CHAIN, iface, new, network, overlay, FW_MARK_MASQUERADE_RETURN
+            ));
+        }
+        script.push_str(&format!(
+            "COMMIT\n*nat\n:{} - [0:0]\n:{} - [0:0]\n",
+            ROUTER_NAT_CHAIN, ROUTER_DNS_CHAIN
+        ));
+        script.push_str(&format!(
+            "-A {} ! -o lo -m mark --mark {:#x} -j MASQUERADE\n",
+            ROUTER_NAT_CHAIN, FW_MARK_MASQUERADE
+        ));
+        script.push_str(&format!(
+            "-A {} -o {} -m mark --mark {:#x} -j MASQUERADE\n",
+            ROUTER_NAT_CHAIN, iface, FW_MARK_MASQUERADE_RETURN
+        ));
+        if let Some(local) = self.forwarder.as_ref().filter(|_| !v6) {
+            for protocol in ["udp", "tcp"] {
+                script.push_str(&format!(
+                    "-A {} -i {} -d {} -p {} --dport {} -j DNAT --to-destination {}:{}\n",
+                    ROUTER_DNS_CHAIN,
+                    iface,
+                    local,
+                    protocol,
+                    crate::dns::FORWARDER_CLIENT_PORT,
+                    local,
+                    crate::dns::forwarder_server_port()
+                ));
+            }
+        }
+        script.push_str("COMMIT\n");
+        script
+    }
+
+    /// Fills the chains and hooks them into the ones of the host. The filter
+    /// goes first, so nothing is forwarded that it does not allow.
+    fn apply(&self) -> Result<(), String> {
+        self.apply_family("iptables", false)?;
+        if std::path::Path::new("/proc/net/if_inet6").exists() {
+            self.apply_family("ip6tables", true)?;
+        }
+        Ok(())
+    }
+
+    fn apply_family(&self, tool: &str, v6: bool) -> Result<(), String> {
+        restore_iptables(tool, &self.filter_script(v6))?;
+        hook_iptables(tool, "filter", "FORWARD", ROUTER_CHAIN)?;
+        let nat = restore_iptables(tool, &self.nat_script(v6)).and_then(|()| {
+            ROUTER_NAT_HOOKS
+                .iter()
+                .try_for_each(|(table, hook, chain)| hook_iptables(tool, table, hook, chain))
+        });
+        match nat {
+            // Many kernels have no NAT for IPv6: the routes work without it.
+            Err(e) if v6 => {
+                if self.pairs.iter().any(|p| p.masquerade && p.destination.contains(':')) {
+                    eprintln!("  router: no masquerade for IPv6: {}", e);
+                }
+                Ok(())
+            }
+            other => other,
+        }
+    }
+}
+
+/// Removes the chains of the routing with iptables.
+fn remove_iptables_router() {
+    for tool in ["iptables", "ip6tables"] {
+        for (table, hook, chain) in
+            ROUTER_NAT_HOOKS.into_iter().chain([("filter", "FORWARD", ROUTER_CHAIN)])
+        {
+            run_quiet(tool, &["-w", "-t", table, "-D", hook, "-j", chain]);
+            run_quiet(tool, &["-w", "-t", table, "-F", chain]);
+            run_quiet(tool, &["-w", "-t", table, "-X", chain]);
+        }
+    }
 }
 
 /// Applies the routing of the networks that this peer serves.
@@ -1110,18 +1337,61 @@ pub fn apply_router(
     family6: bool,
     forwarder: Option<&str>,
 ) -> Result<(), String> {
-    if !pairs.is_empty() {
-        enable_ip_forwarding(family6);
+    let mut result = Err("neither nft nor iptables is available for the router".to_string());
+    if nft_available() {
+        result = run_nft_script(&router_script(pairs, acls, iface, family6, forwarder));
+        if result.is_ok() {
+            let had_iptables = IPTABLES_ROUTER
+                .lock()
+                .map(|mut current| current.take().is_some())
+                .unwrap_or(false);
+            if had_iptables {
+                remove_iptables_router();
+            }
+        }
     }
-    if !nft_available() {
-        // TODO(router-iptables): the iptables fallback of the NAT and the
-        // route ACLs, for the routers that do not have nftables.
-        return Err("neither nft nor iptables is available for the router".to_string());
+    if result.is_err() && iptables_available() {
+        let mut current = IPTABLES_ROUTER.lock().map_err(|e| e.to_string())?;
+        let router = IptablesRouter {
+            pairs: pairs.to_vec(),
+            acls: acls.to_vec(),
+            iface: iface.to_string(),
+            forwarder: forwarder.map(str::to_string),
+            resolved: current.take().map(|r| r.resolved).unwrap_or_default(),
+        };
+        result = router.apply();
+        if result.is_ok() {
+            *current = Some(router);
+            drop(current);
+            remove_nft_router();
+        } else {
+            remove_iptables_router();
+        }
     }
+    // The networks are only opened once their rules are in place.
+    match &result {
+        Ok(()) if !pairs.is_empty() => enable_ip_forwarding(family6),
+        Ok(()) => {}
+        Err(_) => disable_ip_forwarding(),
+    }
+    result
+}
 
+/// The nftables script of the table of the routing peer, which is replaced in
+/// the same transaction.
+fn router_script(
+    pairs: &[RouterPair],
+    acls: &[RouteAcl],
+    iface: &str,
+    family6: bool,
+    forwarder: Option<&str>,
+) -> String {
     let masq: Vec<&RouterPair> = pairs.iter().filter(|p| p.masquerade).collect();
     let mut script = String::new();
-    script.push_str(&format!("table inet {} {{\n", ROUTER_TABLE));
+    script.push_str(&format!(
+        "table inet {0}\ndelete table inet {0}\ntable inet {0} {{\n",
+        ROUTER_TABLE
+    ));
 
     // The sets of the addresses that the domains of the routes resolve to: the
     // forwarder fills them as it answers, and the NAT and the ACLs of the
@@ -1237,18 +1507,11 @@ pub fn apply_router(
 
     script.push_str("}\n");
 
-    // Idempotency: the table is deleted first, so a second run (an update of
-    // the map) replaces the state instead of failing.
-    let _ = Command::new("nft")
-        .args(["-w", "delete", "table", "inet", ROUTER_TABLE])
-        .stdout(Stdio::Null)
-        .stderr(Stdio::Null)
-        .status();
-    run_nft_script(&script).map_err(|e| format!("router: {}", e))
+    script
 }
 
-/// Removes the routing of the routed networks and restores the forwarding.
-pub fn teardown_router() {
+/// Removes the nftables table of the router, when present.
+fn remove_nft_router() {
     if nft_available() {
         let _ = Command::new("nft")
             .args(["delete", "table", "inet", ROUTER_TABLE])
@@ -1256,22 +1519,14 @@ pub fn teardown_router() {
             .stderr(Stdio::Null)
             .status();
     }
-    if iptables_available() {
-        let _ = Command::new("iptables")
-            .args(["-w", "-t", "nat", "-D", "POSTROUTING", "-j", ROUTER_NAT_CHAIN])
-            .stdout(Stdio::Null)
-            .stderr(Stdio::Null)
-            .status();
-        let _ = Command::new("iptables")
-            .args(["-w", "-t", "nat", "-F", ROUTER_NAT_CHAIN])
-            .stdout(Stdio::Null)
-            .stderr(Stdio::Null)
-            .status();
-        let _ = Command::new("iptables")
-            .args(["-w", "-t", "nat", "-X", ROUTER_NAT_CHAIN])
-            .stdout(Stdio::Null)
-            .stderr(Stdio::Null)
-            .status();
+}
+
+/// Removes the routing of the routed networks and restores the forwarding.
+pub fn teardown_router() {
+    remove_nft_router();
+    if let Ok(mut current) = IPTABLES_ROUTER.lock() {
+        *current = None;
+        remove_iptables_router();
     }
     disable_ip_forwarding();
 }
@@ -1285,6 +1540,16 @@ pub fn teardown_router() {
 /// stale addresses behind when the table is rebuilt, and both families are
 /// written so a name that resolves to both is whole.
 pub fn update_domain_set(name: &str, addrs: &[std::net::IpAddr]) {
+    if let Ok(mut current) = IPTABLES_ROUTER.lock() {
+        if let Some(router) = current.as_mut() {
+            if router.set_resolved(name, addrs) {
+                if let Err(e) = router.apply() {
+                    eprintln!("  router: {}", e);
+                }
+            }
+            return;
+        }
+    }
     if !nft_available() {
         return;
     }
@@ -1343,6 +1608,112 @@ fn run_script(program: &str, args: &[&str], script: &str) -> Result<(), String> 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn iptables_router(domains: &[&str]) -> IptablesRouter {
+        let domains: Vec<String> = domains.iter().map(|d| d.to_string()).collect();
+        let acl = |action: &str, ports: &[&str]| RouteAcl {
+            sources: vec!["100.64.0.2/32".into(), "100.64.0.3/32".into()],
+            destination: if domains.is_empty() { "10.9.0.0/24".into() } else { String::new() },
+            protocol: "tcp".into(),
+            ports: ports.iter().map(|p| p.to_string()).collect(),
+            action: action.into(),
+            domains: domains.clone(),
+        };
+        IptablesRouter {
+            pairs: vec![RouterPair {
+                source: "0.0.0.0/0".into(),
+                destination: "10.9.0.0/24".into(),
+                masquerade: true,
+                domains: domains.clone(),
+            }],
+            acls: vec![acl("accept", &["80", "1000-2000"]), acl("drop", &["22"])],
+            iface: "nb0".into(),
+            forwarder: None,
+            resolved: Default::default(),
+        }
+    }
+
+    /// Without ports a rule is for every port of its protocol.
+    #[test]
+    fn the_route_rules_name_the_protocol_with_and_without_ports() {
+        let rule = |protocol: &str, ports: &[&str], v6: bool| {
+            let (source, destination) =
+                if v6 { ("fd00::2/128", "fd01::/64") } else { ("100.64.0.2/32", "10.9.0.0/24") };
+            let text = route_acl_rule(&RouteAcl {
+                sources: vec![source.into()],
+                destination: destination.into(),
+                protocol: protocol.into(),
+                ports: ports.iter().map(|p| p.to_string()).collect(),
+                action: "accept".into(),
+                domains: Vec::new(),
+            });
+            text.trim().split_once(&format!("daddr {} ", destination)).unwrap().1.to_string()
+        };
+        assert_eq!(rule("tcp", &[], false), "meta l4proto 6 accept");
+        assert_eq!(rule("udp", &[], true), "meta l4proto 17 accept");
+        assert_eq!(rule("tcp", &["80"], false), "tcp dport 80 accept");
+        assert_eq!(rule("udp", &["53", "1000-2000"], false), "udp dport { 53, 1000-2000 } accept");
+        assert_eq!(rule("icmp", &[], false), "meta l4proto 1 accept");
+        assert_eq!(rule("icmp", &[], true), "meta l4proto 58 accept");
+        assert_eq!(rule("", &[], false), "accept");
+    }
+
+    #[test]
+    fn a_routed_network_is_filtered_and_masqueraded_with_iptables() {
+        let router = iptables_router(&[]);
+        let filter = router.filter_script(false);
+        let rules: Vec<&str> = filter.lines().skip(6).collect();
+        assert_eq!(
+            rules,
+            [
+                "-A TNB_ROUTER -s 100.64.0.2/32,100.64.0.3/32 -d 10.9.0.0/24 -p tcp --dport 22 -j DROP",
+                "-A TNB_ROUTER -s 100.64.0.2/32,100.64.0.3/32 -d 10.9.0.0/24 -p tcp --dport 80 -j ACCEPT",
+                "-A TNB_ROUTER -s 100.64.0.2/32,100.64.0.3/32 -d 10.9.0.0/24 -p tcp --dport 1000:2000 -j ACCEPT",
+                "-A TNB_ROUTER -j DROP",
+                "COMMIT",
+            ]
+        );
+        let nat = router.nat_script(false);
+        assert!(nat.contains(
+            "-A TNB_ROUTER_MARK -i nb0 -m conntrack --ctstate NEW -s 0.0.0.0/0 -d 10.9.0.0/24 -j MARK --set-mark 0x1bd21\n"
+        ));
+        assert!(nat.contains("-A TNB_ROUTER_NAT ! -o lo -m mark --mark 0x1bd21 -j MASQUERADE\n"));
+        // The rules of IPv4 have no place in the chains of IPv6.
+        assert_eq!(router.filter_script(true).lines().skip(6).next(), Some("-A TNB_ROUTER -j DROP"));
+        assert!(!router.nat_script(true).contains("10.9.0.0"));
+    }
+
+    #[test]
+    fn a_routed_domain_is_open_once_it_is_resolved_with_iptables() {
+        let mut router = iptables_router(&["example.org"]);
+        assert!(!router.filter_script(false).contains("-s 100.64"));
+        router.resolved.insert(
+            domain_set_name(&["example.org".to_string()]),
+            vec!["192.0.2.7".parse().unwrap(), "2001:db8::7".parse().unwrap()],
+        );
+        assert!(router.filter_script(false).contains("-d 192.0.2.7 -p tcp --dport 80 -j ACCEPT\n"));
+        assert!(router.nat_script(false).contains("-d 192.0.2.7 -j MARK"));
+        assert!(router.nat_script(true).contains("-d 2001:db8::7 -j MARK"));
+    }
+
+    #[test]
+    fn an_unchanged_domain_set_is_not_applied_again() {
+        let mut router = iptables_router(&[]);
+        let one: std::net::IpAddr = "192.0.2.7".parse().unwrap();
+        let two: std::net::IpAddr = "192.0.2.8".parse().unwrap();
+        assert!(router.set_resolved("nb-test", &[one]));
+        assert!(!router.set_resolved("nb-test", &[one]));
+        assert!(router.set_resolved("nb-test", &[one, two]));
+        assert!(router.resolved["nb-test"].contains(&two));
+    }
+
+    #[test]
+    fn the_table_of_the_router_is_replaced_in_one_step() {
+        let script = router_script(&[], &[], "nb0", false, None);
+        assert!(script.starts_with(
+            "table inet thinnetbird_router\ndelete table inet thinnetbird_router\ntable inet thinnetbird_router {\n"
+        ));
+    }
 
     fn allow_all() -> FirewallRule {
         FirewallRule {

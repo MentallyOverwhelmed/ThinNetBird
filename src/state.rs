@@ -45,6 +45,8 @@ pub struct State {
     pub peers: Vec<PeerState>,
     /// Whether the client is connected.
     pub connected: bool,
+    /// Whether the tunnel runs in this program and not in the kernel.
+    pub userspace: bool,
     /// Whether the SSH server is enabled.
     pub ssh_enabled: bool,
     /// Whether the client acts as an exit node.
@@ -201,6 +203,7 @@ impl State {
             routes,
             peers,
             connected: get("connected") == "true",
+            userspace: get("userspace") == "true",
             ssh_enabled: get("ssh_enabled") == "true",
             exit_node: get("exit_node") == "true",
             firewall: get("firewall") == "true",
@@ -246,6 +249,7 @@ impl State {
         put("routes", &self.join_routes());
         put("peers", &self.join_peers());
         put("connected", if self.connected { "true" } else { "false" });
+        put("userspace", if self.userspace { "true" } else { "false" });
         put("ssh_enabled", if self.ssh_enabled { "true" } else { "false" });
         put("exit_node", if self.exit_node { "true" } else { "false" });
         put("firewall", if self.firewall { "true" } else { "false" });
@@ -409,6 +413,68 @@ fn private_dir(dir: &Path) -> std::io::Result<()> {
     std::fs::create_dir_all(dir)
 }
 
+/// The file that a running client keeps locked, with its process id.
+fn running_path(state_path: &Path) -> PathBuf {
+    let dir = state_path.parent().unwrap_or(Path::new("."));
+    dir.join("client.pid")
+}
+
+/// Takes the lock of a file, when nobody holds it.
+fn try_lock(file: &std::fs::File) -> bool {
+    use std::os::fd::AsRawFd;
+    unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) == 0 }
+}
+
+/// Marks this process as the running client, for the `down` of another one.
+///
+/// The mark lasts as long as the returned file: the kernel frees the lock when
+/// the process ends, however it ends, so a mark is never stale. The error is
+/// `WouldBlock` when another client holds it.
+pub fn mark_running(state_path: &Path) -> std::io::Result<std::fs::File> {
+    let path = running_path(state_path);
+    if let Some(dir) = path.parent() {
+        private_dir(dir)?;
+    }
+    let mut file = std::fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(path)?;
+    if !try_lock(&file) {
+        return Err(std::io::Error::last_os_error());
+    }
+    file.set_len(0)?;
+    write!(file, "{}", std::process::id())?;
+    Ok(file)
+}
+
+/// Asks the running client to stop and waits until it did.
+///
+/// `None` when no client runs, otherwise whether it ended within `limit`.
+pub fn stop_running(state_path: &Path, limit: std::time::Duration) -> Option<bool> {
+    let mut file = std::fs::File::open(running_path(state_path)).ok()?;
+    if try_lock(&file) {
+        return None;
+    }
+    let mut text = String::new();
+    let _ = file.read_to_string(&mut text);
+    let Ok(pid) = text.trim_ascii().parse::<libc::pid_t>() else { return Some(false) };
+    // Seen from another pid namespace the number may belong to any process.
+    let name = |pid: &str| std::fs::read(format!("/proc/{}/comm", pid)).ok();
+    if pid < 1 || name(&pid.to_string()).is_none_or(|n| Some(n) != name("self")) {
+        return Some(false);
+    }
+    unsafe { libc::kill(pid, libc::SIGTERM) };
+    let end = std::time::Instant::now() + limit;
+    while !try_lock(&file) {
+        if std::time::Instant::now() >= end {
+            return Some(false);
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+    Some(true)
+}
+
 /// The file that a new text is written to before it takes the place of the old.
 fn temp_path(path: &Path) -> PathBuf {
     let mut name = path.as_os_str().to_owned();
@@ -422,7 +488,7 @@ fn temp_path(path: &Path) -> PathBuf {
 /// reader or a power loss finds the old text or the new one, never a part of
 /// it. A file that has the text already is not written again. With `sync` the
 /// call waits until the text is on the disk; a `secret` is for its owner only.
-fn replace_file(path: &Path, text: &str, secret: bool, sync: bool) -> std::io::Result<()> {
+pub fn replace_file(path: &Path, text: &str, secret: bool, sync: bool) -> std::io::Result<()> {
     // The rename has to replace the file, not a link that points to it.
     let path = match std::fs::read_link(path) {
         Ok(target) => path.parent().unwrap_or(Path::new("")).join(target),
@@ -672,6 +738,29 @@ impl HostState {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Only one process is the running client, and the mark goes with it.
+    #[test]
+    fn the_running_client_holds_the_mark() {
+        let dir = std::env::temp_dir().join("tnb-running-test");
+        let _ = std::fs::create_dir_all(&dir);
+        let path = dir.join("state.conf");
+        let limit = std::time::Duration::ZERO;
+        assert_eq!(stop_running(&dir.join("none").join("state.conf"), limit), None);
+        let mark = mark_running(&path).expect("the mark is taken");
+        assert_eq!(mark_running(&path).unwrap_err().kind(), std::io::ErrorKind::WouldBlock);
+        assert_eq!(
+            std::fs::read_to_string(running_path(&path)).unwrap(),
+            std::process::id().to_string()
+        );
+        drop(mark);
+        assert_eq!(stop_running(&path, limit), None);
+        // A place that can not be written is not another client.
+        let _ = std::fs::write(dir.join("file"), "");
+        let error = mark_running(&dir.join("file").join("state.conf")).unwrap_err();
+        assert_ne!(error.kind(), std::io::ErrorKind::WouldBlock);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn host_state_round_trips_through_the_text() {

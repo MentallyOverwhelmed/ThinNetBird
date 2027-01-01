@@ -41,10 +41,7 @@ impl PeerKey {
     /// Generates a new key pair (equivalent to `wg genkey`).
     pub fn generate() -> Self {
         let mut bytes = [0u8; KEY_SIZE];
-        // getrandom(2) through libc, same as the Go client.
-        unsafe {
-            libc::getrandom(bytes.as_mut_ptr() as *mut libc::c_void, KEY_SIZE, 0);
-        }
+        crate::random::fill(&mut bytes);
         Self(bytes)
     }
 
@@ -82,9 +79,7 @@ impl PeerKey {
     /// Encrypts a message for the remote peer.
     pub fn seal(&self, remote_pub: &[u8; KEY_SIZE], msg: &[u8]) -> Vec<u8> {
         let mut nonce = [0u8; NONCE_SIZE];
-        unsafe {
-            libc::getrandom(nonce.as_mut_ptr() as *mut libc::c_void, NONCE_SIZE, 0);
-        }
+        crate::random::fill(&mut nonce);
         self.seal_with_nonce(remote_pub, msg, &nonce)
     }
 
@@ -119,9 +114,7 @@ impl PeerKey {
 /// The layout is the one of Go: `nonce(24) || tag(16) || ciphertext`.
 pub fn seal_with_key(key: &[u8; KEY_SIZE], msg: &[u8]) -> Vec<u8> {
     let mut nonce = [0u8; NONCE_SIZE];
-    unsafe {
-        libc::getrandom(nonce.as_mut_ptr() as *mut libc::c_void, NONCE_SIZE, 0);
-    }
+    crate::random::fill(&mut nonce);
     xsalsa::seal(key, &nonce, msg)
 }
 

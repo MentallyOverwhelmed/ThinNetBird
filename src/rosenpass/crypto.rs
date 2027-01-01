@@ -177,21 +177,7 @@ impl rand_core::RngCore for Random {
     }
 
     fn fill_bytes(&mut self, dest: &mut [u8]) {
-        let mut offset = 0;
-        while offset < dest.len() {
-            let n = unsafe {
-                libc::getrandom(
-                    dest[offset..].as_mut_ptr() as *mut libc::c_void,
-                    dest.len() - offset,
-                    0,
-                )
-            };
-            if n <= 0 {
-                // getrandom(2) failing is fatal for a key exchange.
-                panic!("getrandom failed");
-            }
-            offset += n as usize;
-        }
+        crate::random::fill(dest);
     }
 
     fn try_fill_bytes(&mut self, dest: &mut [u8]) -> Result<(), rand_core::Error> {

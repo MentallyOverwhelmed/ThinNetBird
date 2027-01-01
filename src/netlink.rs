@@ -113,28 +113,12 @@ impl Layout {
         peer_keepalive: 5,
         peer_allowed_ip: 9,
         peer_preshared_key: 2,
-        peer_flags: 10,
+        peer_flags: 3,
         fwmark: 7,
     };
 
-    /// The layout of the old out-of-tree modules: generic netlink with the
-    /// original attribute numbers.
-    pub const OLD: Layout = Layout {
-        ynl: false,
-        ifname: 1,
-        private_key: 2,
-        listen_port: 3,
-        peers: 5,
-        peer_public_key: 1,
-        peer_endpoint: 3,
-        peer_keepalive: 4,
-        peer_allowed_ip: 5,
-        peer_preshared_key: 2,
-        peer_flags: 6,
-        fwmark: 4,
-    };
-
-    /// Every layout the client knows, in the order they are probed.
+    /// Every layout the client knows, in the order they are probed: the one of
+    /// the kernel is the first.
     pub fn variants() -> Vec<Layout> {
         let mut out = Vec::new();
         for ynl in [false, true] {
@@ -147,7 +131,7 @@ impl Layout {
                     (1, 3, 4, 5),
                     (1, 2, 3, 5),
                 ] {
-                    for flags in [10u16, 3, 6, 0] {
+                    for flags in [3u16, 10, 6, 0] {
                         for fwmark in [7u16, 4, 5, 0] {
                             out.push(Layout {
                                 ynl,
@@ -218,11 +202,12 @@ fn open_netlink_proto(proto: libc::c_int) -> io::Result<i32> {
     if fd < 0 {
         return Err(io::Error::last_os_error());
     }
+    let fd = Fd(fd);
     let mut addr: libc::sockaddr_nl = unsafe { std::mem::zeroed() };
     addr.nl_family = libc::AF_NETLINK as u16;
     if unsafe {
         libc::bind(
-            fd,
+            fd.0,
             &addr as *const libc::sockaddr_nl as *const libc::sockaddr,
             std::mem::size_of::<libc::sockaddr_nl>() as u32,
         )
@@ -237,14 +222,16 @@ fn open_netlink_proto(proto: libc::c_int) -> io::Result<i32> {
     let bufsize: libc::c_int = 1 << 20;
     unsafe {
         libc::setsockopt(
-            fd,
+            fd.0,
             libc::SOL_SOCKET,
             libc::SO_RCVBUF,
             &bufsize as *const libc::c_int as *const libc::c_void,
             std::mem::size_of::<libc::c_int>() as libc::socklen_t,
         );
     }
-    Ok(fd)
+    let raw = fd.0;
+    std::mem::forget(fd);
+    Ok(raw)
 }
 
 pub fn recv_timeout(fd: i32, buf: &mut [u8], secs: u32) -> io::Result<usize> {
@@ -293,38 +280,47 @@ fn send_dump(fd: i32, msg: &[u8], _seq: u32) -> io::Result<Vec<Vec<u8>>> {
     let mut out = Vec::new();
     let mut buf = vec![0u8; 16384];
     loop {
-        let n = match recv_timeout(fd, &mut buf, 2) {
-            Ok(n) => n,
-            // The timeout ends the dump: the kernel does not always send
-            // the NLMSG_DONE message.
-            Err(e) if e.kind() == io::ErrorKind::WouldBlock => break,
-            Err(e) => return Err(e),
-        };
-        if n < 16 {
-            break;
-        }
-        let mtype = u16::from_ne_bytes([buf[4], buf[5]]);
-        if mtype == 2 {
-            // NLMSG_ERROR: the errno comes in the first 4 bytes.
-            if n < 20 {
-                break;
-            }
-            let errno = i32::from_ne_bytes([buf[16], buf[17], buf[18], buf[19]]);
-            if errno != 0 {
-                return Err(io::Error::from_raw_os_error(-errno));
-            }
-            break;
-        }
-        if mtype == 3 {
-            // NLMSG_DONE
-            break;
-        }
-        out.push(buf[16..n].to_vec());
-        if out.len() > 128 {
-            break;
+        let n = recv_timeout(fd, &mut buf, 2)?;
+        if read_dump(&buf[..n], &mut out)? {
+            return Ok(out);
         }
     }
-    Ok(out)
+}
+
+/// Reads the messages of one datagram of a dump, and returns whether it was
+/// the last one.
+///
+/// The kernel puts the end of the dump into the datagram of the last message.
+fn read_dump(mut data: &[u8], out: &mut Vec<Vec<u8>>) -> io::Result<bool> {
+    const NLMSG_ERROR: u16 = 2;
+    const NLMSG_DONE: u16 = 3;
+    const NLM_F_DUMP_INTR: u16 = 0x10;
+    while data.len() >= 16 {
+        let len = u32::from_ne_bytes([data[0], data[1], data[2], data[3]]) as usize;
+        if len < 16 || len > data.len() {
+            return Err(io::ErrorKind::InvalidData.into());
+        }
+        let ty = u16::from_ne_bytes([data[4], data[5]]);
+        let flags = u16::from_ne_bytes([data[6], data[7]]);
+        let body = &data[16..len];
+        if flags & NLM_F_DUMP_INTR != 0 {
+            // The device changed meanwhile, so the list may have gaps.
+            return Err(io::ErrorKind::Interrupted.into());
+        }
+        if ty == NLMSG_ERROR || ty == NLMSG_DONE {
+            let errno = match body.get(..4) {
+                Some(b) => i32::from_ne_bytes([b[0], b[1], b[2], b[3]]),
+                None => 0,
+            };
+            if errno < 0 {
+                return Err(io::Error::from_raw_os_error(-errno));
+            }
+            return Ok(true);
+        }
+        out.push(body.to_vec());
+        data = &data[((len + 3) & !3).min(data.len())..];
+    }
+    Ok(false)
 }
 
 /// One `RTM_GETROUTE` lookup, as the control plane sees it.
@@ -510,7 +506,7 @@ fn send_and_wait(fd: i32, msg: &[u8], seq: u32) -> io::Result<i32> {
             if n < 20 {
                 return Err(io::Error::new(io::ErrorKind::InvalidData, "error without errno"));
             }
-            let errno = i32::from_le_bytes([rbuf[16], rbuf[17], rbuf[18], rbuf[19]]);
+            let errno = i32::from_ne_bytes([rbuf[16], rbuf[17], rbuf[18], rbuf[19]]);
             return Ok(if errno == 0 { 0 } else { -errno });
         }
         let rseq = u32::from_ne_bytes([rbuf[8], rbuf[9], rbuf[10], rbuf[11]]);
@@ -562,7 +558,7 @@ fn genl_message_with(
     let mut payload = Vec::with_capacity(4 + attrs.len());
     payload.push(cmd);
     payload.push(WG_GENL_VERSION);
-    payload.extend_from_slice(&0u16.to_le_bytes());
+    payload.extend_from_slice(&0u16.to_ne_bytes());
     payload.extend_from_slice(attrs);
 
     let mut msg = Vec::with_capacity(16 + payload.len());
@@ -608,7 +604,7 @@ fn wireguard_family_id() -> io::Result<u16> {
     let mut payload = Vec::new();
     payload.push(CTRL_CMD_GETFAMILY);
     payload.push(1);
-    payload.extend_from_slice(&0u16.to_le_bytes());
+    payload.extend_from_slice(&0u16.to_ne_bytes());
     payload.extend_from_slice(&attr);
 
     let mut msg = Vec::new();
@@ -660,7 +656,7 @@ fn wireguard_family_id() -> io::Result<u16> {
             break;
         }
         if aty == CTRL_ATTR_FAMILY_ID && alen >= 6 {
-            return Ok(u16::from_le_bytes([rbuf[off + 4], rbuf[off + 5]]));
+            return Ok(u16::from_ne_bytes([rbuf[off + 4], rbuf[off + 5]]));
         }
         off += (alen + 3) & !3;
     }
@@ -674,7 +670,7 @@ fn wireguard_family_id() -> io::Result<u16> {
 
 /// Creates the WireGuard interface `ifname` via RTM_NEWLINK (works on all
 /// modern kernels, including those using the legacy layout).
-pub fn create_interface(ifname: &str) -> io::Result<u32> {
+pub fn create_interface(ifname: &str) -> io::Result<()> {
     // RTM_NEWLINK goes over NETLINK_ROUTE, not NETLINK_GENERIC.
     let fd = Fd(open_netlink_route()?);
     let mut attrs = Vec::new();
@@ -740,7 +736,7 @@ pub fn create_interface(ifname: &str) -> io::Result<u32> {
                 "short rtnetlink error response",
             ));
         }
-        let errno = i32::from_le_bytes([rbuf[16], rbuf[17], rbuf[18], rbuf[19]]);
+        let errno = i32::from_ne_bytes([rbuf[16], rbuf[17], rbuf[18], rbuf[19]]);
         if errno != 0 {
             // EEXIST: the interface already exists (client restart). It is
             // reconfigured; not an error. NOTE: in NLMSG_ERROR the errno is
@@ -748,22 +744,10 @@ pub fn create_interface(ifname: &str) -> io::Result<u32> {
             if errno != -(libc::EEXIST as i32) {
                 return Err(io::Error::from_raw_os_error(-errno));
             }
-            return Ok(0);
         }
     }
-    // The RTM_NEWLINK reply carries the ifinfomsg: ifi_index is at offset 4
-    // of the ifinfomsg (family u8, pad u8, type u16, index i32), i.e.
-    // at offset 20 of the buffer.
-    if n >= 32 {
-        let idx = i32::from_ne_bytes([rbuf[20], rbuf[21], rbuf[22], rbuf[23]]);
-        if idx > 0 {
-            return Ok(idx as u32);
-        }
-    }
-    Ok(0)
+    Ok(())
 }
-
-
 
 /// Searches a netlink dump for the index of the interface with this name.
 /// Deletes an interface (RTM_DELLINK).
@@ -937,7 +921,7 @@ pub fn peer_handshakes(layout: Layout, ifname: &str) -> io::Result<Vec<([u8; 32]
     let mut out = Vec::new();
     for peer in device_peers(layout, ifname)? {
         let mut key = None;
-        let mut handshake = 0i64;
+        let mut handshake = None;
         for (ty, val) in peer {
             if ty == PEER_PUBLIC_KEY && val.len() >= 32 {
                 let mut k = [0u8; 32];
@@ -946,10 +930,12 @@ pub fn peer_handshakes(layout: Layout, ifname: &str) -> io::Result<Vec<([u8; 32]
             } else if ty == PEER_LAST_HANDSHAKE && val.len() >= 16 {
                 let mut secs = [0u8; 8];
                 secs.copy_from_slice(&val[..8]);
-                handshake = i64::from_ne_bytes(secs);
+                handshake = Some(i64::from_ne_bytes(secs));
             }
         }
-        if let Some(k) = key {
+        // The rest of a peer whose addresses do not fit in one message has
+        // the key again, but not the handshake.
+        if let (Some(k), Some(handshake)) = (key, handshake) {
             out.push((k, handshake));
         }
     }
@@ -989,7 +975,7 @@ pub fn detect_layout(
         let port_ok = device_attrs(layout, ifname)
             .map(|attrs| {
                 attrs.iter().any(|(t, v)| {
-                    *t == layout.listen_port && v.len() == 2 && v == &listen_port.to_le_bytes()
+                    *t == layout.listen_port && v.len() == 2 && v == &listen_port.to_ne_bytes()
                 })
             })
             .unwrap_or(false);
@@ -999,33 +985,40 @@ pub fn detect_layout(
         if set_peers(layout, ifname, std::slice::from_ref(&probe)).is_err() {
             continue;
         }
-        let peers = match device_peers(layout, ifname) {
-            Ok(p) => p,
-            Err(_) => continue,
-        };
-        let found = peers.iter().any(|attrs| {
-            let has_key = attrs
-                .iter()
-                .any(|(t, v)| *t == layout.peer_public_key && v.len() == 32 && v == &probe_key);
-            let has_endpoint = attrs
-                .iter()
-                .any(|(t, v)| *t == layout.peer_endpoint && v.len() >= 16);
-            let has_keepalive = attrs
-                .iter()
-                .any(|(t, v)| *t == layout.peer_keepalive && v.len() == 2);
-            let has_allowed = attrs
-                .iter()
-                .any(|(t, v)| *t == layout.peer_allowed_ip && !v.is_empty());
-            has_key && has_endpoint && has_keepalive && has_allowed
+        let peers = device_peers(layout, ifname);
+        let found = peers.as_ref().is_ok_and(|peers| {
+            peers.iter().any(|attrs| {
+                let has_key = attrs.iter().any(|(t, v)| {
+                    *t == layout.peer_public_key && v.len() == 32 && v == &probe_key
+                });
+                let has_endpoint = attrs
+                    .iter()
+                    .any(|(t, v)| *t == layout.peer_endpoint && v.len() >= 16);
+                let has_keepalive = attrs
+                    .iter()
+                    .any(|(t, v)| *t == layout.peer_keepalive && v.len() == 2);
+                let has_allowed = attrs
+                    .iter()
+                    .any(|(t, v)| *t == layout.peer_allowed_ip && !v.is_empty());
+                has_key && has_endpoint && has_keepalive && has_allowed
+            })
         });
+        if remove_peer(layout, ifname, &probe_key).is_err() {
+            // A layout without the flags attribute cannot remove a peer:
+            // recreating the device drops the probe peer.
+            delete_interface(ifname)?;
+            create_interface(ifname)?;
+            set_device(layout, ifname, priv_key, listen_port)?;
+        }
         if !found {
             continue;
         }
-        // The probe peer is not needed anymore.
-        let _ = remove_peer(layout, ifname, &probe_key);
         return Ok(layout);
     }
-    Ok(Layout::OLD)
+    Err(io::Error::new(
+        io::ErrorKind::Unsupported,
+        "the module knows none of the layouts",
+    ))
 }
 
 /// Configures the interface: private key and listen port.
@@ -1041,7 +1034,7 @@ pub fn set_device(
     let mut attrs = Vec::new();
     attrs.extend_from_slice(&nlattr(layout.ifname, &nul_str(ifname)));
     attrs.extend_from_slice(&nlattr(layout.private_key, priv_key));
-    attrs.extend_from_slice(&nlattr(layout.listen_port, &listen_port.to_le_bytes()));
+    attrs.extend_from_slice(&nlattr(layout.listen_port, &listen_port.to_ne_bytes()));
 
     let seq = next_seq();
     let msg = if layout.ynl {
@@ -1151,7 +1144,7 @@ pub fn set_peers(layout: Layout, ifname: &str, peers: &[Peer]) -> io::Result<()>
             if p.keepalive > 0 {
                 one.extend_from_slice(&nlattr(
                     layout.peer_keepalive,
-                    &p.keepalive.to_le_bytes(),
+                    &p.keepalive.to_ne_bytes(),
                 ));
             }
             // The pre-shared key of the peer. The kernel module rejects a
@@ -1162,7 +1155,7 @@ pub fn set_peers(layout: Layout, ifname: &str, peers: &[Peer]) -> io::Result<()>
             }
             if layout.peer_flags != 0 {
                 // FLAGS: REPLACE_ALLOWEDIPS
-                one.extend_from_slice(&nlattr(layout.peer_flags, &2u32.to_le_bytes()));
+                one.extend_from_slice(&nlattr(layout.peer_flags, &2u32.to_ne_bytes()));
             }
             // ALLOWED IP: each one with FAMILY(1), ADDRESS(2), MASK(3).
             let mut ai = Vec::new();
@@ -1170,12 +1163,12 @@ pub fn set_peers(layout: Layout, ifname: &str, peers: &[Peer]) -> io::Result<()>
                 let mut one_ai = Vec::new();
                 match ip.addr {
                     IpAddr::V4(v4) => {
-                        one_ai.extend_from_slice(&nlattr(1, &2u16.to_le_bytes()));
+                        one_ai.extend_from_slice(&nlattr(1, &2u16.to_ne_bytes()));
                         one_ai.extend_from_slice(&nlattr(2, &v4.octets()));
                         one_ai.extend_from_slice(&nlattr(3, &[ip.prefix]));
                     }
                     IpAddr::V6(v6) => {
-                        one_ai.extend_from_slice(&nlattr(1, &10u16.to_le_bytes()));
+                        one_ai.extend_from_slice(&nlattr(1, &10u16.to_ne_bytes()));
                         one_ai.extend_from_slice(&nlattr(2, &v6.octets()));
                         one_ai.extend_from_slice(&nlattr(3, &[ip.prefix]));
                     }
@@ -1184,6 +1177,13 @@ pub fn set_peers(layout: Layout, ifname: &str, peers: &[Peer]) -> io::Result<()>
             }
             one.extend_from_slice(&nlattr_nested(layout.peer_allowed_ip, &ai));
             peers_attr.extend_from_slice(&nlattr_nested(0, &one));
+        }
+        // The length of an attribute has 16 bits.
+        if peers_attr.len() + 4 > u16::MAX as usize {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "too many allowed addresses for one peer",
+            ));
         }
         let mut attrs = Vec::new();
         attrs.extend_from_slice(&nlattr(layout.ifname, &nul_str(ifname)));
@@ -1225,7 +1225,7 @@ pub fn set_preshared_key(
         one.extend_from_slice(&nlattr(layout.peer_preshared_key, psk));
         // WGPEER_F_UPDATE_ONLY: do not create the peer when it is absent.
         if update_only && layout.peer_flags != 0 {
-            one.extend_from_slice(&nlattr(layout.peer_flags, &4u32.to_le_bytes()));
+            one.extend_from_slice(&nlattr(layout.peer_flags, &4u32.to_ne_bytes()));
         }
         let peers_attr = nlattr_nested(0, &one);
 
@@ -1286,20 +1286,22 @@ fn removal_attr(layout: Layout, public: &[u8; 32]) -> Vec<u8> {
 ///
 /// NOTE: in `sockaddr_in` the family is in HOST byte order (only the port is
 /// in network order). Using the wrong one makes the kernel silently ignore
-/// the endpoint.
+/// the endpoint, and so does another length than the one of the structure.
 fn encode_endpoint(ep: SocketAddr) -> Vec<u8> {
-    let mut v = Vec::with_capacity(20);
-    match ep.ip() {
-        IpAddr::V4(v4) => {
+    let mut v = Vec::with_capacity(28);
+    match ep {
+        SocketAddr::V4(v4) => {
             v.extend_from_slice(&2u16.to_ne_bytes()); // AF_INET
             v.extend_from_slice(&ep.port().to_be_bytes());
-            v.extend_from_slice(&v4.octets());
+            v.extend_from_slice(&v4.ip().octets());
             v.extend_from_slice(&[0u8; 8]);
         }
-        IpAddr::V6(v6) => {
+        SocketAddr::V6(v6) => {
             v.extend_from_slice(&10u16.to_ne_bytes()); // AF_INET6
             v.extend_from_slice(&ep.port().to_be_bytes());
-            v.extend_from_slice(&v6.octets());
+            v.extend_from_slice(&v6.flowinfo().to_be_bytes());
+            v.extend_from_slice(&v6.ip().octets());
+            v.extend_from_slice(&v6.scope_id().to_ne_bytes());
         }
     }
     v
@@ -1464,6 +1466,47 @@ fn _unused(_: Ipv4Addr, _: Ipv6Addr) {}
 mod tests {
     use super::*;
 
+    fn message(ty: u16, flags: u16, body: &[u8]) -> Vec<u8> {
+        let mut out = ((16 + body.len()) as u32).to_ne_bytes().to_vec();
+        out.extend_from_slice(&ty.to_ne_bytes());
+        out.extend_from_slice(&flags.to_ne_bytes());
+        out.extend_from_slice(&[0; 8]);
+        out.extend_from_slice(body);
+        out.resize(out.len().next_multiple_of(4), 0);
+        out
+    }
+
+    #[test]
+    fn the_end_of_a_dump_is_found_behind_the_last_message() {
+        let mut data = message(16, 2, b"first");
+        let mut out = Vec::new();
+        assert!(!read_dump(&data, &mut out).unwrap());
+        data.extend(message(16, 2, b"second"));
+        data.extend(message(3, 2, &0i32.to_ne_bytes()));
+        out.clear();
+        assert!(read_dump(&data, &mut out).unwrap());
+        assert_eq!(out, [b"first".to_vec(), b"second".to_vec()]);
+    }
+
+    #[test]
+    fn a_dump_that_is_not_complete_is_an_error() {
+        let mut out = Vec::new();
+        assert!(read_dump(&message(16, 0x12, b"part"), &mut out).is_err());
+        let failed = message(3, 2, &(-libc::ENODEV).to_ne_bytes());
+        let error = read_dump(&failed, &mut out).unwrap_err();
+        assert_eq!(error.raw_os_error(), Some(libc::ENODEV));
+        assert!(read_dump(&message(16, 2, b"cut off")[..20], &mut out).is_err());
+    }
+
+    /// The numbers of `linux/wireguard.h`.
+    #[test]
+    fn the_layout_of_the_kernel_is_probed_first() {
+        let first = Layout::variants()[0];
+        assert_eq!(first, Layout::NEW);
+        assert_eq!(first.peer_flags, 3);
+        assert_eq!(first.fwmark, 7);
+    }
+
     #[test]
     fn a_removed_peer_carries_the_remove_flag() {
         let key = [9u8; 32];
@@ -1477,5 +1520,21 @@ mod tests {
                 (Layout::NEW.peer_flags, 1u32.to_ne_bytes().to_vec()),
             ]
         );
+    }
+}
+
+#[cfg(test)]
+mod endpoint_tests {
+    use super::*;
+
+    #[test]
+    fn the_endpoints_have_the_size_of_their_structure() {
+        let v4 = encode_endpoint("192.0.2.1:51820".parse().unwrap());
+        assert_eq!(v4.len(), std::mem::size_of::<libc::sockaddr_in>());
+        let v6 = encode_endpoint("[fe80::1%3]:51820".parse().unwrap());
+        assert_eq!(v6.len(), std::mem::size_of::<libc::sockaddr_in6>());
+        let ip: Ipv6Addr = "fe80::1".parse().unwrap();
+        assert_eq!(v6[8..24], ip.octets());
+        assert_eq!(v6[24..], 3u32.to_ne_bytes());
     }
 }

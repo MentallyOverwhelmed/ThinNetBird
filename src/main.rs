@@ -12,6 +12,21 @@
 //!   thinnetbird version     [flags]   print the version
 //! ```
 
+// A build without some of the parts does not use all that they share.
+#![cfg_attr(
+    not(all(
+        feature = "userspace-wg",
+        feature = "rosenpass",
+        feature = "ssh",
+        feature = "socks",
+        feature = "portfwd",
+        feature = "oauth",
+        feature = "dns",
+        feature = "netmon"
+    )),
+    allow(dead_code, unused_variables, unused_imports)
+)]
+
 pub mod blake2;
 pub mod blake2b;
 pub mod cipher;
@@ -65,7 +80,10 @@ mod counting_alloc {
 }
 
 pub mod cli;
+#[cfg(feature = "dns")]
 pub mod dns;
+#[cfg(not(feature = "dns"))]
+pub use without::dns;
 pub mod client;
 pub mod conn;
 pub mod debug;
@@ -79,24 +97,45 @@ pub mod hpack_tables;
 pub mod ice;
 pub mod mgmt;
 pub mod nacl;
+#[cfg(feature = "oauth")]
 pub mod oauth;
+#[cfg(not(feature = "oauth"))]
+pub use without::oauth;
+#[cfg(feature = "portfwd")]
 pub mod portfwd;
+#[cfg(not(feature = "portfwd"))]
+pub use without::portfwd;
+#[cfg(feature = "socks")]
 pub mod socks;
+#[cfg(not(feature = "socks"))]
+pub use without::socks;
 pub mod netlink;
+#[cfg(feature = "netmon")]
 pub mod netmon;
+#[cfg(not(feature = "netmon"))]
+pub use without::netmon;
+pub mod random;
 pub mod relay;
 pub mod resolve;
+#[cfg(feature = "rosenpass")]
 pub mod rosenpass;
+#[cfg(not(feature = "rosenpass"))]
+pub use without::rosenpass;
 pub mod proc;
 pub mod selector;
+pub mod servers;
 pub mod thread;
 pub mod sha1;
 pub mod signal;
+#[cfg(feature = "ssh")]
 pub mod sshd;
+#[cfg(not(feature = "ssh"))]
+pub use without::sshd;
 pub mod state;
 pub mod stun;
 pub mod tls;
 pub mod wg;
+pub mod without;
 pub mod x25519;
 pub mod xsalsa;
 
@@ -111,7 +150,6 @@ pub mod sigpb {
     include!(concat!(env!("OUT_DIR"), "/signalexchange.rs"));
 }
 
-use std::sync::mpsc;
 use std::time::Duration;
 use std::time::Instant;
 
@@ -141,10 +179,10 @@ fn main() {
     let c = Cli::parse(&argv);
 
     // Short-lived commands restore the default SIGPIPE so `thinnetbird
-    // status | head` exits quietly. The daemon and `expose` (which keeps
+    // status | head` exits quietly. The daemon and `forward` (which keeps
     // proxy connections open) keep Rust's ignored SIGPIPE: a closed peer must
     // surface as EPIPE, not kill the process and skip cleanup.
-    if c.has("help") || c.has("h") || !matches!(c.command.as_str(), "up" | "expose") {
+    if c.has("help") || c.has("h") || !matches!(c.command.as_str(), "up" | "forward") {
         unsafe {
             libc::signal(libc::SIGPIPE, libc::SIG_DFL);
         }
@@ -156,6 +194,22 @@ fn main() {
         return;
     }
 
+    if let Some(part) = missing_part(&c, |name| std::env::var_os(name).is_some()) {
+        eprintln!("Error: this build has no {}", part);
+        std::process::exit(1);
+    }
+
+    match check_flags(&c) {
+        Ok(warnings) => {
+            for flag in warnings {
+                eprintln!("Warning: --{} has no effect in this client", flag);
+            }
+        }
+        Err(message) => {
+            eprintln!("{}", message);
+            std::process::exit(1);
+        }
+    }
     match c.command.as_str() {
         "up" => cmd_up(&c),
         "down" => cmd_down(&c),
@@ -163,6 +217,7 @@ fn main() {
         "logout" | "deregister" => cmd_logout(&c),
         "peers" => cmd_peers(&c),
         "expose" => cmd_expose(&c),
+        "forward" => cmd_forward(&c),
         "networks" | "routes" => cmd_networks(&c),
         "selftest" => cmd_selftest(),
         "version" => println!("thinnetbird {}", VERSION),
@@ -172,6 +227,49 @@ fn main() {
         // An unknown command never reaches here: `Cli::parse` refuses it.
         _ => print_help(&c),
     }
+}
+
+/// Checks the flags that cannot be honored: unsupported flags fail, while only
+/// harmless display filters are returned as warnings.
+fn check_flags(c: &Cli) -> Result<Vec<&'static str>, String> {
+    if let Some(flag) = c.unsupported().first() {
+        return Err(format!(
+            "Error: --{} is not supported in this client: it would have no effect",
+            flag
+        ));
+    }
+    if let Some(flag) = c.missing_protection().first() {
+        return Err(format!(
+            "Error: --{} is not supported: the port would be open without it",
+            flag
+        ));
+    }
+    Ok(c.without_effect())
+}
+
+/// The part that the command line or the environment asks for and that this
+/// build does not have, by the name of its feature.
+fn missing_part(c: &Cli, env: impl Fn(&str) -> bool) -> Option<&'static str> {
+    let up = c.command == "up";
+    let asked = [
+        (
+            cfg!(feature = "rosenpass"),
+            up && (c.has("enable-rosenpass") || c.has("rosenpass-permissive")),
+            "rosenpass",
+        ),
+        (cfg!(feature = "ssh"), up && c.has("allow-server-ssh"), "ssh"),
+        (cfg!(feature = "netmon"), up && c.has("network-monitor"), "netmon"),
+        (cfg!(feature = "socks"), up && env("NB_SOCKS5_LISTENER_PORT"), "socks"),
+        (
+            cfg!(feature = "portfwd"),
+            c.command == "forward" || (up && env("TNB_PORT_FORWARD")),
+            "portfwd",
+        ),
+    ];
+    asked
+        .into_iter()
+        .find(|(built, asked, _)| *asked && !built)
+        .map(|(_, _, name)| name)
 }
 
 /// Prints the help of a command.
@@ -184,6 +282,7 @@ fn print_help(c: &Cli) {
         ("login", _) => cli::usage_login(),
         ("logout", _) | ("deregister", _) => cli::usage_deregister(),
         ("expose", _) => cli::usage_expose(),
+        ("forward", _) => cli::usage_forward(),
         ("networks", _) | ("routes", _) => cli::usage_networks(),
         ("posture", _) => cli::usage_posture(),
         ("debug", "cpu") => cli::usage_debug_cpu(),
@@ -297,7 +396,7 @@ fn sync_only(host: &str, setup_key: &str, hostname: &str, state_path: &std::path
             }
         }
     };
-    let mut mgmt = match mgmt::MgmtClient::connect(host, 443, key) {
+    let mut mgmt = match mgmt::MgmtClient::connect(host, key) {
         Ok(m) => m,
         Err(e) => {
             eprintln!("sync failed: {}", e);
@@ -305,11 +404,11 @@ fn sync_only(host: &str, setup_key: &str, hostname: &str, state_path: &std::path
         }
     };
     let meta = mgmt::MgmtClient::peer_meta(hostname);
-    if let Err(e) = mgmt.login(setup_key, "", meta) {
+    if let Err(e) = mgmt.login(setup_key, "", meta.clone()) {
         eprintln!("login failed: {}", e);
         std::process::exit(1);
     }
-    let (sync, _stream) = match mgmt.sync_stream() {
+    let (sync, _stream) = match mgmt.sync_stream(&meta) {
         Ok(s) => s,
         Err(e) => {
             eprintln!("sync failed: {}", e);
@@ -335,7 +434,7 @@ fn options(c: &Cli) -> client::Options {
             .flag("wireguard-port")
             .and_then(|v| v.parse().ok())
             .unwrap_or(0),
-        disable_dns: c.has("disable-dns"),
+        disable_dns: c.has("disable-dns") || !cfg!(feature = "dns"),
         disable_firewall: c.has("disable-firewall"),
         disable_ipv6: c.has("disable-ipv6"),
         disable_client_routes: c.has("disable-client-routes"),
@@ -389,10 +488,21 @@ fn credentials(c: &Cli) -> (String, String) {
     let key = c
         .flag("setup-key")
         .map(|k| k.to_string())
-        .or_else(|| c.flag("setup-key-file").and_then(|f| std::fs::read_to_string(f).ok()))
+        .or_else(|| c.flag("setup-key-file").and_then(read_setup_key))
         .or_else(|| std::env::var("NB_SETUP_KEY").ok())
         .unwrap_or_default();
     (host, key)
+}
+
+/// Reads the setup key of a file, without the newline that editors add.
+fn read_setup_key(path: &str) -> Option<String> {
+    match std::fs::read_to_string(path) {
+        Ok(key) => Some(key.trim().to_string()),
+        Err(e) => {
+            eprintln!("setup key file {}: {}", path, e);
+            None
+        }
+    }
 }
 
 /// Connects to the network and brings the tunnel up.
@@ -409,7 +519,19 @@ fn cmd_up(c: &Cli) {
         libc::signal(libc::SIGTERM, on_stop_signal as *const () as libc::sighandler_t);
         libc::signal(libc::SIGINT, on_stop_signal as *const () as libc::sighandler_t);
     }
-    let (host, setup_key) = credentials(c);
+    let _running = match state::mark_running(&c.state_path()) {
+        Ok(mark) => Some(mark),
+        Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+            eprintln!("another client is already running on this state");
+            std::process::exit(1);
+        }
+        Err(e) => {
+            eprintln!("could not mark the client as running, `down` will not stop it: {}", e);
+            None
+        }
+    };
+    servers::load(&c.state_path());
+    let (host, mut setup_key) = credentials(c);
     let hostname = c
         .flag("hostname")
         .map(|h| h.to_string())
@@ -455,7 +577,14 @@ fn cmd_up(c: &Cli) {
         }
     }
     if setup_key.is_empty() && !restored {
+        if !cfg!(feature = "oauth") {
+            eprintln!("Error: a setup key is needed: this build has no oauth");
+            std::process::exit(1);
+        }
         eprintln!("no setup key: trying the device authorization flow");
+    }
+    if !cfg!(feature = "dns") && !c.has("disable-dns") {
+        eprintln!("dns: this build has no dns, the names of the network are not resolved");
     }
 
     // The key is never rotated.  On the management server a peer IS its public
@@ -474,7 +603,12 @@ fn cmd_up(c: &Cli) {
         if failures > 0 {
             let wait = client::top_reconnect_delay(failures);
             eprintln!("reconnecting in {} ms", wait.as_millis());
-            std::thread::sleep(wait);
+            sleep_unless(&STOP, wait);
+        }
+        if STOP.load(std::sync::atomic::Ordering::Relaxed) {
+            release_host(&opts, &c.state_path());
+            println!("stopped");
+            return;
         }
         let (mut c2, mut joined) = match client::up(
             &host,
@@ -485,6 +619,11 @@ fn cmd_up(c: &Cli) {
             restored,
         ) {
             Ok((c, j)) => (c, j),
+            Err(e) if e == client::NO_KERNEL_WIREGUARD => {
+                release_host(&opts, &c.state_path());
+                eprintln!("Error: {}", e);
+                std::process::exit(1);
+            }
             Err(e) => {
                 eprintln!("up failed: {}", e);
                 failures = failures.saturating_add(1);
@@ -493,8 +632,11 @@ fn cmd_up(c: &Cli) {
         };
         failures = 0;
         // The peer is registered now: the next reconnect uses its saved key
-        // and does not run the device authorization flow again.
+        // and does not run the device authorization flow again. The setup key
+        // has done its work: with it a peer that is deleted in the dashboard
+        // would register itself again.
         restored = true;
+        setup_key.clear();
 
         println!("connected to {}", host);
         println!("  interface : {}", c2.iface);
@@ -541,40 +683,9 @@ fn cmd_up(c: &Cli) {
             c2.send_offers();
         }
 
-        // The events of the relay server: the reader thread owns the
-        // connection, so the client only reads the events it sends.
-        let relay_events = c2
-            .relay_events
-            .take()
-            .unwrap_or_else(|| mpsc::channel().1);
-
-        // Port forwarding: a local port is forwarded to a remote address
-        // through the tunnel. The specification has the form
-        // `local_port:remote_host:remote_port`. It is an extra of
-        // ThinNetBird, not a flag of the official client, so it is read from
-        // the environment.
-        if let Ok(spec) = std::env::var("TNB_PORT_FORWARD") {
-            for s in spec.split(',') {
-                let s = s.trim();
-                if s.is_empty() {
-                    continue;
-                }
-                if let Err(e) = crate::portfwd::start(s) {
-                    eprintln!("  {}", e);
-                }
-            }
-        }
-
-        // SOCKS5 proxy: a local proxy that forwards through the tunnel. The
-        // official client exposes it through the same environment variable,
-        // so the surface stays the one of the official client.
-        if let Ok(port) = std::env::var("NB_SOCKS5_LISTENER_PORT") {
-            if let Ok(p) = port.parse::<u16>() {
-                if let Err(e) = crate::socks::start(p) {
-                    eprintln!("  {}", e);
-                }
-            }
-        }
+        // Both proxies go on listening when the tunnel is built again.
+        static PROXIES: std::sync::Once = std::sync::Once::new();
+        PROXIES.call_once(start_proxies);
 
         // The state file is refreshed while the client runs, so the status of
         // the peers stays up to date.
@@ -582,9 +693,6 @@ fn cmd_up(c: &Cli) {
         let state_path_for_closure = state_path.clone();
         let host = host.clone();
         let opts = opts.clone();
-        // Kept out of the closure: with --disable-firewall the client must not
-        // touch the router's firewall at all, not even to clean up after itself.
-        let disable_firewall = opts.disable_firewall;
         // Alongside the client, a line every 30 s with the net bytes the
         // process is holding, so a leak shows up in the log as a rising figure
         // instead of an inference from VmRSS.  It is started once for the whole
@@ -618,14 +726,13 @@ fn cmd_up(c: &Cli) {
         // route and lets the client renegotiate instead of tearing the tunnel
         // down. It is off on Linux unless `-N` enables it.
         let netmon_events = if opts.network_monitor {
-            Some(netmon::spawn())
+            Some(netmon::spawn(c2.stop.clone()))
         } else {
             None
         };
         client::run(
             &mut c2,
             events,
-            relay_events,
             netmon_events,
             run_for,
             Some(Box::new(move |c: &client::Client| {
@@ -647,23 +754,7 @@ fn cmd_up(c: &Cli) {
         // that is already gone.
         crate::sshd::stop();
         c2.stop_dataplane_dns();
-        // The networks that this peer served for the others go first: the
-        // masquerade, the route ACLs and the forwarding.
-        firewall::teardown_router();
-        firewall::flush_routes(&c2.iface);
-        // The rules, the table and the sysctls of the tunnel go away with the
-        // client.
-        firewall::cleanup_routing();
-        let _ = netlink::delete_interface(&c2.iface);
-        // The firewall is the last to go: it filters as long as there is an
-        // interface.
-        if !disable_firewall {
-            firewall::flush_firewall();
-        }
-        State::remove(&c.state_path());
-        // The host is clean again: the record of its changes is dropped with
-        // the other resources.
-        state::HostState::remove(&c.state_path());
+        release_host(&c2.options, &c.state_path());
 
         // A stop was asked for: the resources are released above and the
         // process ends here instead of reconnecting.
@@ -707,8 +798,43 @@ fn cmd_up(c: &Cli) {
         // this one keeps trying with its backoff instead of exiting.
         reconnects += 1;
         eprintln!("reconnection {}: rebuilding the tunnel", reconnects);
-        std::thread::sleep(std::time::Duration::from_secs(5));
+        sleep_unless(&STOP, std::time::Duration::from_secs(5));
     }
+}
+
+/// Sleeps for `d`, or less when a stop is asked for.
+fn sleep_unless(stop: &std::sync::atomic::AtomicBool, d: Duration) {
+    let end = Instant::now() + d;
+    while !stop.load(std::sync::atomic::Ordering::Relaxed) {
+        let left = end.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            return;
+        }
+        std::thread::sleep(left.min(Duration::from_millis(100)));
+    }
+}
+
+/// Undoes what the client changed on the host: the firewall, the routes, the
+/// interface and the records of them.
+fn release_host(opts: &client::Options, state_path: &std::path::Path) {
+    // The networks that this peer served for the others go first: the
+    // masquerade, the route ACLs and the forwarding.
+    firewall::teardown_router();
+    firewall::flush_routes(&opts.interface);
+    // The rules, the table and the sysctls of the tunnel go away with the
+    // client.
+    firewall::cleanup_routing();
+    let _ = netlink::delete_interface(&opts.interface);
+    // The firewall is the last to go: it filters as long as there is an
+    // interface. With --disable-firewall the client must not touch the
+    // router's firewall at all, not even to clean up after itself.
+    if !opts.disable_firewall {
+        firewall::flush_firewall();
+    }
+    State::remove(state_path);
+    // The host is clean again: the record of its changes is dropped with the
+    // other resources.
+    state::HostState::remove(state_path);
 }
 
 /// The bound of the teardown of a session (`calculateShutdownTimeout` of the
@@ -819,6 +945,7 @@ fn write_state(
         routes: c.routes.clone(),
         peers: cli::peer_states(&c.peers, &c.connected_peers()),
         connected: true,
+        userspace: !c.tunnel.is_kernel(),
         ssh_enabled: false,
         // The exit node, the routing and the relay follow the map and the
         // options, not a flag of their own.
@@ -1097,9 +1224,22 @@ fn other_exit_ids(nets: &[state::NetworkEntry], requested: &[String]) -> Vec<Str
 /// Disconnects from the network.
 fn cmd_down(c: &Cli) {
     let iface = c.flag_or("interface-name", "thinwg0");
+    // A running client cleans up by itself; what follows is for one that died.
+    let stopped = match state::stop_running(&c.state_path(), Duration::from_secs(20)) {
+        Some(true) => {
+            println!("client stopped");
+            true
+        }
+        Some(false) => {
+            eprintln!("the running client did not stop; the host state is left in place");
+            std::process::exit(1);
+        }
+        None => false,
+    };
     crate::sshd::stop();
     match netlink::delete_interface(&iface) {
         Ok(()) => println!("interface {} removed", iface),
+        Err(_) if stopped => {}
         Err(e) => println!("could not remove {}: {}", iface, e),
     }
     // The record of a run that died without cleaning up is honoured here too:
@@ -1124,16 +1264,13 @@ fn cmd_status(c: &Cli) {
         return;
     }
     // The status of a client that runs in another process comes from the
-    // state file; otherwise the network map is fetched from the server.
+    // state file. The server is not asked: a login here would register a peer.
     let state = match State::load(&c.state_path()) {
         Some(s) if s.connected => s,
-        _ => match live_state(c) {
-            Some(s) => s,
-            None => {
-                eprintln!("status: the client is not connected");
-                std::process::exit(1);
-            }
-        },
+        _ => {
+            eprintln!("status: the client is not connected");
+            std::process::exit(1);
+        }
     };
 
     if c.has("ipv4") {
@@ -1163,100 +1300,13 @@ fn cmd_status(c: &Cli) {
     cli::print_status(&state, c.has("detail"));
 }
 
-/// Fetches the state of the network from the management server.
-fn live_state(c: &Cli) -> Option<State> {
-    let (host, setup_key) = credentials(c);
-    let hostname = c
-        .flag("hostname")
-        .map(|h| h.to_string())
-        .or_else(|| std::env::var("NB_HOSTNAME").ok())
-        .unwrap_or_else(|| "thinnetbird".to_string());
-    let (peer_key, _) = mgmt::MgmtClient::resolve_key();
-    let mut mgmt = mgmt::MgmtClient::connect(&host, 443, peer_key).ok()?;
-    if !setup_key.is_empty() {
-        let meta = mgmt::MgmtClient::peer_meta(&hostname);
-        mgmt.login(&setup_key, "", meta).ok()?;
-    }
-    let (sync, _stream) = mgmt.sync_stream().ok()?;
-    let nc = sync.netbird_config.clone().unwrap_or_default();
-    let nm = sync.network_map.clone().unwrap_or_default();
-    let pc = nm.peer_config.clone().unwrap_or_default();
-    let dns_servers: Vec<String> = nm
-        .dns_config
-        .as_ref()
-        .map(|dc| {
-            dc.name_server_groups
-                .iter()
-                .flat_map(|g| g.name_servers.iter().map(|n| n.ip.clone()))
-                .collect()
-        })
-        .unwrap_or_default();
-    let relay_servers = nc.relay.as_ref().map(|r| r.urls.clone()).unwrap_or_default();
-    let stun_servers = nc.stuns.iter().map(|s| s.uri.clone()).collect();
-    let signal_server = nc.signal.as_ref().map(|s| s.uri.clone()).unwrap_or_default();
-    let routes: Vec<(String, String)> = nm
-        .routes
-        .iter()
-        .map(|r| (r.network.clone(), r.peer.clone()))
-        .collect();
-    let peers: Vec<client::PeerInfo> = nm
-        .remote_peers
-        .iter()
-        .map(|p| client::PeerInfo {
-            wg_pubkey: p.wg_pub_key.clone(),
-            allowed_ips: p.allowed_ips.clone(),
-            fqdn: p.fqdn.clone(),
-            endpoint: None,
-            connected: false,
-            last_handshake: None,
-        })
-        .collect();
-    Some(State {
-        interface: c.flag_or("interface-name", "thinwg0"),
-        management_url: host,
-        overlay_ip: pc.address.split('/').next().unwrap_or("").to_string(),
-        overlay_ip6: String::new(),
-        fqdn: pc.fqdn.clone(),
-        public_key: String::new(),
-        mtu: pc.mtu as u16,
-        wg_port: 0,
-        dns_servers,
-        relay_servers,
-        stun_servers,
-        signal_server,
-        routes,
-        peers: cli::peer_states(&peers, &Default::default()),
-        connected: false,
-        ssh_enabled: false,
-        exit_node: false,
-        firewall: true,
-        routing: false,
-        port_forwarding: false,
-        relay: false,
-        log_level: String::new(),
-        cpu_profile: false,
-        persistence: true,
-        selected_networks: Vec::new(),
-        networks: client::networks_from_map(
-            &nm,
-            &selector::RouteSelector::load(&selector::path(&c.state_path())),
-            &Default::default(),
-        ),
-        profiles: Vec::new(),
-        service_disable_networks: false,
-        service_disable_profiles: false,
-        service_disable_update_settings: false,
-        service_enable_capture: false,
-        service_json_socket: String::new(),
-    })
-}
-
 /// Enrolls the peer without keeping the tunnel up.
 fn cmd_logout(c: &Cli) {
     let (host, _) = credentials(c);
     State::remove(&c.state_path());
     // The peer is gone: the key is of no use any more.
     state::remove_key(&c.state_path());
+    servers::remove(&c.state_path());
     println!(
         "removed the local state and key; the peer is still registered on {} (delete it in the dashboard)",
         host
@@ -1271,45 +1321,98 @@ fn cmd_peers(c: &Cli) {
     }
     let state = match State::load(&c.state_path()) {
         Some(s) => s,
-        None => match live_state(c) {
-            Some(s) => s,
-            None => {
-                eprintln!("peers: the client is not connected");
-                std::process::exit(1);
-            }
-        },
+        None => {
+            eprintln!("peers: the client is not connected");
+            std::process::exit(1);
+        }
     };
     cli::print_peers(&state);
 }
 
-/// Lists, selects and deselects the networks of the network map.
+/// Starts the local proxies that the environment asks for.
+fn start_proxies() {
+    // Port forwarding: a local port is forwarded to a remote address
+    // through the tunnel. The specification has the form
+    // `local_port:remote_host:remote_port`. It is an extra of
+    // ThinNetBird, not a flag of the official client, so it is read from
+    // the environment.
+    if let Ok(spec) = std::env::var("TNB_PORT_FORWARD") {
+        for s in spec.split(',') {
+            let s = s.trim();
+            if s.is_empty() {
+                continue;
+            }
+            if let Err(e) = crate::portfwd::start(s) {
+                eprintln!("  {}", e);
+            }
+        }
+    }
+
+    // SOCKS5 proxy: a local proxy that forwards through the tunnel. The
+    // official client exposes it through the same environment variable,
+    // so the surface stays the one of the official client.
+    if let Ok(port) = std::env::var("NB_SOCKS5_LISTENER_PORT") {
+        if let Ok(p) = port.parse::<u16>() {
+            if let Err(e) = crate::socks::start(p) {
+                eprintln!("  {}", e);
+            }
+        }
+    }
+}
+
+/// The `expose` command of the official client publishes a port through the
+/// NetBird reverse proxy, which this client does not implement. It is refused
+/// rather than silently turned into a loopback local forward.
+fn expose_unsupported() -> &'static str {
+    "Error: expose is not supported: this client has no NetBird reverse proxy or ingress API; ports are not published to peers. Use `thinnetbird forward <local_port>:<remote_host>:<remote_port>` for a loopback-only local forward."
+}
+
 fn cmd_expose(c: &Cli) {
     if c.has("help") {
         cli::usage_expose();
         return;
     }
-    let port = c.args.first().cloned().unwrap_or_default();
-    if port.is_empty() {
-        eprintln!("expose: a port is required");
-        std::process::exit(1);
+    eprintln!("{}", expose_unsupported());
+    std::process::exit(1);
+}
+
+/// The specification of `forward`, or the error to show.
+fn forward_spec(c: &Cli) -> Result<String, String> {
+    match c.args.as_slice() {
+        [spec] if !spec.is_empty() => Ok(spec.clone()),
+        [] => Err(
+            "forward: a specification is required: <local_port>:<remote_host>:<remote_port>"
+                .to_string(),
+        ),
+        _ => Err(
+            "forward: expected one specification: <local_port>:<remote_host>:<remote_port>"
+                .to_string(),
+        ),
     }
-    let protocol = c.flag_or("protocol", "tcp");
-    if !protocol.eq_ignore_ascii_case("tcp") {
-        eprintln!(
-            "expose: protocol {} is not supported; only tcp is implemented",
-            protocol
-        );
-        std::process::exit(1);
+}
+
+/// Forwards a local TCP port on 127.0.0.1 to a remote host. It is a local
+/// forward only: it does not publish the port to other NetBird peers.
+fn cmd_forward(c: &Cli) {
+    if c.has("help") {
+        cli::usage_forward();
+        return;
     }
-    let external = c.flag_or("with-external-port", &port);
-    // The proxy listens on the external port and forwards to the local one.
-    let spec = format!("{}:127.0.0.1:{}", external, port);
+    let spec = match forward_spec(c) {
+        Ok(spec) => spec,
+        Err(e) => {
+            eprintln!("{}", e);
+            std::process::exit(1);
+        }
+    };
     match crate::portfwd::start(&spec) {
         Ok(()) => {
-            println!("exposing port {} over {} on {}", port, protocol, external);
+            println!(
+                "local port forward started on 127.0.0.1 (not exposed to NetBird peers)"
+            );
         }
         Err(e) => {
-            eprintln!("expose: {}", e);
+            eprintln!("forward: {}", e);
             std::process::exit(1);
         }
     }
@@ -1333,4 +1436,94 @@ pub static STOP: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::
 /// lock-free atomic is, and the work is left to the loop of the client.
 extern "C" fn on_stop_signal(_: libc::c_int) {
     STOP.store(true, std::sync::atomic::Ordering::Relaxed);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::AtomicBool;
+
+    /// A stop ends the pause between two attempts at once.
+    #[test]
+    fn a_stop_ends_the_pause() {
+        let start = Instant::now();
+        sleep_unless(&AtomicBool::new(true), Duration::from_secs(30));
+        assert!(start.elapsed() < Duration::from_secs(5));
+        let start = Instant::now();
+        sleep_unless(&AtomicBool::new(false), Duration::from_millis(50));
+        assert!(start.elapsed() >= Duration::from_millis(50));
+    }
+
+    #[test]
+    fn a_part_that_is_not_built_in_is_refused() {
+        let missing = |line: &str, variable: &str| {
+            let argv: Vec<String> = line.split(' ').map(str::to_string).collect();
+            missing_part(&Cli::parse(&argv), |name| name == variable)
+        };
+        let wanted = |built: bool, name| if built { None } else { Some(name) };
+        assert_eq!(missing("up", ""), None);
+        assert_eq!(missing("up --network-monitor=false", ""), None);
+        assert_eq!(
+            missing("up --enable-rosenpass", ""),
+            wanted(cfg!(feature = "rosenpass"), "rosenpass")
+        );
+        assert_eq!(missing("up --allow-server-ssh", ""), wanted(cfg!(feature = "ssh"), "ssh"));
+        assert_eq!(missing("up -N", ""), wanted(cfg!(feature = "netmon"), "netmon"));
+        assert_eq!(
+            missing("up", "NB_SOCKS5_LISTENER_PORT"),
+            wanted(cfg!(feature = "socks"), "socks")
+        );
+        assert_eq!(missing("up", "TNB_PORT_FORWARD"), wanted(cfg!(feature = "portfwd"), "portfwd"));
+        assert_eq!(
+            missing("forward 8080:127.0.0.1:80", ""),
+            wanted(cfg!(feature = "portfwd"), "portfwd")
+        );
+        assert_eq!(missing("expose 80", ""), None);
+    }
+
+    fn parse(line: &str) -> Cli {
+        let argv: Vec<String> = line.split(' ').map(str::to_string).collect();
+        Cli::parse(&argv)
+    }
+
+    #[test]
+    fn unsupported_flags_fail_and_only_display_filters_warn() {
+        let err = check_flags(&parse("up --anonymize")).unwrap_err();
+        assert!(err.contains("--anonymize"), "{}", err);
+        let err = check_flags(&parse("up --log-level debug")).unwrap_err();
+        assert!(err.contains("--log-level"), "{}", err);
+        let err = check_flags(&parse("up --extra-iface-blacklist eth0")).unwrap_err();
+        assert!(err.contains("--extra-iface-blacklist"), "{}", err);
+        let err = check_flags(&parse("up --disable-auto-connect")).unwrap_err();
+        assert!(err.contains("--disable-auto-connect"), "{}", err);
+        let warnings = check_flags(&parse("status --filter-by-status connected")).unwrap();
+        assert_eq!(warnings, ["filter-by-status"]);
+    }
+
+    #[test]
+    fn expose_is_refused_and_forward_requires_a_spec() {
+        let msg = expose_unsupported();
+        assert!(msg.contains("not supported"));
+        assert!(msg.contains("not published to peers"));
+        assert!(forward_spec(&parse("forward")).is_err());
+        assert_eq!(
+            forward_spec(&parse("forward 8080:100.64.0.5:80")).unwrap(),
+            "8080:100.64.0.5:80"
+        );
+        assert!(forward_spec(&parse("forward a b")).is_err());
+    }
+}
+
+#[cfg(test)]
+mod setup_key_tests {
+    use super::*;
+
+    #[test]
+    fn the_newline_of_the_setup_key_file_is_not_part_of_the_key() {
+        let path = std::env::temp_dir().join(format!("tnb-setup-key-{}", std::process::id()));
+        std::fs::write(&path, "A1B2-C3D4\n").unwrap();
+        let key = read_setup_key(path.to_str().unwrap());
+        std::fs::remove_file(&path).unwrap();
+        assert_eq!(key.as_deref(), Some("A1B2-C3D4"));
+    }
 }
