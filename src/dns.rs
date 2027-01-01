@@ -26,7 +26,7 @@ use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpListener, TcpStream, UdpSocket};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use crate::proc::{Command, Stdio};
 use crate::thread::Places;
@@ -94,6 +94,64 @@ pub struct Resolver {
 const MAX_QUERIES: usize = 64;
 /// How many answers the forwarder remembers.
 const MAX_CACHED: usize = 1024;
+/// How many addresses a set of a route remembers at once.
+const MAX_SET_ADDRESSES: usize = 256;
+/// How long an address stays in a set without being resolved again.
+const SET_ENTRY_TTL: Duration = Duration::from_secs(300);
+
+/// The addresses of a domain set, with the last time each one was resolved,
+/// so the set stays bounded and drops stale entries when it is updated.
+#[derive(Default)]
+struct SetEntries {
+    addrs: Vec<(IpAddr, Instant)>,
+}
+
+impl SetEntries {
+    fn prune(&mut self, now: Instant) {
+        self.addrs
+            .retain(|(_, at)| now.saturating_duration_since(*at) < SET_ENTRY_TTL);
+    }
+
+    fn active(&self, now: Instant) -> Vec<IpAddr> {
+        self.addrs
+            .iter()
+            .filter(|(_, at)| now.saturating_duration_since(*at) < SET_ENTRY_TTL)
+            .map(|(a, _)| *a)
+            .collect()
+    }
+
+    /// Adds the addresses of an answer and tells whether the set changed
+    /// (new addresses, expired ones or the cap evicting the oldest).
+    fn remember(&mut self, addrs: &[IpAddr], now: Instant) -> bool {
+        let before: Vec<IpAddr> = self.addrs.iter().map(|(a, _)| *a).collect();
+        self.prune(now);
+        for addr in addrs {
+            match self.addrs.iter_mut().find(|(a, _)| a == addr) {
+                Some((_, at)) => *at = now,
+                None => self.addrs.push((*addr, now)),
+            }
+        }
+        if self.addrs.len() > MAX_SET_ADDRESSES {
+            self.addrs.sort_by_key(|(_, at)| *at);
+            let excess = self.addrs.len() - MAX_SET_ADDRESSES;
+            self.addrs.drain(..excess);
+        }
+        let after: Vec<IpAddr> = self.addrs.iter().map(|(a, _)| *a).collect();
+        after != before
+    }
+}
+
+/// Records the addresses of an answer in a set and gives the active list when
+/// it changed, so the firewall is only updated when needed.
+fn remember_set(
+    sets: &mut HashMap<String, SetEntries>,
+    set: &str,
+    addrs: &[IpAddr],
+    now: Instant,
+) -> Option<Vec<IpAddr>> {
+    let entry = sets.entry(set.to_string()).or_default();
+    entry.remember(addrs, now).then(|| entry.active(now))
+}
 
 /// The name of a query and the addresses of its answer (A and AAAA), the
 /// payload the resolver reports for a route defined by domains.
@@ -507,12 +565,9 @@ fn forward(
             }
         }
     }
-    // The server did not answer: the client gets a failure.
-    let mut failure = query.to_vec();
-    failure[2] = 0x81;
-    failure[3] = 0x82; // SERVFAIL
-    failure.truncate(12);
-    Some(failure)
+    // The server did not answer: the client gets a failure with its question.
+    let qend = question(query).map(|(_, _, qend)| qend).unwrap_or(12);
+    Some(build_response(query, qend, RCODE_SERVFAIL))
 }
 
 /// The port that the clients of a routed domain send their queries to (the
@@ -574,7 +629,10 @@ pub struct Forwarder {
     cache: Mutex<HashMap<(String, u16), Vec<u8>>>,
     /// The addresses that each set of a route holds, so the set is written whole
     /// and rebuilt after the table of the router is replaced.
-    sets: Mutex<HashMap<String, Vec<IpAddr>>>,
+    sets: Mutex<HashMap<String, SetEntries>>,
+    /// Serializes the writes of the sets to the firewall without holding the
+    /// sets lock while nft or iptables run.
+    updates: Mutex<()>,
     /// The places for the queries that wait for a server.
     queries: Places,
     /// The places for the connections in TCP.
@@ -603,6 +661,7 @@ impl Forwarder {
             upstreams: Mutex::new(upstreams),
             cache: Mutex::new(HashMap::new()),
             sets: Mutex::new(HashMap::new()),
+            updates: Mutex::new(()),
             stop,
         });
         let worker = Arc::clone(&forwarder);
@@ -627,12 +686,27 @@ impl Forwarder {
     /// the sets; they are filled again from what the forwarder already
     /// resolved.
     pub fn replay_sets(&self) {
-        let sets = match self.sets.lock() {
-            Ok(k) => k,
+        let _updates = match self.updates.lock() {
+            Ok(guard) => guard,
             Err(_) => return,
         };
-        for (set, addrs) in sets.iter() {
-            crate::firewall::update_domain_set(set, addrs);
+        let now = Instant::now();
+        let snapshot: Vec<(String, Vec<IpAddr>)> = {
+            let mut sets = match self.sets.lock() {
+                Ok(sets) => sets,
+                Err(_) => return,
+            };
+            sets.retain(|_, entry| {
+                entry.prune(now);
+                !entry.addrs.is_empty()
+            });
+            sets.iter()
+                .map(|(set, entry)| (set.clone(), entry.active(now)))
+                .filter(|(_, addrs)| !addrs.is_empty())
+                .collect()
+        };
+        for (set, addrs) in snapshot {
+            crate::firewall::update_domain_set(&set, &addrs);
         }
     }
 
@@ -734,8 +808,12 @@ impl Forwarder {
                     return answer;
                 }
                 if let Ok(cache) = self.cache.lock() {
-                    if let Some(cached) = cache.get(&(name, qtype)) {
-                        return cached.clone();
+                    if let Some(cached) = cache.get(&(name.clone(), qtype)) {
+                        if let Some(answer) =
+                            cached_response(query, qend, &name, qtype, cached)
+                        {
+                            return answer;
+                        }
                     }
                 }
                 build_response(query, qend, RCODE_SERVFAIL)
@@ -780,17 +858,29 @@ impl Forwarder {
         // The set is written whole, so it remembers what it already holds and
         // a name that resolves again does not drop the addresses of another
         // name of the same route (a wildcard route serves many).
-        let mut sets = match self.sets.lock() {
-            Ok(sets) => sets,
+        let changed = {
+            let mut sets = match self.sets.lock() {
+                Ok(sets) => sets,
+                Err(_) => return,
+            };
+            remember_set(&mut sets, &set, &addrs, Instant::now())
+        };
+        if changed.is_none() {
+            return;
+        }
+        // The lock is dropped before the firewall runs; the update lock keeps
+        // the writes in order with the freshest list of the set.
+        let _updates = match self.updates.lock() {
+            Ok(guard) => guard,
             Err(_) => return,
         };
-        let entry = sets.entry(set.clone()).or_default();
-        for a in addrs {
-            if !entry.contains(&a) {
-                entry.push(a);
-            }
-        }
-        let all = entry.clone();
+        let all = match self.sets.lock() {
+            Ok(sets) => sets
+                .get(&set)
+                .map(|entry| entry.active(Instant::now()))
+                .unwrap_or_default(),
+            Err(_) => return,
+        };
         crate::firewall::update_domain_set(&set, &all);
     }
 
@@ -962,6 +1052,28 @@ fn build_response(query: &[u8], qend: usize, rcode: u8) -> Vec<u8> {
     out[8..10].copy_from_slice(&0u16.to_be_bytes());
     out[10..12].copy_from_slice(&0u16.to_be_bytes());
     out
+}
+
+/// A cached answer for a query, when its question matches; the transaction id
+/// is replaced with the one of the query.
+fn cached_response(
+    query: &[u8],
+    qend: usize,
+    name: &str,
+    qtype: u16,
+    cached: &[u8],
+) -> Option<Vec<u8>> {
+    let (cached_name, cached_qtype, cached_qend) = question(cached)?;
+    if cached_qtype != qtype || !cached_name.eq_ignore_ascii_case(name) {
+        return None;
+    }
+    if query.get(qend.checked_sub(2)?..qend) != cached.get(cached_qend.checked_sub(2)?..cached_qend)
+    {
+        return None;
+    }
+    let mut answer = cached.to_vec();
+    answer[..2].copy_from_slice(query.get(..2)?);
+    Some(answer)
 }
 
 /// The TTL that the forwarder gives to the records it answers (the `dnsTTL`
@@ -1330,6 +1442,132 @@ mod tests {
         assert!(domain_matches("example.com", "example.com", false));
         assert!(!domain_matches("example.com", "www.example.com", false));
         assert!(domain_matches("example.com", "www.example.com", true));
+    }
+
+    fn dns_query(id: u16, name: &str, qtype: u16) -> Vec<u8> {
+        let mut q = Vec::new();
+        q.extend_from_slice(&id.to_be_bytes());
+        q.extend_from_slice(&[0x01, 0x00, 0, 1, 0, 0, 0, 0, 0, 0]);
+        for label in name.split('.') {
+            q.push(label.len() as u8);
+            q.extend_from_slice(label.as_bytes());
+        }
+        q.push(0);
+        q.extend_from_slice(&qtype.to_be_bytes());
+        q.extend_from_slice(&[0, 1]);
+        q
+    }
+
+    fn test_forwarder(entries: Vec<ForwarderEntry>) -> Forwarder {
+        Forwarder {
+            socket: UdpSocket::bind("127.0.0.1:0").unwrap(),
+            tcp: TcpListener::bind("127.0.0.1:0").unwrap(),
+            entries: Mutex::new(normalize_entries(entries)),
+            upstreams: Mutex::new(Vec::new()),
+            cache: Mutex::new(HashMap::new()),
+            sets: Mutex::new(HashMap::new()),
+            updates: Mutex::new(()),
+            queries: Places::new(1),
+            connections: Places::new(1),
+            stop: Arc::new(AtomicBool::new(false)),
+        }
+    }
+
+    #[test]
+    fn the_failed_forward_keeps_the_question_and_id() {
+        let query = dns_query(0xbeef, "example.test", QTYPE_A);
+        let socket = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let answer = forward(
+            &socket,
+            &query,
+            &[],
+            "127.0.0.1:9".parse().unwrap(),
+            [0xbe, 0xef],
+        )
+        .unwrap();
+        assert_eq!(answer.len(), query.len());
+        assert_eq!(&answer[..2], &[0xbe, 0xef]);
+        assert_eq!(answer[3] & 0x0f, RCODE_SERVFAIL);
+        assert_eq!(u16::from_be_bytes([answer[4], answer[5]]), 1);
+        assert_eq!(u16::from_be_bytes([answer[6], answer[7]]), 0);
+        assert_eq!(&answer[12..], &query[12..]);
+    }
+
+    #[test]
+    fn the_cached_answer_gets_the_id_of_the_query() {
+        let forwarder = test_forwarder(vec![ForwarderEntry {
+            domains: vec!["example.test".to_string()],
+            set_name: "nb-test".to_string(),
+        }]);
+        let old_query = dns_query(0x1111, "example.test", QTYPE_A);
+        let new_query = dns_query(0x2222, "example.test", QTYPE_A);
+        let mut cached = old_query.clone();
+        cached[2] = 0x81;
+        cached[3] = 0x80;
+        cached[6..8].copy_from_slice(&1u16.to_be_bytes());
+        cached.extend_from_slice(&[
+            0xc0, 0x0c, 0, 1, 0, 1, 0, 0, 0, 60, 0, 4, 192, 0, 2, 7,
+        ]);
+        forwarder
+            .cache
+            .lock()
+            .unwrap()
+            .insert(("example.test".to_string(), QTYPE_A), cached.clone());
+
+        let answer = forwarder.answer(&new_query);
+        assert_eq!(&answer[..2], &[0x22, 0x22]);
+        assert_eq!(&answer[12..], &cached[12..]);
+
+        // A cached answer whose question does not match is not served.
+        let other = dns_query(0x3333, "other.test", QTYPE_A);
+        let mut wrong = other.clone();
+        wrong[2] = 0x81;
+        wrong[3] = 0x80;
+        wrong[6..8].copy_from_slice(&1u16.to_be_bytes());
+        forwarder
+            .cache
+            .lock()
+            .unwrap()
+            .insert(("example.test".to_string(), QTYPE_A), wrong);
+        let refused = forwarder.answer(&new_query);
+        assert_eq!(&refused[..2], &[0x22, 0x22]);
+        assert_eq!(refused[3] & 0x0f, RCODE_SERVFAIL);
+        assert_eq!(&refused[12..], &new_query[12..]);
+        assert_eq!(u16::from_be_bytes([refused[6], refused[7]]), 0);
+    }
+
+    #[test]
+    fn the_domain_set_is_bounded_and_expires_entries() {
+        let ip = |n: u16| IpAddr::from([10, (n >> 8) as u8, n as u8, 1]);
+        let t0 = Instant::now();
+        let mut set = SetEntries::default();
+        for n in 0..MAX_SET_ADDRESSES as u16 + 5 {
+            let at = t0 + Duration::from_secs(n as u64);
+            assert!(set.remember(&[ip(n)], at));
+        }
+        assert_eq!(set.addrs.len(), MAX_SET_ADDRESSES);
+        let now = t0 + Duration::from_secs(MAX_SET_ADDRESSES as u64 + 5);
+        let active = set.active(now);
+        assert_eq!(active.len(), MAX_SET_ADDRESSES);
+        assert!(!active.contains(&ip(0)));
+        assert!(!active.contains(&ip(4)));
+        assert!(active.contains(&ip(5)));
+        assert!(active.contains(&ip(MAX_SET_ADDRESSES as u16 + 4)));
+        // Seeing the same address again does not change the set.
+        assert!(!set.remember(&[ip(5)], now));
+
+        // Entries not seen for the TTL are dropped on the next update.
+        let later = now + SET_ENTRY_TTL + Duration::from_secs(1);
+        assert!(set.active(later).is_empty());
+        assert!(set.remember(&[ip(999)], later));
+        assert_eq!(set.active(later), vec![ip(999)]);
+
+        let mut sets = HashMap::new();
+        assert!(remember_set(&mut sets, "nb-test", &[ip(1)], t0).is_some());
+        assert!(remember_set(&mut sets, "nb-test", &[ip(1)], now).is_none());
+        assert!(remember_set(&mut sets, "nb-test", &[ip(2)], now).is_some());
+        assert!(remember_set(&mut sets, "nb-test", &[ip(3)], later).is_some());
+        assert_eq!(sets["nb-test"].active(later), vec![ip(3)]);
     }
 }
 

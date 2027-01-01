@@ -1134,6 +1134,15 @@ struct IptablesRouter {
 }
 
 impl IptablesRouter {
+    /// Records the addresses of a set and tells whether they changed.
+    fn set_resolved(&mut self, name: &str, addrs: &[std::net::IpAddr]) -> bool {
+        if self.resolved.get(name).map(Vec::as_slice) == Some(addrs) {
+            return false;
+        }
+        self.resolved.insert(name.to_string(), addrs.to_vec());
+        true
+    }
+
     /// The destinations of one family, or `None` when there are none.
     fn destinations(&self, network: &str, domains: &[String], v6: bool) -> Option<String> {
         if domains.is_empty() {
@@ -1533,9 +1542,10 @@ pub fn teardown_router() {
 pub fn update_domain_set(name: &str, addrs: &[std::net::IpAddr]) {
     if let Ok(mut current) = IPTABLES_ROUTER.lock() {
         if let Some(router) = current.as_mut() {
-            router.resolved.insert(name.to_string(), addrs.to_vec());
-            if let Err(e) = router.apply() {
-                eprintln!("  router: {}", e);
+            if router.set_resolved(name, addrs) {
+                if let Err(e) = router.apply() {
+                    eprintln!("  router: {}", e);
+                }
             }
             return;
         }
@@ -1684,6 +1694,17 @@ mod tests {
         assert!(router.filter_script(false).contains("-d 192.0.2.7 -p tcp --dport 80 -j ACCEPT\n"));
         assert!(router.nat_script(false).contains("-d 192.0.2.7 -j MARK"));
         assert!(router.nat_script(true).contains("-d 2001:db8::7 -j MARK"));
+    }
+
+    #[test]
+    fn an_unchanged_domain_set_is_not_applied_again() {
+        let mut router = iptables_router(&[]);
+        let one: std::net::IpAddr = "192.0.2.7".parse().unwrap();
+        let two: std::net::IpAddr = "192.0.2.8".parse().unwrap();
+        assert!(router.set_resolved("nb-test", &[one]));
+        assert!(!router.set_resolved("nb-test", &[one]));
+        assert!(router.set_resolved("nb-test", &[one, two]));
+        assert!(router.resolved["nb-test"].contains(&two));
     }
 
     #[test]
