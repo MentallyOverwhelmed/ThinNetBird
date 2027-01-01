@@ -2185,6 +2185,10 @@ pub fn spawn_relay_reader(
     rx
 }
 
+/// The messages that go to the relay server before the next look at what it
+/// says: a device that always has something to send hears it as well.
+const RELAY_TURN: usize = 16;
+
 /// Serves a connection with a relay server until it fails.
 ///
 /// Returns `false` when the client is gone.
@@ -2197,7 +2201,8 @@ fn serve_relay(
     loop {
         // The messages that the client sends go first, so the peers do
         // not wait for the server to say something.
-        loop {
+        let mut more = true;
+        for _ in 0..RELAY_TURN {
             match outgoing.try_recv() {
                 Ok(msg) => {
                     let result = relay.send(&msg);
@@ -2207,35 +2212,41 @@ fn serve_relay(
                         break;
                     }
                 }
-                Err(mpsc::TryRecvError::Empty) => break,
+                Err(mpsc::TryRecvError::Empty) => {
+                    more = false;
+                    break;
+                }
                 // The client is gone: the thread ends with it.
                 Err(mpsc::TryRecvError::Disconnected) => return false,
             }
         }
-        match relay.read_message_view() {
-            Ok(Some((kind, payload))) => match kind {
-                crate::relay::msg::TRANSPORT => {
-                    if payload.len() >= crate::relay::PEER_ID_SIZE {
-                        let mut id = [0u8; crate::relay::PEER_ID_SIZE];
-                        id.copy_from_slice(&payload[..crate::relay::PEER_ID_SIZE]);
-                        let mut data = pool.take();
-                        data.extend_from_slice(&payload[crate::relay::PEER_ID_SIZE..]);
-                        let data = crate::relay::PooledBuf::new(data, pool.clone());
-                        let _ = tx.try_send(RelayEvent::Datagram { id, data });
+        // While messages wait, only what is already here is read.
+        for _ in 0..if more { RELAY_TURN } else { 1 } {
+            match relay.read_message_view(!more) {
+                Ok(Some((kind, payload))) => match kind {
+                    crate::relay::msg::TRANSPORT => {
+                        if payload.len() >= crate::relay::PEER_ID_SIZE {
+                            let mut id = [0u8; crate::relay::PEER_ID_SIZE];
+                            id.copy_from_slice(&payload[..crate::relay::PEER_ID_SIZE]);
+                            let mut data = pool.take();
+                            data.extend_from_slice(&payload[crate::relay::PEER_ID_SIZE..]);
+                            let data = crate::relay::PooledBuf::new(data, pool.clone());
+                            let _ = tx.try_send(RelayEvent::Datagram { id, data });
+                        }
                     }
+                    crate::relay::msg::PEERS_ONLINE => {
+                        let _ = tx.send(RelayEvent::PeersOnline(peer_ids_of(payload)));
+                    }
+                    crate::relay::msg::PEERS_WENT_OFFLINE => {
+                        let _ = tx.send(RelayEvent::PeersWentOffline(peer_ids_of(payload)));
+                    }
+                    _ => {}
+                },
+                Ok(None) => break,
+                Err(e) => {
+                    eprintln!("  relay: {}", e);
+                    return true;
                 }
-                crate::relay::msg::PEERS_ONLINE => {
-                    let _ = tx.send(RelayEvent::PeersOnline(peer_ids_of(payload)));
-                }
-                crate::relay::msg::PEERS_WENT_OFFLINE => {
-                    let _ = tx.send(RelayEvent::PeersWentOffline(peer_ids_of(payload)));
-                }
-                _ => {}
-            },
-            Ok(None) => continue,
-            Err(e) => {
-                eprintln!("  relay: {}", e);
-                return true;
             }
         }
     }
@@ -5480,6 +5491,47 @@ mod tests {
             assert!(handle.send(vec![1]).is_ok());
             assert!(discard_queued(&outgoing, &pool));
         }
+    }
+
+    /// The server is heard before the whole queue is sent: a few messages go
+    /// out, and then the client takes what the server said.
+    #[test]
+    fn the_relay_is_read_while_the_queue_is_full() {
+        use std::io::{Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("rel://{}", listener.local_addr().unwrap());
+        let server = std::thread::spawn(move || {
+            let (mut s, _) = listener.accept().unwrap();
+            let mut buf = [0u8; 4096];
+            let _ = s.read(&mut buf).unwrap();
+            s.write_all(b"HTTP/1.1 101 Switching Protocols\r\n\r\n").unwrap();
+            let _ = s.read(&mut buf).unwrap();
+            let mut answer = vec![0x82, 3, 1, crate::relay::msg::AUTH_RESPONSE, b'x'];
+            answer.extend_from_slice(&[0x82, 2, 1, crate::relay::msg::PEERS_ONLINE]);
+            s.write_all(&answer).unwrap();
+            while matches!(s.read(&mut buf), Ok(n) if n > 0) {}
+        });
+        let mut relay = small_dial(&url, &crate::nacl::PeerKey::generate()).unwrap();
+        let pool = crate::relay::BufferPool::default();
+        let (handle, outgoing) = crate::relay::Handle::new(pool.clone());
+        while handle.send(vec![1]).is_ok() {}
+        // The thread stops at the event until it is taken.
+        let (tx, events) = mpsc::sync_channel(0);
+        let thread = std::thread::spawn(move || serve_relay(&mut relay, &outgoing, &tx, &pool));
+        while handle.send(vec![1]).is_err() {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        std::thread::sleep(Duration::from_millis(200));
+        let mut sent = 1;
+        while handle.send(vec![1]).is_ok() {
+            sent += 1;
+        }
+        let event = events.recv_timeout(Duration::from_secs(5));
+        drop(handle);
+        assert!(!thread.join().unwrap());
+        server.join().unwrap();
+        assert!(matches!(event, Ok(RelayEvent::PeersOnline(_))));
+        assert!(sent <= 16, "{} messages before the first look", sent);
     }
 
     /// Two peers on different servers choose the same one.

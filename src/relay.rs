@@ -166,6 +166,20 @@ impl Socket {
         }
     }
 
+    /// Whether the server sent something that was not read.
+    fn is_ready(&self) -> bool {
+        let fd = match self {
+            Socket::Plain(s) => s.as_raw_fd(),
+            Socket::Tls(s) => s.as_raw_fd(),
+        };
+        let mut poll = libc::pollfd {
+            fd,
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        unsafe { libc::poll(&mut poll, 1, 0) > 0 }
+    }
+
     /// Whether the error means that there was nothing to read.
     fn is_timeout(e: &std::io::Error) -> bool {
         matches!(
@@ -353,7 +367,7 @@ impl Relay {
         // The server answers with the instance URL.
         let instance_url = {
             let (kind, payload) = self
-                .read_message_view()?
+                .read_message_view(true)?
                 .ok_or("relay: the server did not answer the authentication")?;
             if kind != msg::AUTH_RESPONSE {
                 return Err(format!("relay: unexpected message type {}", kind));
@@ -412,9 +426,10 @@ impl Relay {
     ///
     /// It returns `Ok(None)` when the server did not send anything yet: the
     /// socket has a timeout, so the reader thread can go back to the
-    /// messages that the client sends. An error means that the connection
-    /// with the server is gone.
-    pub(crate) fn read_message_view(&mut self) -> Result<Option<(u8, &[u8])>, String> {
+    /// messages that the client sends. Without `wait` it only takes what is
+    /// already here. An error means that the connection with the server is
+    /// gone.
+    pub(crate) fn read_message_view(&mut self, wait: bool) -> Result<Option<(u8, &[u8])>, String> {
         loop {
             self.compact_buf();
             // The frames that are already in the buffer go first.
@@ -467,7 +482,12 @@ impl Relay {
                 }
             }
             // More bytes are needed: the read has a timeout.
-            let mut chunk = [0u8; 4096];
+            if !wait && !self.socket.is_ready() {
+                return Ok(None);
+            }
+            // A whole record of TLS fits, so no part of it stays behind where
+            // the socket does not show it.
+            let mut chunk = [0u8; 16384];
             match self.socket.read(&mut chunk) {
                 Ok(0) => {
                     return Err("relay: the server closed the connection".into())
@@ -489,7 +509,7 @@ impl Relay {
     /// This is the owning form of `read_message_view`, for callers that
     /// need the payload to outlive the connection buffer.
     pub fn read_message(&mut self) -> Result<Option<Message>, String> {
-        match self.read_message_view()? {
+        match self.read_message_view(true)? {
             Some((kind, payload)) => Ok(Some(Message {
                 kind,
                 payload: payload.to_vec(),

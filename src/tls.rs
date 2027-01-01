@@ -144,6 +144,11 @@ impl TlsStream {
         })
     }
 
+    /// The socket, to wait for it.
+    pub fn as_raw_fd(&self) -> std::os::fd::RawFd {
+        self.socket.as_raw_fd()
+    }
+
     /// The address of the server.
     pub fn peer_ip(&self) -> Option<std::net::IpAddr> {
         self.socket.peer_addr().ok().map(|a| a.ip())
