@@ -179,10 +179,10 @@ fn main() {
     let c = Cli::parse(&argv);
 
     // Short-lived commands restore the default SIGPIPE so `thinnetbird
-    // status | head` exits quietly. The daemon and `expose` (which keeps
+    // status | head` exits quietly. The daemon and `forward` (which keeps
     // proxy connections open) keep Rust's ignored SIGPIPE: a closed peer must
     // surface as EPIPE, not kill the process and skip cleanup.
-    if c.has("help") || c.has("h") || !matches!(c.command.as_str(), "up" | "expose") {
+    if c.has("help") || c.has("h") || !matches!(c.command.as_str(), "up" | "forward") {
         unsafe {
             libc::signal(libc::SIGPIPE, libc::SIG_DFL);
         }
@@ -199,12 +199,16 @@ fn main() {
         std::process::exit(1);
     }
 
-    if let Some(flag) = c.missing_protection().first() {
-        eprintln!("Error: --{} is not supported: the port would be open without it", flag);
-        std::process::exit(1);
-    }
-    for flag in c.without_effect() {
-        eprintln!("Warning: --{} has no effect in this client", flag);
+    match check_flags(&c) {
+        Ok(warnings) => {
+            for flag in warnings {
+                eprintln!("Warning: --{} has no effect in this client", flag);
+            }
+        }
+        Err(message) => {
+            eprintln!("{}", message);
+            std::process::exit(1);
+        }
     }
     match c.command.as_str() {
         "up" => cmd_up(&c),
@@ -213,6 +217,7 @@ fn main() {
         "logout" | "deregister" => cmd_logout(&c),
         "peers" => cmd_peers(&c),
         "expose" => cmd_expose(&c),
+        "forward" => cmd_forward(&c),
         "networks" | "routes" => cmd_networks(&c),
         "selftest" => cmd_selftest(),
         "version" => println!("thinnetbird {}", VERSION),
@@ -222,6 +227,24 @@ fn main() {
         // An unknown command never reaches here: `Cli::parse` refuses it.
         _ => print_help(&c),
     }
+}
+
+/// Checks the flags that cannot be honored: unsupported flags fail, while only
+/// harmless display filters are returned as warnings.
+fn check_flags(c: &Cli) -> Result<Vec<&'static str>, String> {
+    if let Some(flag) = c.unsupported().first() {
+        return Err(format!(
+            "Error: --{} is not supported in this client: it would have no effect",
+            flag
+        ));
+    }
+    if let Some(flag) = c.missing_protection().first() {
+        return Err(format!(
+            "Error: --{} is not supported: the port would be open without it",
+            flag
+        ));
+    }
+    Ok(c.without_effect())
 }
 
 /// The part that the command line or the environment asks for and that this
@@ -239,7 +262,7 @@ fn missing_part(c: &Cli, env: impl Fn(&str) -> bool) -> Option<&'static str> {
         (cfg!(feature = "socks"), up && env("NB_SOCKS5_LISTENER_PORT"), "socks"),
         (
             cfg!(feature = "portfwd"),
-            c.command == "expose" || (up && env("TNB_PORT_FORWARD")),
+            c.command == "forward" || (up && env("TNB_PORT_FORWARD")),
             "portfwd",
         ),
     ];
@@ -259,6 +282,7 @@ fn print_help(c: &Cli) {
         ("login", _) => cli::usage_login(),
         ("logout", _) | ("deregister", _) => cli::usage_deregister(),
         ("expose", _) => cli::usage_expose(),
+        ("forward", _) => cli::usage_forward(),
         ("networks", _) | ("routes", _) => cli::usage_networks(),
         ("posture", _) => cli::usage_posture(),
         ("debug", "cpu") => cli::usage_debug_cpu(),
@@ -1336,34 +1360,59 @@ fn start_proxies() {
     }
 }
 
-/// Lists, selects and deselects the networks of the network map.
+/// The `expose` command of the official client publishes a port through the
+/// NetBird reverse proxy, which this client does not implement. It is refused
+/// rather than silently turned into a loopback local forward.
+fn expose_unsupported() -> &'static str {
+    "Error: expose is not supported: this client has no NetBird reverse proxy or ingress API; ports are not published to peers. Use `thinnetbird forward <local_port>:<remote_host>:<remote_port>` for a loopback-only local forward."
+}
+
 fn cmd_expose(c: &Cli) {
     if c.has("help") {
         cli::usage_expose();
         return;
     }
-    let port = c.args.first().cloned().unwrap_or_default();
-    if port.is_empty() {
-        eprintln!("expose: a port is required");
-        std::process::exit(1);
+    eprintln!("{}", expose_unsupported());
+    std::process::exit(1);
+}
+
+/// The specification of `forward`, or the error to show.
+fn forward_spec(c: &Cli) -> Result<String, String> {
+    match c.args.as_slice() {
+        [spec] if !spec.is_empty() => Ok(spec.clone()),
+        [] => Err(
+            "forward: a specification is required: <local_port>:<remote_host>:<remote_port>"
+                .to_string(),
+        ),
+        _ => Err(
+            "forward: expected one specification: <local_port>:<remote_host>:<remote_port>"
+                .to_string(),
+        ),
     }
-    let protocol = c.flag_or("protocol", "tcp");
-    if !protocol.eq_ignore_ascii_case("tcp") {
-        eprintln!(
-            "expose: protocol {} is not supported; only tcp is implemented",
-            protocol
-        );
-        std::process::exit(1);
+}
+
+/// Forwards a local TCP port on 127.0.0.1 to a remote host. It is a local
+/// forward only: it does not publish the port to other NetBird peers.
+fn cmd_forward(c: &Cli) {
+    if c.has("help") {
+        cli::usage_forward();
+        return;
     }
-    let external = c.flag_or("with-external-port", &port);
-    // The proxy listens on the external port and forwards to the local one.
-    let spec = format!("{}:127.0.0.1:{}", external, port);
+    let spec = match forward_spec(c) {
+        Ok(spec) => spec,
+        Err(e) => {
+            eprintln!("{}", e);
+            std::process::exit(1);
+        }
+    };
     match crate::portfwd::start(&spec) {
         Ok(()) => {
-            println!("exposing port {} over {} on {}", port, protocol, external);
+            println!(
+                "local port forward started on 127.0.0.1 (not exposed to NetBird peers)"
+            );
         }
         Err(e) => {
-            eprintln!("expose: {}", e);
+            eprintln!("forward: {}", e);
             std::process::exit(1);
         }
     }
@@ -1425,7 +1474,43 @@ mod tests {
             wanted(cfg!(feature = "socks"), "socks")
         );
         assert_eq!(missing("up", "TNB_PORT_FORWARD"), wanted(cfg!(feature = "portfwd"), "portfwd"));
-        assert_eq!(missing("expose 80", ""), wanted(cfg!(feature = "portfwd"), "portfwd"));
+        assert_eq!(
+            missing("forward 8080:127.0.0.1:80", ""),
+            wanted(cfg!(feature = "portfwd"), "portfwd")
+        );
+        assert_eq!(missing("expose 80", ""), None);
+    }
+
+    fn parse(line: &str) -> Cli {
+        let argv: Vec<String> = line.split(' ').map(str::to_string).collect();
+        Cli::parse(&argv)
+    }
+
+    #[test]
+    fn unsupported_flags_fail_and_only_display_filters_warn() {
+        let err = check_flags(&parse("up --anonymize")).unwrap_err();
+        assert!(err.contains("--anonymize"), "{}", err);
+        let err = check_flags(&parse("up --log-level debug")).unwrap_err();
+        assert!(err.contains("--log-level"), "{}", err);
+        let err = check_flags(&parse("up --extra-iface-blacklist eth0")).unwrap_err();
+        assert!(err.contains("--extra-iface-blacklist"), "{}", err);
+        let err = check_flags(&parse("up --disable-auto-connect")).unwrap_err();
+        assert!(err.contains("--disable-auto-connect"), "{}", err);
+        let warnings = check_flags(&parse("status --filter-by-status connected")).unwrap();
+        assert_eq!(warnings, ["filter-by-status"]);
+    }
+
+    #[test]
+    fn expose_is_refused_and_forward_requires_a_spec() {
+        let msg = expose_unsupported();
+        assert!(msg.contains("not supported"));
+        assert!(msg.contains("not published to peers"));
+        assert!(forward_spec(&parse("forward")).is_err());
+        assert_eq!(
+            forward_spec(&parse("forward 8080:100.64.0.5:80")).unwrap(),
+            "8080:100.64.0.5:80"
+        );
+        assert!(forward_spec(&parse("forward a b")).is_err());
     }
 }
 

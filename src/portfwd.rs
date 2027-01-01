@@ -1,9 +1,8 @@
-//! Port forwarding of the client.
+//! Local port forwarding of the client.
 //!
-//! A simple TCP proxy: it listens on a local port and forwards every
-//! connection to a remote address through the tunnel. The traffic leaves
-//! through the interface of the tunnel, so the remote address is reached
-//! over the overlay network.
+//! A simple TCP proxy: it listens on 127.0.0.1 only and forwards every
+//! connection to a remote address through the tunnel or the normal routing
+//! table. It does not publish the listening port to NetBird peers.
 //!
 //! The sockets are handled with the calls of the system directly: the
 //! machinery of `std::net` pulls 30 KB of the library of C, which would
@@ -11,10 +10,11 @@
 
 use std::mem;
 
-/// Starts a forwarder for the given specification.
+/// Starts a loopback-only forwarder for the given specification.
 ///
 /// The specification has the form `local_port:remote_host:remote_port`,
-/// like the one of SSH.
+/// like the one of SSH. The listening socket is bound to 127.0.0.1 and is
+/// never exposed to other NetBird peers.
 pub fn start(spec: &str) -> Result<(), String> {
     let parts: Vec<&str> = spec.split(':').collect();
     if parts.len() != 3 {
@@ -51,11 +51,6 @@ pub fn start(spec: &str) -> Result<(), String> {
         .parse()
         .map_err(|_| format!("port forward: bad remote port {}", parts[2]))?;
 
-    eprintln!(
-        "port forward: {} -> {}:{}",
-        local_port, parts[1], remote_port
-    );
-
     // The listening socket.
     let fd = unsafe { libc::socket(libc::AF_INET, libc::SOCK_STREAM, 0) };
     if fd < 0 {
@@ -90,6 +85,11 @@ pub fn start(spec: &str) -> Result<(), String> {
         unsafe { libc::close(fd) };
         return Err("port forward: listen failed".to_string());
     }
+
+    eprintln!(
+        "local port forward: 127.0.0.1:{} -> {}:{} (not exposed to NetBird peers)",
+        local_port, parts[1], remote_port
+    );
 
     crate::thread::spawn_named("tnb-portfwd", move || {
         loop {

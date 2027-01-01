@@ -30,6 +30,7 @@ const KNOWN_COMMANDS: &[&str] = &[
     "deregister",
     "down",
     "expose",
+    "forward",
     "help",
     "kubernetes",
     "login",
@@ -238,9 +239,10 @@ const SSH_EXEC_FLAGS: &[&str] = &[
     "working-dir",
 ];
 
-/// The flags that are accepted for the scripts of the official client and that
-/// this one does not act on.
-const FLAGS_WITHOUT_EFFECT: &[&str] = &[
+/// The flags of the official client that this client cannot honor and that
+/// would change semantics, privacy or security if silently ignored. They are
+/// refused instead of accepted with a warning.
+const UNSUPPORTED_FLAGS: &[&str] = &[
     "allow-remote-jobs",
     "anonymize",
     "anonymize-level",
@@ -251,15 +253,21 @@ const FLAGS_WITHOUT_EFFECT: &[&str] = &[
     "external-ip-map",
     "extra-dns-labels",
     "extra-iface-blacklist",
-    "filter-by-connection-type",
-    "filter-by-ips",
-    "filter-by-names",
-    "filter-by-status",
     "local-metrics-address",
     "log-file",
     "log-level",
     "with-custom-domain",
+    "with-external-port",
     "with-name-prefix",
+];
+
+/// Harmless display-only filters that this client accepts with a warning: they
+/// only change which status rows would be shown, never behavior or privacy.
+const DISPLAY_FLAGS_WITHOUT_EFFECT: &[&str] = &[
+    "filter-by-connection-type",
+    "filter-by-ips",
+    "filter-by-names",
+    "filter-by-status",
 ];
 
 /// The flags that protect an exposed port and that this client does not have.
@@ -516,9 +524,14 @@ impl Cli {
         }
     }
 
-    /// The given flags that have no effect.
+    /// The given flags that this client cannot honor and must refuse.
+    pub fn unsupported(&self) -> Vec<&'static str> {
+        given(self, UNSUPPORTED_FLAGS)
+    }
+
+    /// The given display-only flags that warn and have no effect.
     pub fn without_effect(&self) -> Vec<&'static str> {
-        given(self, FLAGS_WITHOUT_EFFECT)
+        given(self, DISPLAY_FLAGS_WITHOUT_EFFECT)
     }
 
     /// The given flags that ask for a protection the port would not have.
@@ -550,7 +563,8 @@ Available Commands:
   debug       Debugging commands
   deregister  Deregister from the NetBird management service and delete this peer
   down        Disconnect from the NetBird network
-  expose      Expose a local port via the NetBird reverse proxy
+  expose      Not supported: no NetBird reverse proxy; exits with an error
+  forward     Forward a local TCP port on 127.0.0.1 (not exposed to peers)
   help        Help about any command
   kubernetes  Kubernetes cluster commands.
   login       Log in to the NetBird network
@@ -843,28 +857,39 @@ Flags:
     );
 }
 
-/// The help of the `expose` command.
+/// The help of the refused `expose` command.
 pub fn usage_expose() {
     println!(
-        "Expose a local port via the NetBird reverse proxy
+        "This command is not supported: ThinNetBird has no NetBird reverse proxy
+or ingress API, so it cannot publish a port to other peers. `expose` exits
+with an error and never binds a local port.
+
+For a loopback-only local forward, use:
+  thinnetbird forward <local_port>:<remote_host>:<remote_port>
 
 Usage:
-  thinnetbird expose <port> [flags]
-
-Examples:
-  thinnetbird expose 8080
-  thinnetbird expose --protocol tcp 5432
-  thinnetbird expose --protocol tcp --with-external-port 5433 5432
+  thinnetbird expose [flags]
 
 Flags:
-  -h, --help                        help for expose
-      --protocol string             Protocol to use; only tcp is implemented (default \"tcp\")
-      --with-custom-domain string   Custom domain for the exposed service, must be configured to your account (e.g. --with-custom-domain myapp.example.com)
-      --with-external-port uint16   Public-facing external port on the proxy cluster (defaults to the target port for L4)
-      --with-name-prefix string     Prefix for the generated service name (e.g. --with-name-prefix my-app)
-      --with-password string        Protect the exposed service with a password (e.g. --with-password my-secret)
-      --with-pin string             Protect the exposed service with a 6-digit PIN (e.g. --with-pin 123456)
-      --with-user-groups strings    Restrict access to specific user groups with SSO (e.g. --with-user-groups devops,Backend)"
+  -h, --help   help for expose"
+    );
+}
+
+/// The help of the `forward` command.
+pub fn usage_forward() {
+    println!(
+        "Forward a local TCP port on 127.0.0.1 to a remote host through the
+normal routing table (for example a NetBird peer address while `up` runs).
+The listener is loopback-only and is NOT published or exposed to NetBird peers.
+
+Usage:
+  thinnetbird forward <local_port>:<remote_host>:<remote_port> [flags]
+
+Examples:
+  thinnetbird forward 8080:100.64.0.5:80
+
+Flags:
+  -h, --help   help for forward"
     );
 }
 
@@ -1282,10 +1307,43 @@ mod tests {
     }
 
     #[test]
-    fn the_flags_without_effect_are_named() {
+    fn semantic_flags_are_refused_not_warned() {
         let c = parse("up --external-ip-map 192.0.2.1 --allow-remote-jobs=false -l debug --mtu 1280");
-        assert_eq!(c.without_effect(), ["external-ip-map", "log-level"]);
-        assert!(parse("up --foreground-mode").without_effect().is_empty());
+        assert_eq!(c.unsupported(), ["external-ip-map", "log-level"]);
+        assert!(c.without_effect().is_empty());
+        assert_eq!(parse("up --anonymize").unsupported(), ["anonymize"]);
+        assert_eq!(
+            parse("up --disable-auto-connect").unsupported(),
+            ["disable-auto-connect"]
+        );
+        assert_eq!(
+            parse("up --extra-iface-blacklist eth0").unsupported(),
+            ["extra-iface-blacklist"]
+        );
+        assert!(parse("up --foreground-mode").unsupported().is_empty());
+    }
+
+    #[test]
+    fn display_filters_still_only_warn() {
+        let c = parse("status --filter-by-status connected --filter-by-ips 100.64.0.1");
+        assert_eq!(c.without_effect(), ["filter-by-ips", "filter-by-status"]);
+        assert!(c.unsupported().is_empty());
+    }
+
+    #[test]
+    fn expose_flags_are_refused() {
+        assert_eq!(
+            parse("expose 80 --with-custom-domain app.example.com").unsupported(),
+            ["with-custom-domain"]
+        );
+        assert_eq!(
+            parse("expose 80 --with-external-port 443").unsupported(),
+            ["with-external-port"]
+        );
+        assert_eq!(
+            parse("expose 80 --with-name-prefix app").unsupported(),
+            ["with-name-prefix"]
+        );
     }
 
     #[test]
