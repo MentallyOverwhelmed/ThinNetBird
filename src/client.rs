@@ -210,6 +210,9 @@ const WG_HANDSHAKE_OVERTIME: Duration = Duration::from_secs(30);
 const WG_CHECK_PERIOD: Duration = WG_HANDSHAKE_PERIOD.saturating_add(WG_HANDSHAKE_OVERTIME);
 /// How often the handshakes of the peers are read (one dump for all peers).
 const WG_SCAN_INTERVAL: Duration = Duration::from_secs(10);
+/// How long the peer that does not begin the WireGuard handshake waits for it
+/// before it tries itself (`fallbackDelay`).
+const WG_HANDSHAKE_TURN: Duration = Duration::from_secs(5);
 
 /// The selected ICE pair of a peer that has not answered for this long is
 /// disconnected (`iceDisconnectedTimeoutDefault`): the checks are sent every
@@ -510,6 +513,9 @@ pub struct Client {
     answered: HashMap<String, (u64, std::time::Instant)>,
     /// Last time the endpoint of a peer was restored.
     last_refresh: HashMap<String, std::time::Instant>,
+    /// The peers that begin the WireGuard handshake, and until when their
+    /// endpoint is left out: the tunnel learns it from the handshake.
+    handshake_turns: HashMap<String, Instant>,
     /// Whether the route of the exit node is already installed.
     exit_node_installed: bool,
     /// The peer of the exit node of the map: only one is applied at a time.
@@ -1836,6 +1842,7 @@ pub fn up(
         wg_ages: Vec::new(),
         last_wg_scan: Instant::now(),
         last_refresh: HashMap::new(),
+        handshake_turns: HashMap::new(),
         exit_node_installed: false,
         exit_node_peer: None,
         exit_node_v6: false,
@@ -2694,6 +2701,9 @@ pub fn run(
                             match crate::relay::Proxy::bind() {
                                 Ok(proxy) => {
                                     client.relay_proxies.insert(peer.clone(), proxy);
+                                    if !client.connected.contains_key(&peer) {
+                                        client.give_handshake_turn(&peer);
+                                    }
                                     eprintln!("  peer {} goes through the relay", peer);
                                 }
                                 Err(e) => {
@@ -2739,6 +2749,13 @@ pub fn run(
                             // priority is ..."). Only a peer without a direct
                             // path is moved to the relay here.
                             if client.connected.contains_key(&peer) {
+                                continue;
+                            }
+                            if !client.relay_proxies.contains_key(&peer) {
+                                client.give_handshake_turn(&peer);
+                            } else if client.handshake_turns.contains_key(&peer) {
+                                // Its first packet was faster, and the tunnel
+                                // knows the way from it.
                                 continue;
                             }
                             if let Err(e) = client.use_relay_for(&peer) {
@@ -3190,6 +3207,7 @@ impl Client {
         );
         // The ICE path is dropped: the peer uses the relay until ICE reconnects.
         self.connected.remove(peer);
+        self.handshake_turns.remove(peer);
         if let Some(p) = self.peers.iter_mut().find(|p| p.wg_pubkey == peer) {
             p.connected = false;
         }
@@ -3237,6 +3255,7 @@ impl Client {
         );
         // The ICE path is gone: the peer is no longer connected through it.
         self.connected.remove(peer);
+        self.handshake_turns.remove(peer);
         if let Some(p) = self.peers.iter_mut().find(|p| p.wg_pubkey == peer) {
             p.connected = false;
         }
@@ -3280,6 +3299,7 @@ impl Client {
         // A pair that stopped answering is a disconnect, whatever the
         // WireGuard watchdog says (`onConnectionStateChange`).
         self.check_ice_disconnects(now);
+        self.end_handshake_turns(now);
         // The handshakes are read once for every peer, not once per peer, and
         // at most every `WG_SCAN_INTERVAL`.
         let active = self.connected.len() + self.relay_proxies.len();
@@ -3385,6 +3405,7 @@ impl Client {
         self.answered.retain(|k, _| peers.contains(k));
         self.session_ids.retain(|k, _| peers.contains(k));
         self.last_refresh.retain(|k, _| peers.contains(k));
+        self.handshake_turns.retain(|k, _| peers.contains(k));
         if offered {
             self.send_candidates();
         }
@@ -3489,6 +3510,7 @@ impl Client {
             peer
         );
         self.connected.remove(peer);
+        self.handshake_turns.remove(peer);
         // The path is gone for good: a mark on it is dropped.
         self.marks.remove(peer);
         if let Some(p) = self.peers.iter_mut().find(|p| p.wg_pubkey == peer) {
@@ -3499,6 +3521,31 @@ impl Client {
         // over it is the one that timed out.
         self.leave_relay(peer);
         self.configure_peer(peer);
+    }
+
+    /// Leaves the first WireGuard handshake to a peer that has a new
+    /// transport, when its key is the greater one (`configureAsResponder`).
+    /// Two handshakes that cross each other on the way can both fail.
+    fn give_handshake_turn(&mut self, peer: &str) {
+        if self.peer_controlling_for(peer) {
+            self.handshake_turns
+                .insert(peer.to_string(), Instant::now() + WG_HANDSHAKE_TURN);
+        }
+    }
+
+    /// Sets the endpoint of the peers whose turn to begin the handshake is
+    /// over.
+    fn end_handshake_turns(&mut self, now: Instant) {
+        let over: Vec<String> = self
+            .handshake_turns
+            .iter()
+            .filter(|(_, until)| **until <= now)
+            .map(|(peer, _)| peer.clone())
+            .collect();
+        for peer in over {
+            self.handshake_turns.remove(&peer);
+            self.configure_peer(&peer);
+        }
     }
 
     /// Restarts the WireGuard handshake watchdog of a peer: its endpoint
@@ -3712,6 +3759,11 @@ impl Client {
         // relay goes back to the direct path as soon as ICE selects one.
         if self.relay_proxies.contains_key(peer) {
             self.leave_relay(peer);
+            self.handshake_turns.remove(peer);
+        } else if known.is_some() {
+            self.handshake_turns.remove(peer);
+        } else {
+            self.give_handshake_turn(peer);
         }
         self.configure_peer(peer);
         // A new endpoint: a fresh handshake is expected.
@@ -4639,6 +4691,7 @@ impl Client {
             .iter()
             .map(|a| (a.addr, a.prefix))
             .collect();
+        let endpoint = endpoint.filter(|_| !self.handshake_turns.contains_key(peer));
         let psk = self.options.preshared_key;
         if let Err(e) = self.tunnel.set_peer(&pubkey, &ips, endpoint, 25, psk) {
             eprintln!("  set_peers({}) failed: {}", fqdn, e);
@@ -4948,7 +5001,7 @@ impl Client {
     /// only has the relay, the endpoint the kernel learned is the proxy, which
     /// is exactly where its traffic has to go.
     fn refresh_endpoint(&mut self, peer: &str) {
-        if !self.connected.contains_key(peer) {
+        if !self.connected.contains_key(peer) || self.handshake_turns.contains_key(peer) {
             return;
         }
         let now = std::time::Instant::now();
