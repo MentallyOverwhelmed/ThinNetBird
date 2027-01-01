@@ -1538,7 +1538,9 @@ pub fn up(
                     public_key: pubkey,
                     allowed_ips: allowed,
                     endpoint: None,
-                    keepalive: 25,
+                    // A keepalive without an endpoint is a handshake to
+                    // nowhere, and the next one is not sent for 5 s.
+                    keepalive: 0,
                     preshared_key: psk,
                 }],
             );
@@ -3847,7 +3849,7 @@ impl Client {
                 let ips: Vec<crate::wg::AllowedIp> =
                     allowed.iter().map(|a| (a.addr, a.prefix)).collect();
                 let psk = self.options.preshared_key;
-                let _ = self.tunnel.set_peer(&pubkey, &ips, None, 25, psk);
+                let _ = self.tunnel.set_peer(&pubkey, &ips, None, 0, psk);
             }
             // The address of the peer goes through the tunnel, one route
             // each, so it is not taken by another client of the network.
@@ -4692,8 +4694,9 @@ impl Client {
             .map(|a| (a.addr, a.prefix))
             .collect();
         let endpoint = endpoint.filter(|_| !self.handshake_turns.contains_key(peer));
+        let keepalive = if endpoint.is_some() { 25 } else { 0 };
         let psk = self.options.preshared_key;
-        if let Err(e) = self.tunnel.set_peer(&pubkey, &ips, endpoint, 25, psk) {
+        if let Err(e) = self.tunnel.set_peer(&pubkey, &ips, endpoint, keepalive, psk) {
             eprintln!("  set_peers({}) failed: {}", fqdn, e);
         } else if let Some(endpoint) = endpoint {
             if crate::debug::on("STUN") {
