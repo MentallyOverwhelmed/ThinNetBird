@@ -14,6 +14,7 @@
 #   port-range     management ACL TCP port range is allowed, other ports blocked
 #   block-inbound  --block-inbound drops inbound traffic, outbound still works
 #   relay          traffic uses the server relay when direct UDP is blocked
+#   relay-return   a peer comes back to the relay after its handshake timed out
 #   status         status without a running client does not register a peer
 #   down           down stops the running client and removes its interface
 #   management-port management URL with a non-default port
@@ -21,6 +22,8 @@
 #   setup-key      a deleted peer is not registered again by a saved setup key
 #   official       interoperates with the official NetBird client
 #   ipv6           peers connect directly over IPv6 with IPv4 forwarding blocked
+#   wake           an official client that slept reaches its peer again
+#   relay-only     an official client that stops using ICE is answered and reached
 #
 # Environment:
 #   TNB_BIN        path to the x86_64 musl ThinNetBird binary
@@ -39,8 +42,8 @@ WAIT_SECONDS="${WAIT_SECONDS:-60}"
 ALT_PORT="${ALT_PORT:-18443}"
 HTTP_PORTS=(8080 18080 18081)
 IPV6_FORWARD_ORIG=""
-TESTS=(tunnel port-range block-inbound relay status down management-port
-       proxies setup-key official ipv6)
+TESTS=(tunnel port-range block-inbound relay relay-return status down
+       management-port proxies setup-key official ipv6 wake relay-only)
 
 describe() {
     case "$1" in
@@ -48,6 +51,7 @@ describe() {
         port-range) echo "management ACL port range 18080-18081 allowed, 8080 blocked" ;;
         block-inbound) echo "--block-inbound drops inbound traffic, outbound still works" ;;
         relay) echo "traffic uses the server relay when direct UDP is blocked" ;;
+        relay-return) echo "a peer comes back to the relay after its handshake timed out" ;;
         status) echo "status without a running client does not register a peer" ;;
         down) echo "down stops the running client and removes its interface" ;;
         management-port) echo "management URL with a non-default port" ;;
@@ -55,6 +59,8 @@ describe() {
         setup-key) echo "a deleted peer is not registered again by a saved setup key" ;;
         official) echo "interoperates with the official NetBird client" ;;
         ipv6) echo "direct tunnel works over IPv6 with IPv4 forwarding blocked" ;;
+        wake) echo "an official client that slept reaches its peer again" ;;
+        relay-only) echo "an official client that stops using ICE is answered and reached" ;;
     esac
 }
 
@@ -568,6 +574,60 @@ test_relay() {
     unblock_direct_paths
 }
 
+# Drops the WireGuard handshakes that the clients pass to the kernel: 148 bytes
+# and the UDP header, over the loopback interface.
+hold_handshakes() {
+    local n
+    for n in "$@"; do
+        ip netns exec "tnbtest$n" nft add table inet tnb_test_handshake
+        ip netns exec "tnbtest$n" nft 'add chain inet tnb_test_handshake input { type filter hook input priority 0; }'
+        ip netns exec "tnbtest$n" nft add rule inet tnb_test_handshake input iifname lo udp length 156 drop
+    done
+}
+
+release_handshakes() {
+    local n
+    for n in "$@"; do
+        ip netns exec "tnbtest$n" nft delete table inet tnb_test_handshake 2>/dev/null || true
+    done
+}
+
+handshake_timed_out() {
+    grep -q 'handshake is dead' "$STATE/clients/peer$1.log"
+}
+
+test_relay_return() {
+    # The timeout alone takes half a minute.
+    local ok=1 WAIT_SECONDS=$((WAIT_SECONDS * 2))
+    api policy "$PAT" all || { fail "could not restore the default policy"; return 1; }
+    if ! ip netns exec tnbtest3 true 2>/dev/null; then
+        create_namespace 3
+        create_namespace 4
+    fi
+    block_direct_paths
+    hold_handshakes 3 4
+    start_client 3
+    start_client 4
+    if ! wait_until handshake_timed_out 3 || ! wait_until handshake_timed_out 4; then
+        fail "no handshake timeout while the handshakes were held back"
+        ok=0
+    fi
+    release_handshakes 3 4
+    if [ "$ok" = 1 ]; then
+        IP3="$(peer_ip 3)"
+        start_http_servers 3
+        if ! wait_until reachable 4 "$IP3" 8080; then
+            fail "the peer did not come back to the relay after the handshake timeout"
+            ok=0
+        fi
+    fi
+    [ "$ok" = 1 ] || show_logs 3 4
+    stop_client 3
+    stop_client 4
+    unblock_direct_paths
+    [ "$ok" = 1 ]
+}
+
 peer_registered() {
     [ -n "$(api peer "$PAT" "peer$1" id 2>/dev/null)" ]
 }
@@ -850,16 +910,9 @@ test_ipv6() {
     ipv6_cleanup
 }
 
-test_official() {
-    local n=9
+start_official() {
+    local n="$1" official="$2"
     local dir="$STATE/clients/peer$n"
-    local official ip9
-    api policy "$PAT" all || { fail "could not restore the default policy"; return 1; }
-    official="$(official_bin)" || {
-        fail "could not find or download the official NetBird client"
-        return 1
-    }
-    create_namespace "$n"
     mkdir -p "$dir" "$dir/var-lib"
     HOME="$dir" \
         ip netns exec "tnbtest$n" unshare -m sh -c "
@@ -875,6 +928,18 @@ test_official() {
                 --hostname peer$n --disable-dns --log-file console
         " > "$STATE/clients/peer$n.log" 2>&1 &
     echo $! > "$STATE/clients/peer$n.pid"
+}
+
+test_official() {
+    local n=9
+    local official ip9
+    api policy "$PAT" all || { fail "could not restore the default policy"; return 1; }
+    official="$(official_bin)" || {
+        fail "could not find or download the official NetBird client"
+        return 1
+    }
+    create_namespace "$n"
+    start_official "$n" "$official"
     if ! wait_until peer_registered "$n"; then
         fail "the official client did not register"
         show_logs "$n"
@@ -900,6 +965,107 @@ test_official() {
         show_logs 1 "$n"
         return 1
     fi
+    stop_client "$n"
+}
+
+# Every offer without ICE credentials has to be answered: it may name another
+# relay server than ours.
+offers_without_ice_answered() {
+    local n="$1" offers
+    offers="$(count_in_log "$n" '^offer from .*ufrag=none')"
+    [ "$offers" -gt 0 ] && [ "$(count_in_log "$n" 'answer queued')" -ge "$offers" ]
+}
+
+test_relay_only() {
+    local n=14 m=15
+    local official ip
+    api policy "$PAT" all || { fail "could not restore the default policy"; return 1; }
+    official="$(official_bin)" || {
+        fail "could not find or download the official NetBird client"
+        return 1
+    }
+    create_namespace "$n"
+    create_namespace "$m"
+    TNB_DEBUG_ICE=1 start_client "$n"
+    wait_until client_connected "$n"
+    ip="$(peer_ip "$n")"
+    start_http_servers "$n"
+    start_official "$m" "$official"
+    if ! wait_until reachable "$m" "$ip" 8080; then
+        fail "the official client did not reach ThinNetBird with ICE"
+        show_logs "$n" "$m"
+        return 1
+    fi
+    stop_client "$m"
+    NB_FORCE_RELAY=true start_official "$m" "$official"
+    if ! wait_until offers_without_ice_answered "$n" || ! wait_until reachable "$m" "$ip" 8080; then
+        fail "the official client without ICE was not answered or not reached"
+        show_logs "$n" "$m"
+        return 1
+    fi
+    stop_client "$m"
+    stop_client "$n"
+}
+
+count_in_log() {
+    grep -c "$2" "$STATE/clients/peer$1.log"
+}
+
+# The official client is stopped and loses its network, the way a phone sleeps.
+# When it wakes up it offers before its relay is back, and repeats the offer.
+test_wake() {
+    local n=12 m=13
+    local official ip offers answers candidates
+    api policy "$PAT" all || { fail "could not restore the default policy"; return 1; }
+    official="$(official_bin)" || {
+        fail "could not find or download the official NetBird client"
+        return 1
+    }
+    create_namespace "$n"
+    create_namespace "$m"
+    nft 'table inet tnb_test_direct { chain forward { type filter hook forward priority -300; }; }'
+    nft add rule inet tnb_test_direct forward iifname "vtnb$n" oifname "vtnb$m" drop
+    nft add rule inet tnb_test_direct forward iifname "vtnb$m" oifname "vtnb$n" drop
+    TNB_DEBUG_ICE=1 start_client "$n"
+    wait_until client_connected "$n"
+    ip="$(peer_ip "$n")"
+    start_http_servers "$n"
+    start_official "$m" "$official"
+    if ! wait_until reachable "$m" "$ip" 8080; then
+        fail "the official client did not reach ThinNetBird"
+        show_logs "$n" "$m"
+        unblock_direct_paths
+        return 1
+    fi
+    kill -STOP "$(cat "$STATE/clients/peer$m.pid")"
+    ip link set "vtnb$m" down
+    sleep 75
+    offers="$(count_in_log "$n" '^offer from')"
+    answers="$(count_in_log "$n" 'answer queued')"
+    candidates="$(count_in_log "$n" 'candidate queued')"
+    ip link set "vtnb$m" up
+    kill -CONT "$(cat "$STATE/clients/peer$m.pid")"
+    if ! wait_until reachable "$m" "$ip" 8080; then
+        fail "the official client did not reach ThinNetBird after its sleep"
+        show_logs "$n" "$m"
+        unblock_direct_paths
+        return 1
+    fi
+    sleep 3
+    offers=$(($(count_in_log "$n" '^offer from') - offers))
+    answers=$(($(count_in_log "$n" 'answer queued') - answers))
+    unblock_direct_paths
+    if [ "$offers" -eq 0 ] || [ "$answers" -ne "$offers" ]; then
+        fail "$answers of $offers offers of the official client were answered after its sleep"
+        show_logs "$n" "$m"
+        return 1
+    fi
+    if [ "$(count_in_log "$n" 'candidate queued')" -le "$candidates" ]; then
+        fail "the official client did not get our candidates again after its sleep"
+        show_logs "$n" "$m"
+        return 1
+    fi
+    stop_client "$m"
     stop_client "$n"
 }
 
