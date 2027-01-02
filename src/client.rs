@@ -508,9 +508,6 @@ pub struct Client {
     sent_candidates: HashMap<String, u64>,
     /// When the offer was last queued for every peer.
     last_offer_to: HashMap<String, std::time::Instant>,
-    /// The last offer answered for every peer (its ufrag and session id) and
-    /// when, so a peer that repeats it does not get a new answer.
-    answered: HashMap<String, (u64, std::time::Instant)>,
     /// Last time the endpoint of a peer was restored.
     last_refresh: HashMap<String, std::time::Instant>,
     /// The peers that begin the WireGuard handshake, and until when their
@@ -1865,7 +1862,6 @@ pub fn up(
         pending_stun: None,
         sent_candidates: HashMap::new(),
         last_offer_to: HashMap::new(),
-        answered: HashMap::new(),
         options: opts.clone(),
         public_key,
         resolver,
@@ -3404,7 +3400,6 @@ impl Client {
         self.local_endpoints.retain(|k, _| peers.contains(k));
         self.sent_candidates.retain(|k, _| peers.contains(k));
         self.last_offer_to.retain(|k, _| peers.contains(k));
-        self.answered.retain(|k, _| peers.contains(k));
         self.session_ids.retain(|k, _| peers.contains(k));
         self.last_refresh.retain(|k, _| peers.contains(k));
         self.handshake_turns.retain(|k, _| peers.contains(k));
@@ -5084,19 +5079,6 @@ fn candidates_fingerprint(ufrag: &str, candidates: &[Candidate]) -> u64 {
     h.finish()
 }
 
-/// Fingerprint of an offer: its ufrag and its session id.
-///
-/// A peer that repeats the same offer is waiting for the answer it did not
-/// get; a peer that restarted (new session id or new ufrag) is a new
-/// negotiation and has to be answered.
-fn offer_fingerprint(ufrag: &str, session_id: Option<&Vec<u8>>) -> u64 {
-    use std::hash::{Hash, Hasher};
-    let mut h = std::collections::hash_map::DefaultHasher::new();
-    ufrag.hash(&mut h);
-    session_id.hash(&mut h);
-    h.finish()
-}
-
 /// Handles a message of the signal server.
 ///
 /// Anybody who knows our public key can send one, so only the peers of the
@@ -5133,48 +5115,31 @@ fn handle_signal_message(client: &mut Client, from: &str, body: &sigpb::Body) {
                 let peer_ctrl = client.peer_controlling_for(from);
                 client.ice.set_peer_role(from, peer_ctrl);
                                 client.choose_relay_of(from, body.relay_server_address.as_deref());
-                // Answer with our credentials, once per offer.  The peer
-                // repeats the offer while it waits for the answer, and every
-                // repetition used to produce a new answer *and* the whole
-                // candidate list again: that is the churn that kept the signal
-                // writer at a third of the core.
-                let fingerprint = offer_fingerprint(&creds.ufrag, body.session_id.as_ref());
-                let already = client
-                    .answered
-                    .get(from)
-                    .map(|(f, t)| *f == fingerprint && t.elapsed() < Duration::from_secs(60))
-                    .unwrap_or(false);
-                if already {
-                    if crate::debug::on("ICE") {
-                        eprintln!("  offer from {} repeated: already answered", from);
-                    }
-                } else {
-                    let payload = format!("{}:{}", client.ice.creds.ufrag, client.ice.creds.pwd);
-                    let relay_home = client.control.relay_home();
-                    let answer = sigpb::Body {
-                        r#type: sigpb::body::Type::Answer as i32,
-                        payload,
-                        session_id: Some(session_id_for(&mut client.session_ids, from)),
-                        wg_listen_port: client.wg_listen_port(),
-                        net_bird_version: "0.81.2".to_string(),
-                        mode: Some(sigpb::Mode { direct: Some(true) }),
-                        features_supported: vec![],
-                        relay_server_address: relay_home.as_ref().map(|h| h.0.clone()),
-                        relay_server_ip: relay_home.and_then(|h| ip_bytes(h.1)),
-                    };
-                    match client.signal.send_queued(from, &answer) {
-                        Ok(true) => {
-                            client
-                                .answered
-                                .insert(from.to_string(), (fingerprint, std::time::Instant::now()));
-                            if crate::debug::on("ICE") {
-                                eprintln!("  answer queued for {}", from);
-                            }
+                // Every offer is answered, also one that was heard before. A
+                // peer that wakes up offers before its relay is back, cannot
+                // use the answer and repeats the same offer until it can.
+                let payload = format!("{}:{}", client.ice.creds.ufrag, client.ice.creds.pwd);
+                let relay_home = client.control.relay_home();
+                let answer = sigpb::Body {
+                    r#type: sigpb::body::Type::Answer as i32,
+                    payload,
+                    session_id: Some(session_id_for(&mut client.session_ids, from)),
+                    wg_listen_port: client.wg_listen_port(),
+                    net_bird_version: "0.81.2".to_string(),
+                    mode: Some(sigpb::Mode { direct: Some(true) }),
+                    features_supported: vec![],
+                    relay_server_address: relay_home.as_ref().map(|h| h.0.clone()),
+                    relay_server_ip: relay_home.and_then(|h| ip_bytes(h.1)),
+                };
+                match client.signal.send_queued(from, &answer) {
+                    Ok(true) => {
+                        if crate::debug::on("ICE") {
+                            eprintln!("  answer queued for {}", from);
                         }
-                        // The queue was full: not answered, so it will be.
-                        Ok(false) => {}
-                        Err(e) => eprintln!("  answer to {} failed: {}", from, e),
                     }
+                    // The queue was full: the peer repeats its offer.
+                    Ok(false) => {}
+                    Err(e) => eprintln!("  answer to {} failed: {}", from, e),
                 }
                 client.send_candidates();
             }

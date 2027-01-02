@@ -22,6 +22,7 @@
 #   setup-key      a deleted peer is not registered again by a saved setup key
 #   official       interoperates with the official NetBird client
 #   ipv6           peers connect directly over IPv6 with IPv4 forwarding blocked
+#   wake           an official client that slept reaches its peer again
 #
 # Environment:
 #   TNB_BIN        path to the x86_64 musl ThinNetBird binary
@@ -41,7 +42,7 @@ ALT_PORT="${ALT_PORT:-18443}"
 HTTP_PORTS=(8080 18080 18081)
 IPV6_FORWARD_ORIG=""
 TESTS=(tunnel port-range block-inbound relay relay-return status down
-       management-port proxies setup-key official ipv6)
+       management-port proxies setup-key official ipv6 wake)
 
 describe() {
     case "$1" in
@@ -57,6 +58,7 @@ describe() {
         setup-key) echo "a deleted peer is not registered again by a saved setup key" ;;
         official) echo "interoperates with the official NetBird client" ;;
         ipv6) echo "direct tunnel works over IPv6 with IPv4 forwarding blocked" ;;
+        wake) echo "an official client that slept reaches its peer again" ;;
     esac
 }
 
@@ -906,16 +908,9 @@ test_ipv6() {
     ipv6_cleanup
 }
 
-test_official() {
-    local n=9
+start_official() {
+    local n="$1" official="$2"
     local dir="$STATE/clients/peer$n"
-    local official ip9
-    api policy "$PAT" all || { fail "could not restore the default policy"; return 1; }
-    official="$(official_bin)" || {
-        fail "could not find or download the official NetBird client"
-        return 1
-    }
-    create_namespace "$n"
     mkdir -p "$dir" "$dir/var-lib"
     HOME="$dir" \
         ip netns exec "tnbtest$n" unshare -m sh -c "
@@ -931,6 +926,18 @@ test_official() {
                 --hostname peer$n --disable-dns --log-file console
         " > "$STATE/clients/peer$n.log" 2>&1 &
     echo $! > "$STATE/clients/peer$n.pid"
+}
+
+test_official() {
+    local n=9
+    local official ip9
+    api policy "$PAT" all || { fail "could not restore the default policy"; return 1; }
+    official="$(official_bin)" || {
+        fail "could not find or download the official NetBird client"
+        return 1
+    }
+    create_namespace "$n"
+    start_official "$n" "$official"
     if ! wait_until peer_registered "$n"; then
         fail "the official client did not register"
         show_logs "$n"
@@ -956,6 +963,62 @@ test_official() {
         show_logs 1 "$n"
         return 1
     fi
+    stop_client "$n"
+}
+
+count_in_log() {
+    grep -c "$2" "$STATE/clients/peer$1.log"
+}
+
+# The official client is stopped and loses its network, the way a phone sleeps.
+# When it wakes up it offers before its relay is back, and repeats the offer.
+test_wake() {
+    local n=12 m=13
+    local official ip offers answers
+    api policy "$PAT" all || { fail "could not restore the default policy"; return 1; }
+    official="$(official_bin)" || {
+        fail "could not find or download the official NetBird client"
+        return 1
+    }
+    create_namespace "$n"
+    create_namespace "$m"
+    nft 'table inet tnb_test_direct { chain forward { type filter hook forward priority -300; }; }'
+    nft add rule inet tnb_test_direct forward iifname "vtnb$n" oifname "vtnb$m" drop
+    nft add rule inet tnb_test_direct forward iifname "vtnb$m" oifname "vtnb$n" drop
+    TNB_DEBUG_ICE=1 start_client "$n"
+    wait_until client_connected "$n"
+    ip="$(peer_ip "$n")"
+    start_http_servers "$n"
+    start_official "$m" "$official"
+    if ! wait_until reachable "$m" "$ip" 8080; then
+        fail "the official client did not reach ThinNetBird"
+        show_logs "$n" "$m"
+        unblock_direct_paths
+        return 1
+    fi
+    kill -STOP "$(cat "$STATE/clients/peer$m.pid")"
+    ip link set "vtnb$m" down
+    sleep 75
+    offers="$(count_in_log "$n" '^offer from')"
+    answers="$(count_in_log "$n" 'answer queued')"
+    ip link set "vtnb$m" up
+    kill -CONT "$(cat "$STATE/clients/peer$m.pid")"
+    if ! wait_until reachable "$m" "$ip" 8080; then
+        fail "the official client did not reach ThinNetBird after its sleep"
+        show_logs "$n" "$m"
+        unblock_direct_paths
+        return 1
+    fi
+    sleep 3
+    offers=$(($(count_in_log "$n" '^offer from') - offers))
+    answers=$(($(count_in_log "$n" 'answer queued') - answers))
+    unblock_direct_paths
+    if [ "$offers" -eq 0 ] || [ "$answers" -ne "$offers" ]; then
+        fail "$answers of $offers offers of the official client were answered after its sleep"
+        show_logs "$n" "$m"
+        return 1
+    fi
+    stop_client "$m"
     stop_client "$n"
 }
 
