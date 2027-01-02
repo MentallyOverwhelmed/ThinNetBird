@@ -21,6 +21,7 @@
 //! with a small pool of sender threads, each with its own connection: a
 //! stalled destination blocks one of them, not all.
 
+use std::io::{Read, Write};
 use std::sync::mpsc;
 
 use crate::h2client::{grpc_status, H2Conn, H2Error, MgmtConn};
@@ -434,7 +435,8 @@ fn spawn_send_writers(
     let mut txs = Vec::with_capacity(SEND_WORKERS);
     for _ in 0..SEND_WORKERS {
         let (tx, rx) = mpsc::sync_channel::<(String, sigpb::Body)>(SEND_QUEUE);
-        spawn_send_writer(host.to_string(), port, key.clone(), rx);
+        let authority = host.to_string();
+        spawn_send_writer(host.to_string(), key.clone(), rx, move || open_send_conn(&authority, port));
         txs.push(tx);
     }
     txs
@@ -446,16 +448,16 @@ fn spawn_send_writers(
 /// handshake costs tens of milliseconds on a 666 MHz core, and a peer that
 /// never answers makes the call time out.  The timeout cancels the stream and
 /// keeps the connection; only a protocol error throws it away.
-fn spawn_send_writer(
+fn spawn_send_writer<S: Read + Write>(
     host: String,
-    port: u16,
     key: PeerKey,
     rx: std::sync::mpsc::Receiver<(String, sigpb::Body)>,
+    open: impl Fn() -> Result<H2Conn<S>, String> + Send + 'static,
 ) {
     crate::thread::spawn_named("tnb-sigsend", move || {
         let mut generation = SENDER_GENERATION.load(std::sync::atomic::Ordering::Relaxed);
         let mut failures: u32 = 0;
-        let mut conn = open_send_conn(&host, port).ok();
+        let mut conn = open().ok();
         REOPENS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         if conn.is_none() {
             eprintln!("signal send connection failed");
@@ -478,7 +480,7 @@ fn spawn_send_writer(
             }
             let reused = conn.is_some();
             if conn.is_none() {
-                match open_send_conn(&host, port) {
+                match open() {
                     Ok(c) => {
                         conn = Some(c);
                         failures = 0;
@@ -505,7 +507,7 @@ fn spawn_send_writer(
             // The server closes a connection that was idle, which only shows
             // at the next message: that message goes once more, on a new one.
             if reused && matches!(result, Err(DeliverError::Fatal(_))) {
-                conn = open_send_conn(&host, port).ok();
+                conn = open().ok();
                 REOPENS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 if let Some(c) = conn.as_mut() {
                     result = deliver(
@@ -590,8 +592,8 @@ enum DeliverError {
 }
 
 /// Encrypts and delivers a message with the unary `Send` RPC.
-fn deliver(
-    conn: &mut MgmtConn,
+fn deliver<S: Read + Write>(
+    conn: &mut H2Conn<S>,
     own_key: &PeerKey,
     own_public_base64: &str,
     peer_keys: &mut std::collections::HashMap<[u8; crate::nacl::KEY_SIZE], [u8; crate::nacl::KEY_SIZE]>,
@@ -656,4 +658,108 @@ fn deliver(
     };
     grpc_status(&resp).map_err(DeliverError::Fatal)?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::net::{TcpListener, TcpStream};
+    use std::time::Duration;
+
+    /// What the server does with a message it has read.
+    #[derive(Clone, Copy)]
+    enum Then {
+        Answer,
+        Close,
+    }
+    use Then::{Answer, Close};
+
+    /// Reads one frame of HTTP/2: its type, flags, stream and payload.
+    fn read_frame(conn: &mut TcpStream) -> std::io::Result<(u8, u8, [u8; 4], Vec<u8>)> {
+        let mut head = [0; 9];
+        conn.read_exact(&mut head)?;
+        let mut payload = vec![0; u32::from_be_bytes([0, head[0], head[1], head[2]]) as usize];
+        conn.read_exact(&mut payload)?;
+        Ok((head[3], head[4], [head[5], head[6], head[7], head[8]], payload))
+    }
+
+    /// The messages that a signal server reads, each with the number of its
+    /// connection. Every connection has a list of what follows its messages
+    /// and is closed at the end of the list.
+    fn messages_read(sent: &[&str], connections: &[&[Then]]) -> Vec<(usize, String)> {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let (own, peer) = (PeerKey::generate(), PeerKey::generate());
+        let (own_public, peer_public) = (own.public_bytes(), peer.public_base64());
+        let connections: Vec<Vec<Then>> = connections.iter().map(|c| c.to_vec()).collect();
+        let (read_tx, read_rx) = mpsc::channel();
+        std::thread::spawn(move || {
+            for (number, then) in connections.into_iter().enumerate() {
+                let (mut conn, _) = listener.accept().unwrap();
+                conn.read_exact(&mut [0; 24]).unwrap();
+                for then in then {
+                    let (stream, data) = loop {
+                        let Ok((kind, flags, stream, data)) = read_frame(&mut conn) else { return };
+                        if kind == 0 && flags & 1 != 0 {
+                            break (stream, data);
+                        }
+                    };
+                    let message = sigpb::EncryptedMessage::decode(&data[5..]).unwrap();
+                    let body = peer.open(&own_public, &message.body).unwrap();
+                    let body = sigpb::Body::decode(body.as_slice()).unwrap();
+                    read_tx.send((number + 1, body.payload)).unwrap();
+                    if let Answer = then {
+                        // HEADERS that end the stream: status 200, grpc-status 0.
+                        let mut answer = vec![0, 0, 16, 1, 5];
+                        answer.extend_from_slice(&stream);
+                        answer.extend_from_slice(b"\x88\x00\x0bgrpc-status\x010");
+                        conn.write_all(&answer).unwrap();
+                    }
+                }
+            }
+        });
+        let (tx, rx) = mpsc::sync_channel(SEND_QUEUE);
+        spawn_send_writer("signal.test".into(), own, rx, move || {
+            let stream = TcpStream::connect(address).map_err(|e| e.to_string())?;
+            stream.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+            H2Conn::new(stream).start().map_err(|e| e.to_string())
+        });
+        for payload in sent {
+            let body = sigpb::Body { payload: payload.to_string(), ..Default::default() };
+            tx.send((peer_public.clone(), body)).unwrap();
+        }
+        let mut read: Vec<(usize, String)> = Vec::new();
+        while read.last().map(|(_, payload)| payload.as_str()) != sent.last().copied() {
+            match read_rx.recv_timeout(Duration::from_secs(10)) {
+                Ok(message) => read.push(message),
+                Err(e) => panic!("the last message did not arrive: {e}, read so far: {read:?}"),
+            }
+        }
+        read
+    }
+
+    fn expected(messages: &[(usize, &str)]) -> Vec<(usize, String)> {
+        messages.iter().map(|(number, payload)| (*number, payload.to_string())).collect()
+    }
+
+    #[test]
+    fn a_message_after_an_idle_close_arrives_once() {
+        let read = messages_read(&["one", "two", "three"], &[&[Answer], &[Answer, Answer]]);
+        assert_eq!(read, expected(&[(1, "one"), (2, "two"), (2, "three")]));
+    }
+
+    /// The sender cannot tell a message that was read from one that was lost,
+    /// so the peer gets it twice. Peers bear that: an offer is answered again,
+    /// and a known candidate is ignored.
+    #[test]
+    fn a_message_without_an_answer_is_sent_twice() {
+        let read = messages_read(&["one", "two", "three"], &[&[Answer, Close], &[Answer, Answer]]);
+        assert_eq!(read, expected(&[(1, "one"), (1, "two"), (2, "two"), (2, "three")]));
+    }
+
+    #[test]
+    fn a_message_is_repeated_only_once() {
+        let read = messages_read(&["one", "two", "three"], &[&[Answer], &[Close], &[Answer]]);
+        assert_eq!(read, expected(&[(1, "one"), (2, "two"), (3, "three")]));
+    }
 }
