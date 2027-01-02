@@ -52,6 +52,15 @@ pub fn top_reconnect_delay(failures: u32) -> Duration {
     reconnect_delay(failures, 1000.0, 15_000.0)
 }
 
+/// The pause before the relay is asked for a peer again, after so many
+/// WireGuard handshake timeouts in a row: none, then 5 s, doubling up to 60 s.
+fn relay_return_delay(timeouts: u32) -> Duration {
+    match timeouts {
+        0 | 1 => Duration::ZERO,
+        n => Duration::from_secs((5u64 << (n - 2).min(4)).min(60)),
+    }
+}
+
 /// The readiness of the control plane, shared with the reader threads of the
 /// management stream, the signal stream and the relay.
 ///
@@ -201,6 +210,9 @@ const WG_HANDSHAKE_OVERTIME: Duration = Duration::from_secs(30);
 const WG_CHECK_PERIOD: Duration = WG_HANDSHAKE_PERIOD.saturating_add(WG_HANDSHAKE_OVERTIME);
 /// How often the handshakes of the peers are read (one dump for all peers).
 const WG_SCAN_INTERVAL: Duration = Duration::from_secs(10);
+/// How long the peer that does not begin the WireGuard handshake waits for it
+/// before it tries itself (`fallbackDelay`).
+const WG_HANDSHAKE_TURN: Duration = Duration::from_secs(5);
 
 /// The selected ICE pair of a peer that has not answered for this long is
 /// disconnected (`iceDisconnectedTimeoutDefault`): the checks are sent every
@@ -306,6 +318,8 @@ struct PeerGuard {
     wg_deadline: Option<Instant>,
     /// Consecutive WireGuard handshake timeouts.
     wg_timeouts: u32,
+    /// When the relay is asked for the peer again, after a timeout.
+    relay_return: Option<Instant>,
     /// The interval that the last schedule chose, for the diagnostics.
     last_interval: Duration,
 }
@@ -332,6 +346,7 @@ impl PeerGuard {
             wg_last: None,
             wg_deadline: None,
             wg_timeouts: 0,
+            relay_return: None,
             last_interval: first,
         }
     }
@@ -441,6 +456,8 @@ pub struct Client {
     pub relay: Option<crate::relay::Handle>,
     /// The events that come from the relay server.
     pub relay_events: Option<Receiver<RelayEvent>>,
+    /// The peers whose subscription found no place in the queue of the relay.
+    unsubscribed: HashSet<String>,
     /// The connections with the relay servers of other peers, by URL.
     foreign_relays: HashMap<String, ForeignRelay>,
     /// The peers that are reached through the relay server of their own.
@@ -482,6 +499,8 @@ pub struct Client {
     session_ids: HashMap<String, Vec<u8>>,
     /// Events coming from the ICE socket reader thread.
     ice_events: Receiver<IceEvent>,
+    /// Ends the wait of the main loop when a datagram arrived.
+    waker: Arc<crate::thread::Waker>,
     /// Pending STUN transaction used to discover the reflexive address.
     pending_stun: Option<StunRequest>,
     /// Fingerprint of the candidate list already queued for every peer, so the
@@ -494,6 +513,9 @@ pub struct Client {
     answered: HashMap<String, (u64, std::time::Instant)>,
     /// Last time the endpoint of a peer was restored.
     last_refresh: HashMap<String, std::time::Instant>,
+    /// The peers that begin the WireGuard handshake, and until when their
+    /// endpoint is left out: the tunnel learns it from the handshake.
+    handshake_turns: HashMap<String, Instant>,
     /// Whether the route of the exit node is already installed.
     exit_node_installed: bool,
     /// The peer of the exit node of the map: only one is applied at a time.
@@ -1516,7 +1538,9 @@ pub fn up(
                     public_key: pubkey,
                     allowed_ips: allowed,
                     endpoint: None,
-                    keepalive: 25,
+                    // A keepalive without an endpoint is a handshake to
+                    // nowhere, and the next one is not sent for 5 s.
+                    keepalive: 0,
                     preshared_key: psk,
                 }],
             );
@@ -1556,8 +1580,9 @@ pub fn up(
     // directly. The official client keeps the connection to the relay up as
     // the fallback of the peer-to-peer path, so it is opened whenever the
     // management announces a relay (there is no flag to disable it).
+    let waker = Arc::new(crate::thread::Waker::new().map_err(|e| format!("eventfd: {}", e))?);
     let (relay, relay_events) = if !relay_urls.is_empty() {
-        match connect_relay_to(&relay_urls, &relay_token, &mgmt_key, control.clone(), stop.clone()) {
+        match connect_relay_to(&relay_urls, &relay_token, &mgmt_key, control.clone(), stop.clone(), waker.clone()) {
             Ok(h) => (Some(h.0), Some(h.1)),
             Err(e) => {
                 eprintln!("  relay: {}", e);
@@ -1576,7 +1601,7 @@ pub fn up(
     // ICE runner: the socket is shared with the WireGuard traffic.
     let creds = IceCredentials::generate();
     let (ice, events) =
-        IceRunner::new(wg_port, our_ip.parse::<std::net::Ipv4Addr>().ok(), creds.clone())
+        IceRunner::new(wg_port, our_ip.parse::<std::net::Ipv4Addr>().ok(), creds.clone(), waker.clone())
             .map_err(|_| "ice runner failed".to_string())?;
 
     // The tunnel: the module of the kernel when the device has it, the
@@ -1801,6 +1826,7 @@ pub fn up(
         relay_token,
         relay,
         relay_events,
+        unsubscribed: HashSet::new(),
         foreign_relays: HashMap::new(),
         peer_relays: HashMap::new(),
         relay_proxies: HashMap::new(),
@@ -1818,6 +1844,7 @@ pub fn up(
         wg_ages: Vec::new(),
         last_wg_scan: Instant::now(),
         last_refresh: HashMap::new(),
+        handshake_turns: HashMap::new(),
         exit_node_installed: false,
         exit_node_peer: None,
         exit_node_v6: false,
@@ -1834,6 +1861,7 @@ pub fn up(
         session_ids: HashMap::new(),
         public_addr: None,
         ice_events: events,
+        waker,
         pending_stun: None,
         sent_candidates: HashMap::new(),
         last_offer_to: HashMap::new(),
@@ -1924,6 +1952,7 @@ fn connect_relay_to(
     key: &crate::nacl::PeerKey,
     control: Arc<ControlPlane>,
     stop: Arc<crate::thread::Stop>,
+    client: Arc<crate::thread::Waker>,
 ) -> Result<(crate::relay::Handle, Receiver<RelayEvent>), String> {
     if urls.is_empty() {
         return Err("the network has no relay server".into());
@@ -1946,8 +1975,7 @@ fn connect_relay_to(
             None
         }
     };
-    let (tx, rx) = mpsc::channel::<Vec<u8>>();
-    let pool = crate::relay::BufferPool::default();
+    let (handle, outgoing) = crate::relay::Handle::new()?;
     // The reader thread owns the connection and writes the messages that
     // the client sends through the channel.
     let events = spawn_relay_reader(
@@ -1957,10 +1985,10 @@ fn connect_relay_to(
         control,
         stop,
         relay,
-        rx,
-        pool.clone(),
+        outgoing,
+        client,
     );
-    Ok((crate::relay::Handle::new(tx, pool), events))
+    Ok((handle, events))
 }
 
 /// The relay servers that are tried at the same time (`maxConcurrentServers`).
@@ -2020,7 +2048,7 @@ const FOREIGN_RELAY_IDLE: Duration = Duration::from_secs(60);
 /// this value is dropped.
 struct ForeignRelay {
     /// The messages for the server. They wait here until it is connected.
-    tx: crate::relay::Handle,
+    handle: crate::relay::Handle,
     events: Receiver<RelayEvent>,
     /// The peers that are online there.
     online: HashSet<String>,
@@ -2029,29 +2057,27 @@ struct ForeignRelay {
 }
 
 impl ForeignRelay {
-    fn open<F>(dial: F) -> ForeignRelay
+    fn open<F>(dial: F, client: Arc<crate::thread::Waker>) -> Result<ForeignRelay, String>
     where
         F: FnOnce() -> Result<crate::relay::Relay, String> + Send + 'static,
     {
-        let (tx, outgoing) = mpsc::channel();
-        let (events_tx, events) = mpsc::channel();
-        let pool = crate::relay::BufferPool::default();
-        let thread_pool = pool.clone();
+        let (handle, outgoing) = crate::relay::Handle::new()?;
+        let (events_tx, events) = mpsc::sync_channel(crate::relay::QUEUE_SIZE);
         crate::thread::spawn_named("tnb-relay-peer", move || {
             match dial() {
                 Ok(mut relay) => {
                     eprintln!("  relay of a peer connected: {}", relay.address);
-                    serve_relay(&mut relay, &outgoing, &events_tx, &thread_pool);
+                    serve_relay(&mut relay, &outgoing, &events_tx, &client);
                 }
                 Err(e) => eprintln!("  relay of a peer: {}", e),
             }
         });
-        ForeignRelay {
-            tx: crate::relay::Handle::new(tx, pool),
+        Ok(ForeignRelay {
+            handle,
             events,
             online: HashSet::new(),
             used: Instant::now(),
-        }
+        })
     }
 }
 
@@ -2122,10 +2148,10 @@ pub fn spawn_relay_reader(
     control: Arc<ControlPlane>,
     stop: Arc<crate::thread::Stop>,
     relay: Option<crate::relay::Relay>,
-    outgoing: Receiver<Vec<u8>>,
-    pool: crate::relay::BufferPool,
+    outgoing: crate::relay::Outgoing,
+    client: Arc<crate::thread::Waker>,
 ) -> Receiver<RelayEvent> {
-    let (tx, rx) = mpsc::channel();
+    let (tx, rx) = mpsc::sync_channel(crate::relay::QUEUE_SIZE);
     crate::thread::spawn_named("tnb-relay", move || {
         let mut failures: u32 = 0;
         // The client subscribes to the peers itself when the relay is up from
@@ -2148,7 +2174,7 @@ pub fn spawn_relay_reader(
                     let opened = connect_first_relay(&urls, &key, &token.current());
                     // What the client queued meanwhile is of no use to the new
                     // connection, and would pile up while the relay is away.
-                    if !discard_queued(&outgoing) {
+                    if !discard_queued(&outgoing.messages, &outgoing.pool) {
                         return;
                     }
                     match opened {
@@ -2170,7 +2196,7 @@ pub fn spawn_relay_reader(
             }
             announce = true;
 
-            if !serve_relay(&mut relay, &outgoing, &tx, &pool) {
+            if !serve_relay(&mut relay, &outgoing, &tx, &client) {
                 return;
             }
             control.set_relay_home(None);
@@ -2183,58 +2209,84 @@ pub fn spawn_relay_reader(
     rx
 }
 
+/// The messages that go to the relay server before the next look at what it
+/// says: a device that always has something to send hears it as well.
+const RELAY_TURN: usize = 16;
+
 /// Serves a connection with a relay server until it fails.
 ///
 /// Returns `false` when the client is gone.
 fn serve_relay(
     relay: &mut crate::relay::Relay,
-    outgoing: &Receiver<Vec<u8>>,
-    tx: &mpsc::Sender<RelayEvent>,
-    pool: &crate::relay::BufferPool,
+    outgoing: &crate::relay::Outgoing,
+    tx: &mpsc::SyncSender<RelayEvent>,
+    client: &crate::thread::Waker,
 ) -> bool {
     loop {
-        // The messages that the client sends go first, so the peers do
-        // not wait for the server to say something.
-        loop {
-            match outgoing.try_recv() {
+        let mut more = true;
+        for _ in 0..RELAY_TURN {
+            match outgoing.messages.try_recv() {
                 Ok(msg) => {
                     let result = relay.send(&msg);
-                    pool.put(msg);
+                    outgoing.pool.put(msg);
                     if let Err(e) = result {
                         eprintln!("  relay write: {}", e);
                         break;
                     }
                 }
-                Err(mpsc::TryRecvError::Empty) => break,
+                Err(mpsc::TryRecvError::Empty) => {
+                    more = false;
+                    break;
+                }
                 // The client is gone: the thread ends with it.
                 Err(mpsc::TryRecvError::Disconnected) => return false,
             }
         }
-        match relay.read_message_view() {
-            Ok(Some((kind, payload))) => match kind {
-                crate::relay::msg::TRANSPORT => {
-                    if payload.len() >= crate::relay::PEER_ID_SIZE {
-                        let mut id = [0u8; crate::relay::PEER_ID_SIZE];
-                        id.copy_from_slice(&payload[..crate::relay::PEER_ID_SIZE]);
-                        let mut data = pool.take();
-                        data.extend_from_slice(&payload[crate::relay::PEER_ID_SIZE..]);
-                        let data = crate::relay::PooledBuf::new(data, pool.clone());
-                        let _ = tx.send(RelayEvent::Datagram { id, data });
+        let read = loop {
+            match relay.take_message() {
+                Ok(Some((kind, payload))) => {
+                    let event = match kind {
+                        crate::relay::msg::TRANSPORT
+                            if payload.len() >= crate::relay::PEER_ID_SIZE =>
+                        {
+                            let mut id = [0u8; crate::relay::PEER_ID_SIZE];
+                            id.copy_from_slice(&payload[..crate::relay::PEER_ID_SIZE]);
+                            let mut data = outgoing.pool.take();
+                            data.extend_from_slice(&payload[crate::relay::PEER_ID_SIZE..]);
+                            let data = crate::relay::PooledBuf::new(data, outgoing.pool.clone());
+                            RelayEvent::Datagram { id, data }
+                        }
+                        crate::relay::msg::PEERS_ONLINE => {
+                            RelayEvent::PeersOnline(peer_ids_of(payload))
+                        }
+                        crate::relay::msg::PEERS_WENT_OFFLINE => {
+                            RelayEvent::PeersWentOffline(peer_ids_of(payload))
+                        }
+                        _ => continue,
+                    };
+                    // A packet is lost when the client has too many to read.
+                    if matches!(event, RelayEvent::Datagram { .. }) {
+                        let _ = tx.try_send(event);
+                    } else {
+                        let _ = tx.send(event);
                     }
+                    client.wake();
                 }
-                crate::relay::msg::PEERS_ONLINE => {
-                    let _ = tx.send(RelayEvent::PeersOnline(peer_ids_of(payload)));
-                }
-                crate::relay::msg::PEERS_WENT_OFFLINE => {
-                    let _ = tx.send(RelayEvent::PeersWentOffline(peer_ids_of(payload)));
-                }
-                _ => {}
-            },
-            Ok(None) => continue,
-            Err(e) => {
-                eprintln!("  relay: {}", e);
-                return true;
+                Ok(None) => break Ok(()),
+                Err(e) => break Err(e),
             }
+        };
+        // The end of the client does not wake this thread: the wait has a limit.
+        let limit = Duration::from_secs(if more { 0 } else { 1 });
+        let read = read.and_then(|_| {
+            if outgoing.waker.wait(&[relay.as_raw_fd()], limit) {
+                relay.read_more()?;
+            }
+            Ok(())
+        });
+        if let Err(e) = read {
+            eprintln!("  relay: {}", e);
+            return true;
         }
     }
 }
@@ -2242,10 +2294,10 @@ fn serve_relay(
 /// Empties the channel of the outgoing messages of the relay.
 ///
 /// Returns `false` when the client is gone and nobody sends any more.
-fn discard_queued(outgoing: &Receiver<Vec<u8>>) -> bool {
+fn discard_queued(outgoing: &Receiver<Vec<u8>>, pool: &crate::relay::BufferPool) -> bool {
     loop {
         match outgoing.try_recv() {
-            Ok(_) => {}
+            Ok(msg) => pool.put(msg),
             Err(mpsc::TryRecvError::Empty) => return true,
             Err(mpsc::TryRecvError::Disconnected) => return false,
         }
@@ -2403,9 +2455,19 @@ pub fn run(
     // allocation counter alone says how much; this says where.
     let mut phase = [0i64; 5];   // signal, map, ice, tun, checks
     let mut last_phase = Instant::now();
-    let mut pending_ice: Option<IceEvent> = None;
+    // The timers of the loop are looked at ten times a second, the datagrams
+    // as soon as they arrive.
+    let mut next_tick = Instant::now();
+    // A device that is gone always looks ready: it is tried once per tick.
+    let mut device_failed = false;
 
     while duration.map(|d| start.elapsed() < d).unwrap_or(true) && !crate::STOP.load(std::sync::atomic::Ordering::Relaxed) {
+        // Wait for a datagram or for the next turn of the timers.
+        let mut sockets: Vec<i32> =
+            client.relay_proxies.values().map(|p| p.as_raw_fd()).collect();
+        sockets.extend(client.tunnel.device_fd().filter(|_| !device_failed));
+        client.waker.wait(&sockets, next_tick.saturating_duration_since(Instant::now()));
+
         let m0 = crate::counting_alloc::net();
         // Process the signal events (non blocking).
         while let Ok(ev) = events.try_recv() {
@@ -2466,12 +2528,9 @@ pub fn run(
 
         // Process the ICE socket events.
         loop {
-            let ev = match pending_ice.take() {
-                Some(ev) => ev,
-                None => match client.ice_events.try_recv() {
-                    Ok(ev) => ev,
-                    Err(_) => break,
-                },
+            let ev = match client.ice_events.try_recv() {
+                Ok(ev) => ev,
+                Err(_) => break,
             };
             match ev {
                 IceEvent::Datagram(data, from) => {
@@ -2602,6 +2661,9 @@ pub fn run(
             }
         }
 
+        // The subscriptions go before the datagrams, which may fill the queue.
+        client.repeat_relay_subscribe();
+
         // The datagrams that the kernel sends to the proxies of the relayed
         // peers go to the relay server.
         let relayed: Vec<String> = client.relay_proxies.keys().cloned().collect();
@@ -2641,6 +2703,9 @@ pub fn run(
                             match crate::relay::Proxy::bind() {
                                 Ok(proxy) => {
                                     client.relay_proxies.insert(peer.clone(), proxy);
+                                    if !client.connected.contains_key(&peer) {
+                                        client.give_handshake_turn(&peer);
+                                    }
                                     eprintln!("  peer {} goes through the relay", peer);
                                 }
                                 Err(e) => {
@@ -2688,6 +2753,13 @@ pub fn run(
                             if client.connected.contains_key(&peer) {
                                 continue;
                             }
+                            if !client.relay_proxies.contains_key(&peer) {
+                                client.give_handshake_turn(&peer);
+                            } else if client.handshake_turns.contains_key(&peer) {
+                                // Its first packet was faster, and the tunnel
+                                // knows the way from it.
+                                continue;
+                            }
                             if let Err(e) = client.use_relay_for(&peer) {
                                 eprintln!("  relay: {}", e);
                             }
@@ -2732,6 +2804,7 @@ pub fn run(
         // destination as the source.
         if !client.tunnel.is_kernel() {
             let mut buf = [0u8; 2048];
+            device_failed = false;
             loop {
                 match client.tunnel.read_packet(&mut buf) {
                     Ok(Some((packet, dest))) => {
@@ -2753,12 +2826,23 @@ pub fn run(
                     Ok(None) => break,
                     Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => break,
                     Err(e) => {
+                        device_failed = true;
                         eprintln!("  tun read: {}", e);
                         break;
                     }
                 }
             }
         }
+
+        if Instant::now() < next_tick {
+            let m2 = crate::counting_alloc::net();
+            phase[0] += m1 - m0;
+            phase[1] += m1b - m1;
+            phase[2] += m1c - m1b;
+            phase[3] += m2 - m1c;
+            continue;
+        }
+        next_tick = Instant::now() + Duration::from_millis(100);
 
         for (to, datagram) in client.tunnel.run_timers() {
             if let Err(e) = client.ice.send(&datagram, to) {
@@ -2822,14 +2906,6 @@ pub fn run(
             }
         }
 
-        // Wait for a datagram or for the next turn of the timers. A fixed
-        // sleep here delayed every incoming packet of the direct path by up
-        // to 100 ms.
-        match client.ice_events.recv_timeout(Duration::from_millis(100)) {
-            Ok(ev) => pending_ice = Some(ev),
-            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
-            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {}
-        }
         let m3 = crate::counting_alloc::net();
         phase[0] += m1 - m0;      // signal events
         phase[1] += m1b - m1;     // map updates
@@ -3133,6 +3209,7 @@ impl Client {
         );
         // The ICE path is dropped: the peer uses the relay until ICE reconnects.
         self.connected.remove(peer);
+        self.handshake_turns.remove(peer);
         if let Some(p) = self.peers.iter_mut().find(|p| p.wg_pubkey == peer) {
             p.connected = false;
         }
@@ -3180,6 +3257,7 @@ impl Client {
         );
         // The ICE path is gone: the peer is no longer connected through it.
         self.connected.remove(peer);
+        self.handshake_turns.remove(peer);
         if let Some(p) = self.peers.iter_mut().find(|p| p.wg_pubkey == peer) {
             p.connected = false;
         }
@@ -3223,6 +3301,7 @@ impl Client {
         // A pair that stopped answering is a disconnect, whatever the
         // WireGuard watchdog says (`onConnectionStateChange`).
         self.check_ice_disconnects(now);
+        self.end_handshake_turns(now);
         // The handshakes are read once for every peer, not once per peer, and
         // at most every `WG_SCAN_INTERVAL`.
         let active = self.connected.len() + self.relay_proxies.len();
@@ -3267,6 +3346,12 @@ impl Client {
                 // No transport: the watchdog of the peer is not running.
                 g.wg_deadline = None;
                 g.wg_last = None;
+                if g.relay_return.is_some_and(|at| at <= now) {
+                    g.relay_return = None;
+                    if let Err(e) = self.ask_relay_for(peer) {
+                        eprintln!("  relay: {}", e);
+                    }
+                }
             }
 
             // A peer with a working ICE path needs no offer, but it is offered
@@ -3322,6 +3407,7 @@ impl Client {
         self.answered.retain(|k, _| peers.contains(k));
         self.session_ids.retain(|k, _| peers.contains(k));
         self.last_refresh.retain(|k, _| peers.contains(k));
+        self.handshake_turns.retain(|k, _| peers.contains(k));
         if offered {
             self.send_candidates();
         }
@@ -3391,6 +3477,7 @@ impl Client {
         };
         if stale {
             guard.wg_timeouts = guard.wg_timeouts.saturating_add(1);
+            guard.relay_return = Some(now + relay_return_delay(guard.wg_timeouts));
             guard.wg_deadline = None;
             guard.reset();
             if crate::debug::on("GUARD") {
@@ -3402,6 +3489,7 @@ impl Client {
             true
         } else {
             guard.wg_last = hs;
+            guard.wg_timeouts = 0;
             // The next check is due when the handshake of this one is
             // `wgHandshakePeriod + wgHandshakeOvertime` old, counting from the
             // handshake itself and not from now, exactly like the official
@@ -3424,6 +3512,7 @@ impl Client {
             peer
         );
         self.connected.remove(peer);
+        self.handshake_turns.remove(peer);
         // The path is gone for good: a mark on it is dropped.
         self.marks.remove(peer);
         if let Some(p) = self.peers.iter_mut().find(|p| p.wg_pubkey == peer) {
@@ -3434,6 +3523,31 @@ impl Client {
         // over it is the one that timed out.
         self.leave_relay(peer);
         self.configure_peer(peer);
+    }
+
+    /// Leaves the first WireGuard handshake to a peer that has a new
+    /// transport, when its key is the greater one (`configureAsResponder`).
+    /// Two handshakes that cross each other on the way can both fail.
+    fn give_handshake_turn(&mut self, peer: &str) {
+        if self.peer_controlling_for(peer) {
+            self.handshake_turns
+                .insert(peer.to_string(), Instant::now() + WG_HANDSHAKE_TURN);
+        }
+    }
+
+    /// Sets the endpoint of the peers whose turn to begin the handshake is
+    /// over.
+    fn end_handshake_turns(&mut self, now: Instant) {
+        let over: Vec<String> = self
+            .handshake_turns
+            .iter()
+            .filter(|(_, until)| **until <= now)
+            .map(|(peer, _)| peer.clone())
+            .collect();
+        for peer in over {
+            self.handshake_turns.remove(&peer);
+            self.configure_peer(&peer);
+        }
     }
 
     /// Restarts the WireGuard handshake watchdog of a peer: its endpoint
@@ -3647,6 +3761,11 @@ impl Client {
         // relay goes back to the direct path as soon as ICE selects one.
         if self.relay_proxies.contains_key(peer) {
             self.leave_relay(peer);
+            self.handshake_turns.remove(peer);
+        } else if known.is_some() {
+            self.handshake_turns.remove(peer);
+        } else {
+            self.give_handshake_turn(peer);
         }
         self.configure_peer(peer);
         // A new endpoint: a fresh handshake is expected.
@@ -3730,7 +3849,7 @@ impl Client {
                 let ips: Vec<crate::wg::AllowedIp> =
                     allowed.iter().map(|a| (a.addr, a.prefix)).collect();
                 let psk = self.options.preshared_key;
-                let _ = self.tunnel.set_peer(&pubkey, &ips, None, 25, psk);
+                let _ = self.tunnel.set_peer(&pubkey, &ips, None, 0, psk);
             }
             // The address of the peer goes through the tunnel, one route
             // each, so it is not taken by another client of the network.
@@ -4574,8 +4693,10 @@ impl Client {
             .iter()
             .map(|a| (a.addr, a.prefix))
             .collect();
+        let endpoint = endpoint.filter(|_| !self.handshake_turns.contains_key(peer));
+        let keepalive = if endpoint.is_some() { 25 } else { 0 };
         let psk = self.options.preshared_key;
-        if let Err(e) = self.tunnel.set_peer(&pubkey, &ips, endpoint, 25, psk) {
+        if let Err(e) = self.tunnel.set_peer(&pubkey, &ips, endpoint, keepalive, psk) {
             eprintln!("  set_peers({}) failed: {}", fqdn, e);
         } else if let Some(endpoint) = endpoint {
             if crate::debug::on("STUN") {
@@ -4606,7 +4727,14 @@ impl Client {
         let control = self.control.clone();
         let stop = self.stop.clone();
         let (handle, events) =
-            connect_relay_to(&self.relay_urls, &self.relay_token, &self.mgmt_key, control, stop)?;
+            connect_relay_to(
+                &self.relay_urls,
+                &self.relay_token,
+                &self.mgmt_key,
+                control,
+                stop,
+                self.waker.clone(),
+            )?;
         self.relay = Some(handle);
         self.relay_events = Some(events);
         // The state of the peers is watched, so the server tells us which
@@ -4629,7 +4757,7 @@ impl Client {
                 .foreign_relays
                 .get(url)
                 .ok_or("the relay of the peer is not connected")?;
-            if relay.tx.send_transport(&dst, payload) {
+            if relay.handle.send_transport(&dst, payload) {
                 return Ok(());
             }
             return Err("the connection with the relay of the peer is gone".to_string());
@@ -4662,10 +4790,17 @@ impl Client {
             peers.iter().map(|p| crate::relay::hash_peer_id(p)).collect();
         let msg = crate::relay::peer_ids_message(crate::relay::msg::SUBSCRIBE_PEER_STATE, &ids);
         let relay = self.relay.as_ref().ok_or("the relay is not connected")?;
-        relay
-            .tx
-            .send(msg)
-            .map_err(|_| "the relay connection is gone".to_string())
+        let sent = relay.send(msg);
+        if sent.is_err() {
+            self.unsubscribed.extend(peers.iter().cloned());
+        }
+        sent
+    }
+
+    /// Subscribes to the peers that `relay_subscribe` could not send.
+    fn repeat_relay_subscribe(&mut self) {
+        let peers: Vec<String> = self.unsubscribed.drain().collect();
+        let _ = self.relay_subscribe(&peers);
     }
 
     /// The next event of a relay server, with the URL of the server when it is
@@ -4731,6 +4866,22 @@ impl Client {
         }
     }
 
+    /// Asks the relay server of a peer whether the peer is there. The server
+    /// announces it, and the peer goes through the relay when it has no
+    /// direct path.
+    fn ask_relay_for(&mut self, peer: &str) -> Result<(), String> {
+        if self.relay_urls.is_empty() {
+            return Ok(());
+        }
+        let Some(url) = self.peer_relays.get(peer).cloned() else {
+            return self.relay_subscribe(&[peer.to_string()]);
+        };
+        if let Some(relay) = self.foreign_relays.get_mut(&url) {
+            relay.online.remove(peer);
+        }
+        self.open_foreign_relay(&url, peer)
+    }
+
     /// Opens the connection with the relay server of a peer, when there is
     /// none, and asks for the peer.
     fn open_foreign_relay(&mut self, url: &str, peer: &str) -> Result<(), String> {
@@ -4740,9 +4891,10 @@ impl Client {
             }
             let (key, token) = (self.mgmt_key.clone(), self.relay_token.current());
             let to = url.to_string();
-            let relay = ForeignRelay::open(move || {
-                crate::relay::Relay::connect(&to, &key, &token)
-            });
+            let relay = ForeignRelay::open(
+                move || crate::relay::Relay::connect(&to, &key, &token),
+                self.waker.clone(),
+            )?;
             self.foreign_relays.insert(url.to_string(), relay);
         }
         let Some(relay) = self.foreign_relays.get_mut(url) else { return Ok(()) };
@@ -4750,7 +4902,7 @@ impl Client {
         if !relay.online.contains(peer) {
             let id = crate::relay::hash_peer_id(peer);
             let msg = crate::relay::peer_ids_message(crate::relay::msg::SUBSCRIBE_PEER_STATE, &[id]);
-            let _ = relay.tx.tx.send(msg);
+            let _ = relay.handle.send(msg);
         }
         Ok(())
     }
@@ -4852,7 +5004,7 @@ impl Client {
     /// only has the relay, the endpoint the kernel learned is the proxy, which
     /// is exactly where its traffic has to go.
     fn refresh_endpoint(&mut self, peer: &str) {
-        if !self.connected.contains_key(peer) {
+        if !self.connected.contains_key(peer) || self.handshake_turns.contains_key(peer) {
             return;
         }
         let now = std::time::Instant::now();
@@ -5095,6 +5247,13 @@ mod tests {
         let (_, groups) = parse_dns(&nm, false);
         assert_eq!(groups.len(), 1);
         assert_eq!(groups[0].servers, ["192.0.2.1:53".parse().unwrap()]);
+    }
+
+    #[test]
+    fn the_relay_is_asked_again_with_a_growing_pause() {
+        let pauses: Vec<u64> = (1..9).map(|n| relay_return_delay(n).as_secs()).collect();
+        assert_eq!(pauses, [0, 5, 10, 20, 40, 60, 60, 60]);
+        assert_eq!(relay_return_delay(u32::MAX).as_secs(), 60);
     }
 
     #[test]
@@ -5446,10 +5605,27 @@ mod tests {
         let (tx, rx) = mpsc::channel();
         tx.send(vec![1]).unwrap();
         tx.send(vec![2]).unwrap();
-        assert!(discard_queued(&rx));
+        let pool = crate::relay::BufferPool::default();
+        assert!(discard_queued(&rx, &pool));
         assert!(matches!(rx.try_recv(), Err(mpsc::TryRecvError::Empty)));
         drop(tx);
-        assert!(!discard_queued(&rx));
+        assert!(!discard_queued(&rx, &pool));
+    }
+
+    /// A server that does not read costs packets, not memory, and the queue is
+    /// free again after a reconnect.
+    #[test]
+    fn the_queue_of_the_relay_has_a_limit() {
+        let (handle, outgoing) = crate::relay::Handle::new().unwrap();
+        for _ in 0..2 {
+            for _ in 0..2 * crate::relay::QUEUE_SIZE {
+                assert!(handle.send_transport(&[7; crate::relay::PEER_ID_SIZE], b"packet"));
+            }
+            assert!(handle.send(vec![1]).is_err());
+            assert_eq!(outgoing.messages.try_iter().count(), crate::relay::QUEUE_SIZE);
+            assert!(handle.send(vec![1]).is_ok());
+            assert!(discard_queued(&outgoing.messages, &outgoing.pool));
+        }
     }
 
     /// Two peers on different servers choose the same one.
@@ -5511,12 +5687,97 @@ mod tests {
         assert!(first_relay(&urls[..1], dial).is_err());
     }
 
+    /// A message goes out while the connection is quiet, and an answer wakes
+    /// the client: nobody waits for a timer.
+    #[test]
+    fn the_relay_does_not_wait_for_a_timer() {
+        use std::io::{Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("rel://{}", listener.local_addr().unwrap());
+        let server = std::thread::spawn(move || {
+            let (mut s, _) = listener.accept().unwrap();
+            let mut buf = [0u8; 4096];
+            let _ = s.read(&mut buf).unwrap();
+            s.write_all(b"HTTP/1.1 101 Switching Protocols\r\n\r\n").unwrap();
+            let _ = s.read(&mut buf).unwrap();
+            s.write_all(&[0x82, 3, 1, crate::relay::msg::AUTH_RESPONSE, b'x']).unwrap();
+            // Every message is answered with a datagram of nobody.
+            let mut answer = vec![0x82, 40, 1, crate::relay::msg::TRANSPORT];
+            answer.extend_from_slice(&[7; 38]);
+            while matches!(s.read(&mut buf), Ok(n) if n > 0) {
+                if s.write_all(&answer).is_err() {
+                    break;
+                }
+            }
+        });
+        let waker = Arc::new(crate::thread::Waker::new().unwrap());
+        let key = crate::nacl::PeerKey::generate();
+        let relay = ForeignRelay::open(move || small_dial(&url, &key), waker.clone()).unwrap();
+        let mut start = Instant::now();
+        for turn in 0..21 {
+            relay.handle.send(vec![1, crate::relay::msg::TRANSPORT]).unwrap();
+            while relay.events.try_recv().is_err() {
+                assert!(start.elapsed() < Duration::from_secs(10));
+                waker.wait(&[], Duration::from_secs(1));
+            }
+            // The first turn includes the login.
+            if turn == 0 {
+                start = Instant::now();
+            }
+        }
+        assert!(start.elapsed() < Duration::from_millis(500));
+        drop(relay);
+        server.join().unwrap();
+    }
+
+    /// The server is heard before the whole queue is sent: a few messages go
+    /// out, and then the client takes what the server said.
+    #[test]
+    fn the_relay_is_read_while_the_queue_is_full() {
+        use std::io::{Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("rel://{}", listener.local_addr().unwrap());
+        let server = std::thread::spawn(move || {
+            let (mut s, _) = listener.accept().unwrap();
+            let mut buf = [0u8; 4096];
+            let _ = s.read(&mut buf).unwrap();
+            s.write_all(b"HTTP/1.1 101 Switching Protocols\r\n\r\n").unwrap();
+            let _ = s.read(&mut buf).unwrap();
+            let mut answer = vec![0x82, 3, 1, crate::relay::msg::AUTH_RESPONSE, b'x'];
+            answer.extend_from_slice(&[0x82, 2, 1, crate::relay::msg::PEERS_ONLINE]);
+            s.write_all(&answer).unwrap();
+            while matches!(s.read(&mut buf), Ok(n) if n > 0) {}
+        });
+        let mut relay = small_dial(&url, &crate::nacl::PeerKey::generate()).unwrap();
+        let (handle, outgoing) = crate::relay::Handle::new().unwrap();
+        while handle.send(vec![1]).is_ok() {}
+        // The thread stops at the event until it is taken.
+        let (tx, events) = mpsc::sync_channel(0);
+        let client = crate::thread::Waker::new().unwrap();
+        let thread = std::thread::spawn(move || serve_relay(&mut relay, &outgoing, &tx, &client));
+        while handle.send(vec![1]).is_err() {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        std::thread::sleep(Duration::from_millis(200));
+        let mut sent = 1;
+        while handle.send(vec![1]).is_ok() {
+            sent += 1;
+        }
+        let event = events.recv_timeout(Duration::from_secs(5));
+        drop(handle);
+        assert!(!thread.join().unwrap());
+        server.join().unwrap();
+        assert!(matches!(event, Ok(RelayEvent::PeersOnline(_))));
+        assert!(sent <= 16, "{} messages before the first look", sent);
+    }
+
     /// The connection with the relay of a peer ends with its value.
     #[test]
     fn a_dropped_relay_of_a_peer_is_closed() {
         let key = crate::nacl::PeerKey::generate();
         let (url, server) = small_relay("rel://instance:80");
-        let relay = ForeignRelay::open(move || small_dial(&url, &key));
+        let waker = Arc::new(crate::thread::Waker::new().unwrap());
+        let relay = ForeignRelay::open(move || small_dial(&url, &key), waker).unwrap();
         drop(relay);
         server.join().unwrap();
     }
@@ -5526,7 +5787,7 @@ mod tests {
     fn the_relay_reader_starts_without_a_relay() {
         let stop = crate::thread::Stop::new();
         let control = Arc::new(ControlPlane::default());
-        let (_tx, outgoing) = mpsc::channel();
+        let (_handle, outgoing) = crate::relay::Handle::new().unwrap();
         stop.trip();
         let events = spawn_relay_reader(
             vec!["rel://127.0.0.1:1".to_string()],
@@ -5536,7 +5797,7 @@ mod tests {
             stop,
             None,
             outgoing,
-            crate::relay::BufferPool::default(),
+            Arc::new(crate::thread::Waker::new().unwrap()),
         );
         assert!(events.recv_timeout(Duration::from_secs(5)).is_err());
         assert!(!control.relay_is_up());
