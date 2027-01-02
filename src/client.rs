@@ -3251,6 +3251,21 @@ impl Client {
             silent.as_secs(),
             if failed { ", failed" } else { "" }
         );
+        self.leave_ice(peer);
+    }
+
+    /// Ends the ICE session of a peer that does not use ICE any more.
+    fn end_ice(&mut self, peer: &str) {
+        if self.connected.contains_key(peer) {
+            eprintln!("peer {} uses the relay only", peer);
+            self.leave_ice(peer);
+        }
+        self.ice.remove_session(peer);
+    }
+
+    /// Moves a peer from its ICE path to the relay, and lets its guard begin
+    /// again.
+    fn leave_ice(&mut self, peer: &str) {
         // The ICE path is gone: the peer is no longer connected through it.
         self.connected.remove(peer);
         self.handshake_turns.remove(peer);
@@ -5079,6 +5094,36 @@ fn candidates_fingerprint(ufrag: &str, candidates: &[Candidate]) -> u64 {
     h.finish()
 }
 
+/// Takes what an offer or an answer says about a peer: its relay server and its
+/// ICE credentials.
+///
+/// A peer that only uses the relay sends no credentials, and the ICE session it
+/// may have had before is over (`updateRemoteICEState`).
+fn take_offer(client: &mut Client, from: &str, body: &sigpb::Body) {
+    let creds = IceCredentials::parse(&body.payload);
+    if crate::debug::on("ICE") {
+        let kind = if body.r#type == sigpb::body::Type::Offer as i32 { "offer" } else { "answer" };
+        eprintln!(
+            "{} from {}: ufrag={} port={} version={} relay={}",
+            kind,
+            from,
+            creds.as_ref().map_or("none", |c| c.ufrag.as_str()),
+            body.wg_listen_port,
+            body.net_bird_version,
+            body.relay_server_address.as_deref().unwrap_or("none")
+        );
+    }
+    client.choose_relay_of(from, body.relay_server_address.as_deref());
+    match creds {
+        Some(creds) => {
+            client.ice.add_session(from, creds);
+            let peer_ctrl = client.peer_controlling_for(from);
+            client.ice.set_peer_role(from, peer_ctrl);
+        }
+        None => client.end_ice(from),
+    }
+}
+
 /// Handles a message of the signal server.
 ///
 /// Anybody who knows our public key can send one, so only the peers of the
@@ -5102,68 +5147,42 @@ fn handle_signal_message(client: &mut Client, from: &str, body: &sigpb::Body) {
     }
     match r#type {
         t if t == sigpb::body::Type::Offer as i32 => {
-            if let Some(creds) = IceCredentials::parse(&body.payload) {
-                if crate::debug::on("ICE") {
-                    eprintln!(
-                        "offer from {}: ufrag={} port={} version={}",
-                        from, creds.ufrag, body.wg_listen_port, body.net_bird_version
-                    );
-                }
-                client
-                    .ice
-                    .add_session(from, creds.clone());
-                let peer_ctrl = client.peer_controlling_for(from);
-                client.ice.set_peer_role(from, peer_ctrl);
-                                client.choose_relay_of(from, body.relay_server_address.as_deref());
-                // Every offer is answered, also one that was heard before. A
-                // peer that wakes up offers before its relay is back, cannot
-                // use the answer and repeats the same offer until it can.
-                let payload = format!("{}:{}", client.ice.creds.ufrag, client.ice.creds.pwd);
-                let relay_home = client.control.relay_home();
-                let answer = sigpb::Body {
-                    r#type: sigpb::body::Type::Answer as i32,
-                    payload,
-                    session_id: Some(session_id_for(&mut client.session_ids, from)),
-                    wg_listen_port: client.wg_listen_port(),
-                    net_bird_version: "0.81.2".to_string(),
-                    mode: Some(sigpb::Mode { direct: Some(true) }),
-                    features_supported: vec![],
-                    relay_server_address: relay_home.as_ref().map(|h| h.0.clone()),
-                    relay_server_ip: relay_home.and_then(|h| ip_bytes(h.1)),
-                };
-                match client.signal.send_queued(from, &answer) {
-                    Ok(true) => {
-                        if crate::debug::on("ICE") {
-                            eprintln!("  answer queued for {}", from);
-                        }
+            take_offer(client, from, body);
+            // Every offer is answered, also one that was heard before. A
+            // peer that wakes up offers before its relay is back, cannot
+            // use the answer and repeats the same offer until it can.
+            let payload = format!("{}:{}", client.ice.creds.ufrag, client.ice.creds.pwd);
+            let relay_home = client.control.relay_home();
+            let answer = sigpb::Body {
+                r#type: sigpb::body::Type::Answer as i32,
+                payload,
+                session_id: Some(session_id_for(&mut client.session_ids, from)),
+                wg_listen_port: client.wg_listen_port(),
+                net_bird_version: "0.81.2".to_string(),
+                mode: Some(sigpb::Mode { direct: Some(true) }),
+                features_supported: vec![],
+                relay_server_address: relay_home.as_ref().map(|h| h.0.clone()),
+                relay_server_ip: relay_home.and_then(|h| ip_bytes(h.1)),
+            };
+            match client.signal.send_queued(from, &answer) {
+                Ok(true) => {
+                    if crate::debug::on("ICE") {
+                        eprintln!("  answer queued for {}", from);
                     }
-                    // The queue was full: the peer repeats its offer.
-                    Ok(false) => {}
-                    Err(e) => eprintln!("  answer to {} failed: {}", from, e),
                 }
-                // The peer may have begun anew and lost the candidates it had.
-                client.sent_candidates.remove(from);
-                client.send_candidates();
+                // The queue was full: the peer repeats its offer.
+                Ok(false) => {}
+                Err(e) => eprintln!("  answer to {} failed: {}", from, e),
             }
+            // The peer may have begun anew and lost the candidates it had.
+            client.sent_candidates.remove(from);
+            client.send_candidates();
         }
         t if t == sigpb::body::Type::Answer as i32 => {
-            if let Some(creds) = IceCredentials::parse(&body.payload) {
-                if crate::debug::on("ICE") {
-                    eprintln!(
-                        "answer from {}: ufrag={} port={}",
-                        from, creds.ufrag, body.wg_listen_port
-                    );
-                }
-                client
-                    .ice
-                    .add_session(from, creds);
-                let peer_ctrl = client.peer_controlling_for(from);
-                client.ice.set_peer_role(from, peer_ctrl);
-                                client.choose_relay_of(from, body.relay_server_address.as_deref());
-                // The peer may have begun anew and lost the candidates it had.
-                client.sent_candidates.remove(from);
-                client.send_candidates();
-            }
+            take_offer(client, from, body);
+            // The peer may have begun anew and lost the candidates it had.
+            client.sent_candidates.remove(from);
+            client.send_candidates();
         }
         t if t == sigpb::body::Type::Candidate as i32 => {
             if let Some(c) = Candidate::parse(&body.payload) {

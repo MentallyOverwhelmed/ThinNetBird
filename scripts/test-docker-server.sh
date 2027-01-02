@@ -23,6 +23,7 @@
 #   official       interoperates with the official NetBird client
 #   ipv6           peers connect directly over IPv6 with IPv4 forwarding blocked
 #   wake           an official client that slept reaches its peer again
+#   relay-only     an official client that stops using ICE is answered and reached
 #
 # Environment:
 #   TNB_BIN        path to the x86_64 musl ThinNetBird binary
@@ -42,7 +43,7 @@ ALT_PORT="${ALT_PORT:-18443}"
 HTTP_PORTS=(8080 18080 18081)
 IPV6_FORWARD_ORIG=""
 TESTS=(tunnel port-range block-inbound relay relay-return status down
-       management-port proxies setup-key official ipv6 wake)
+       management-port proxies setup-key official ipv6 wake relay-only)
 
 describe() {
     case "$1" in
@@ -59,6 +60,7 @@ describe() {
         official) echo "interoperates with the official NetBird client" ;;
         ipv6) echo "direct tunnel works over IPv6 with IPv4 forwarding blocked" ;;
         wake) echo "an official client that slept reaches its peer again" ;;
+        relay-only) echo "an official client that stops using ICE is answered and reached" ;;
     esac
 }
 
@@ -963,6 +965,45 @@ test_official() {
         show_logs 1 "$n"
         return 1
     fi
+    stop_client "$n"
+}
+
+# Every offer without ICE credentials has to be answered: it may name another
+# relay server than ours.
+offers_without_ice_answered() {
+    local n="$1" offers
+    offers="$(count_in_log "$n" '^offer from .*ufrag=none')"
+    [ "$offers" -gt 0 ] && [ "$(count_in_log "$n" 'answer queued')" -ge "$offers" ]
+}
+
+test_relay_only() {
+    local n=14 m=15
+    local official ip
+    api policy "$PAT" all || { fail "could not restore the default policy"; return 1; }
+    official="$(official_bin)" || {
+        fail "could not find or download the official NetBird client"
+        return 1
+    }
+    create_namespace "$n"
+    create_namespace "$m"
+    TNB_DEBUG_ICE=1 start_client "$n"
+    wait_until client_connected "$n"
+    ip="$(peer_ip "$n")"
+    start_http_servers "$n"
+    start_official "$m" "$official"
+    if ! wait_until reachable "$m" "$ip" 8080; then
+        fail "the official client did not reach ThinNetBird with ICE"
+        show_logs "$n" "$m"
+        return 1
+    fi
+    stop_client "$m"
+    NB_FORCE_RELAY=true start_official "$m" "$official"
+    if ! wait_until offers_without_ice_answered "$n" || ! wait_until reachable "$m" "$ip" 8080; then
+        fail "the official client without ICE was not answered or not reached"
+        show_logs "$n" "$m"
+        return 1
+    fi
+    stop_client "$m"
     stop_client "$n"
 }
 

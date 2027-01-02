@@ -161,6 +161,12 @@ impl IceRunner {
         session.remote_creds = Some(remote);
     }
 
+    /// Forgets the session of a peer.
+    pub fn remove_session(&mut self, peer: &str) {
+        self.sessions.remove(peer);
+        self.last_check.remove(peer);
+    }
+
     /// Forgets the sessions of the peers that left the network.
     pub fn retain_sessions(&mut self, peers: &[String]) {
         self.sessions.retain(|k, _| peers.contains(k));
