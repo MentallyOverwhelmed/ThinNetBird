@@ -476,6 +476,7 @@ fn spawn_send_writer(
                 generation = current;
                 conn = None;
             }
+            let reused = conn.is_some();
             if conn.is_none() {
                 match open_send_conn(&host, port) {
                     Ok(c) => {
@@ -492,7 +493,7 @@ fn spawn_send_writer(
                 }
             }
             let Some(c) = conn.as_mut() else { continue };
-            match deliver(
+            let mut result = deliver(
                 c,
                 &key,
                 &own_public_base64,
@@ -500,7 +501,25 @@ fn spawn_send_writer(
                 &host,
                 &remote_key,
                 &body,
-            ) {
+            );
+            // The server closes a connection that was idle, which only shows
+            // at the next message: that message goes once more, on a new one.
+            if reused && matches!(result, Err(DeliverError::Fatal(_))) {
+                conn = open_send_conn(&host, port).ok();
+                REOPENS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                if let Some(c) = conn.as_mut() {
+                    result = deliver(
+                        c,
+                        &key,
+                        &own_public_base64,
+                        &mut peer_keys,
+                        &host,
+                        &remote_key,
+                        &body,
+                    );
+                }
+            }
+            match result {
                 Ok(()) => {
                     if crate::debug::on("ICE") {
                         eprintln!(
