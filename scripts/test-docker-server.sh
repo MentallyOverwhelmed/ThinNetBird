@@ -974,7 +974,7 @@ count_in_log() {
 # When it wakes up it offers before its relay is back, and repeats the offer.
 test_wake() {
     local n=12 m=13
-    local official ip offers answers
+    local official ip offers answers candidates
     api policy "$PAT" all || { fail "could not restore the default policy"; return 1; }
     official="$(official_bin)" || {
         fail "could not find or download the official NetBird client"
@@ -1001,6 +1001,7 @@ test_wake() {
     sleep 75
     offers="$(count_in_log "$n" '^offer from')"
     answers="$(count_in_log "$n" 'answer queued')"
+    candidates="$(count_in_log "$n" 'candidate queued')"
     ip link set "vtnb$m" up
     kill -CONT "$(cat "$STATE/clients/peer$m.pid")"
     if ! wait_until reachable "$m" "$ip" 8080; then
@@ -1015,6 +1016,11 @@ test_wake() {
     unblock_direct_paths
     if [ "$offers" -eq 0 ] || [ "$answers" -ne "$offers" ]; then
         fail "$answers of $offers offers of the official client were answered after its sleep"
+        show_logs "$n" "$m"
+        return 1
+    fi
+    if [ "$(count_in_log "$n" 'candidate queued')" -le "$candidates" ]; then
+        fail "the official client did not get our candidates again after its sleep"
         show_logs "$n" "$m"
         return 1
     fi

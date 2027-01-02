@@ -5141,6 +5141,8 @@ fn handle_signal_message(client: &mut Client, from: &str, body: &sigpb::Body) {
                     Ok(false) => {}
                     Err(e) => eprintln!("  answer to {} failed: {}", from, e),
                 }
+                // The peer may have begun anew and lost the candidates it had.
+                client.sent_candidates.remove(from);
                 client.send_candidates();
             }
         }
@@ -5158,6 +5160,8 @@ fn handle_signal_message(client: &mut Client, from: &str, body: &sigpb::Body) {
                 let peer_ctrl = client.peer_controlling_for(from);
                 client.ice.set_peer_role(from, peer_ctrl);
                                 client.choose_relay_of(from, body.relay_server_address.as_deref());
+                // The peer may have begun anew and lost the candidates it had.
+                client.sent_candidates.remove(from);
                 client.send_candidates();
             }
         }
