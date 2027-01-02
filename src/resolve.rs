@@ -151,6 +151,7 @@ fn query(name: &str, qtype: u16, servers: &[IpAddr]) -> Option<Vec<IpAddr>> {
     socket.set_read_timeout(Some(TIMEOUT)).ok()?;
 
     for server in servers {
+        crate::live::beat();
         let to = SocketAddr::new(*server, DNS_PORT);
         if socket.send_to(&message, to).is_err() {
             continue;
@@ -369,6 +370,7 @@ pub fn connect_marked(
     let addrs = resolve(host, port)?;
     let mut last = None;
     for addr in addrs {
+        crate::live::beat();
         match tcp_connect(addr, mark) {
             Ok(socket) => return Ok(socket),
             Err(e) => last = Some(e),

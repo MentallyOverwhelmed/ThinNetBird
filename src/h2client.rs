@@ -406,10 +406,12 @@ impl<S: Read + Write> H2Conn<S> {
                     // Trailers: if grpc-status != 0 arrives, there is an error.
                     let headers = self.read_headers(flags, &payload)?;
                     if id == stream_id {
-                        for (n, v) in headers {
-                            if n.eq_ignore_ascii_case("grpc-status") && v != "0" {
-                                return Err(H2Error::Protocol(format!("grpc-status {}", v)));
-                            }
+                        let value = |name: &str| {
+                            headers.iter().find(|(n, _)| n.eq_ignore_ascii_case(name)).map(|(_, v)| v.as_str())
+                        };
+                        if let Some(status) = value("grpc-status").filter(|v| *v != "0") {
+                            let text = value("grpc-message").unwrap_or("");
+                            return Err(H2Error::Protocol(format!("grpc-status {}: {}", status, text)));
                         }
                         if flags & FLAG_END_STREAM != 0 {
                             self.ended.insert(id);
@@ -949,6 +951,21 @@ mod tests {
         conn.next_stream_id = 5;
         assert_eq!(conn.recv_message(3).unwrap(), Some(b"x".to_vec()));
         assert_eq!(conn.recv_message(3).unwrap(), None);
+    }
+
+    #[test]
+    fn the_text_of_a_refusal_is_in_the_error() {
+        let mut block = Vec::new();
+        encode_headers(&[("grpc-status", b"7".to_vec()), ("grpc-message", b"no".to_vec())], &mut block);
+        let mut out = Vec::new();
+        write_frame(&mut out, FRAME_HEADERS, FLAG_END_STREAM | FLAG_END_HEADERS, 1, &block).unwrap();
+        write_frame(&mut out, FRAME_DATA, FLAG_END_STREAM, 3, &[0, 0, 0, 0, 1, b'x']).unwrap();
+        write_frame(&mut out, FRAME_HEADERS, FLAG_END_STREAM | FLAG_END_HEADERS, 5, &block).unwrap();
+        let mut conn = H2Conn::new(Wire(io::Cursor::new(out)));
+        conn.next_stream_id = 7;
+        assert_eq!(conn.recv_message(3).unwrap(), Some(b"x".to_vec()));
+        let error = conn.recv_message(5).unwrap_err().to_string();
+        assert!(error.contains("grpc-status 7: no"), "{}", error);
     }
 
     #[test]

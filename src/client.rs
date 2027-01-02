@@ -5,6 +5,7 @@
 //! interface and establishes peer to peer connections through the signal
 //! server.
 
+use crate::live;
 use std::collections::{HashMap, HashSet};
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -96,6 +97,11 @@ impl ControlPlane {
         self.relay_home.lock().ok().and_then(|h| h.clone())
     }
 
+    /// Whether the management stream is up.
+    pub fn mgmt_is_up(&self) -> bool {
+        self.mgmt.load(Ordering::Relaxed)
+    }
+
     /// Whether every control connection is up. The relay counts only when the
     /// network has one (`controlPlaneReadiness`).
     pub fn ready(&self, relay_configured: bool) -> bool {
@@ -110,6 +116,9 @@ impl ControlPlane {
         self.relay.load(Ordering::Relaxed)
     }
 }
+
+/// How long a session of WireGuard lasts after its handshake.
+const SESSION_SECS: i64 = 180;
 
 /// How long a redial may take before the client restarts
 /// (`controlPlaneRecoveryTimeout`).
@@ -921,6 +930,9 @@ pub struct Options {
     pub disable_server_routes: bool,
     /// Block the inbound connections.
     pub block_inbound: bool,
+    /// No tunnel without the access rules of the network
+    /// (`TNB_REQUIRE_FIREWALL`).
+    pub require_firewall: bool,
     /// Block the access to the local networks.
     pub block_lan_access: bool,
     /// Connect to the peers only when there is traffic.
@@ -954,6 +966,7 @@ impl Default for Options {
             disable_client_routes: false,
             disable_server_routes: false,
             block_inbound: false,
+            require_firewall: false,
             block_lan_access: false,
             lazy_connection: false,
             allow_server_ssh: false,
@@ -1418,6 +1431,7 @@ pub fn up(
     };
     // In userspace the interface is a TUN device of this program: it has
     // to exist before the address and the routes are set.
+    crate::live::host(None);
     let tun = if layout.is_none() {
         eprintln!("wireguard: the tunnel runs in userspace");
         #[cfg(target_os = "android")]
@@ -1427,7 +1441,9 @@ pub fn up(
         }
         #[cfg(not(target_os = "android"))]
         {
-            Some(crate::wg::tun::Tun::open(iface)?)
+            let tun = crate::wg::tun::Tun::open(iface)
+                .inspect_err(|_| crate::live::host(Some(crate::live::Problem::Kernel)))?;
+            Some(tun)
         }
     } else {
         None
@@ -1438,9 +1454,14 @@ pub fn up(
     // the map of the network, and they are in place before the interface is up.
     if !opts.disable_firewall {
         let rules = firewall_rules(&nm, &opts, &public_key);
-        if let Err(e) = crate::firewall::apply_firewall(&rules, iface) {
+        let applied = crate::firewall::apply_firewall(&rules, iface);
+        live::host(applied.is_err().then_some(live::Problem::Firewall));
+        if let Err(e) = applied {
             if opts.block_inbound {
                 return Err(format!("--block-inbound needs the firewall: {}", e));
+            }
+            if opts.require_firewall {
+                return Err(format!("the access rules can not be applied: {}", e));
             }
             eprintln!("  firewall: the access rules are NOT applied to this host: {}", e);
         }
@@ -3756,7 +3777,9 @@ impl Client {
         // them with the map, and the client applies them with nftables.
         if !self.options.disable_firewall {
             let rules = firewall_rules(&nm, &self.options, &self.public_key);
-            if let Err(e) = crate::firewall::apply_firewall(&rules, &self.iface) {
+            let applied = crate::firewall::apply_firewall(&rules, &self.iface);
+            live::host(applied.is_err().then_some(live::Problem::Firewall));
+            if let Err(e) = applied {
                 eprintln!("  firewall: the rules were not updated: {}", e);
             }
         }
@@ -4587,6 +4610,22 @@ impl Client {
     /// The peers that answered a connectivity check.
     pub fn connected_peers(&self) -> HashMap<String, std::net::SocketAddr> {
         self.connected.clone()
+    }
+
+    /// The peers that are reached through the relay: their tunnel has a
+    /// session, and there is no direct path.
+    pub fn relayed_peers(&self) -> HashSet<String> {
+        let now = epoch_secs();
+        self.relay_proxies
+            .keys()
+            .filter(|p| !self.connected.contains_key(*p))
+            .filter(|p| {
+                self.peer_handshake(p)
+                    .flatten()
+                    .is_some_and(|at| now.saturating_sub(at) < SESSION_SECS)
+            })
+            .cloned()
+            .collect()
     }
 
     /// Connects to the relay server, when the peer needs it.

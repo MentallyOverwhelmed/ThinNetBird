@@ -45,6 +45,18 @@ pub struct State {
     pub peers: Vec<PeerState>,
     /// Whether the client is connected.
     pub connected: bool,
+    /// Whether the management server accepted this peer in this run.
+    pub joined: bool,
+    /// Whether the stream of the management server is up.
+    pub server: bool,
+    /// How many peers are reached directly, through the relay and not at all.
+    pub peers_direct: usize,
+    pub peers_relay: usize,
+    pub peers_away: usize,
+    /// What keeps the client from working, one word of `live::Problem`.
+    pub error: String,
+    /// The sign of life, see `live`. Zero is none.
+    pub beat: u64,
     /// Whether the tunnel runs in this program and not in the kernel.
     pub userspace: bool,
     /// Whether the SSH server is enabled.
@@ -203,6 +215,13 @@ impl State {
             routes,
             peers,
             connected: get("connected") == "true",
+            joined: get("joined") == "true",
+            server: get("server") == "true",
+            peers_direct: get("peers_direct").parse().unwrap_or(0),
+            peers_relay: get("peers_relay").parse().unwrap_or(0),
+            peers_away: get("peers_away").parse().unwrap_or(0),
+            error: get("error"),
+            beat: get("beat").parse().unwrap_or(0),
             userspace: get("userspace") == "true",
             ssh_enabled: get("ssh_enabled") == "true",
             exit_node: get("exit_node") == "true",
@@ -249,6 +268,15 @@ impl State {
         put("routes", &self.join_routes());
         put("peers", &self.join_peers());
         put("connected", if self.connected { "true" } else { "false" });
+        put("joined", if self.joined { "true" } else { "false" });
+        put("server", if self.server { "true" } else { "false" });
+        put("peers_direct", &self.peers_direct.to_string());
+        put("peers_relay", &self.peers_relay.to_string());
+        put("peers_away", &self.peers_away.to_string());
+        put("error", &self.error);
+        if self.beat > 0 {
+            put("beat", &self.beat.to_string());
+        }
         put("userspace", if self.userspace { "true" } else { "false" });
         put("ssh_enabled", if self.ssh_enabled { "true" } else { "false" });
         put("exit_node", if self.exit_node { "true" } else { "false" });
